@@ -401,12 +401,23 @@
     <section id="tab-health" style="display:none;">
       <div class="split-grid">
         <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
             <h3 style="margin:0;">WhatsApp Bot Pairing</h3>
-            <button class="btn sm" onclick="refreshQr()">Refresh QR</button>
+            <div style="display:flex;gap:8px;">
+              <button class="btn sm" onclick="refreshQr()">New QR</button>
+              <button class="btn sm" onclick="resetWaAuth()" title="Clear stale auth session and start fresh">Reset Session</button>
+            </div>
           </div>
           <p id="waStatusText" style="font-size:13px;color:var(--muted);margin:0 0 12px;">Checking local bot on port 5001…</p>
           <div id="waQrContainer"></div>
+          <div id="waPhonePairBox" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
+            <div style="font-size:12px;font-weight:700;margin-bottom:6px;">Or Link with 8-Digit Phone Code (if camera QR says Try Again)</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <input id="waPairPhoneInput" type="text" placeholder="919876543210 (country code + number)" style="flex:1;min-width:190px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:13px;" />
+              <button class="btn primary sm" onclick="requestWaPairingCode()">Get 8-Digit Code</button>
+            </div>
+            <div id="waPairCodeResult" style="margin-top:8px;font-size:13px;color:var(--muted);"></div>
+          </div>
         </div>
 
         <div class="card">
@@ -496,7 +507,12 @@
       document.getElementById('tab-push').style.display = tab === 'push' ? '' : 'none';
       document.getElementById('tab-health').style.display = tab === 'health' ? '' : 'none';
       if (tab === 'push') loadPushHistory();
-      if (tab === 'health') loadWhatsappQr();
+      if (tab === 'health') {
+        loadWhatsappQr();
+        startQrPolling();
+      } else {
+        stopQrPolling();
+      }
     }
 
     function setFilter(f) {
@@ -926,36 +942,98 @@
       `;
     }
 
+    let qrPollTimer = null;
+    let lastRenderedQr = null;
+
+    function startQrPolling() {
+      stopQrPolling();
+      qrPollTimer = setInterval(() => {
+        if (state.activeTab === 'health') loadWhatsappQr();
+      }, 2000);
+    }
+
+    function stopQrPolling() {
+      if (qrPollTimer) {
+        clearInterval(qrPollTimer);
+        qrPollTimer = null;
+      }
+    }
+
     async function loadWhatsappQr() {
       const textEl = document.getElementById('waStatusText');
       const box = document.getElementById('waQrContainer');
+      const phoneBox = document.getElementById('waPhonePairBox');
       try {
         const res = await api('/api/admin/whatsapp/qr');
         const d = res.data;
         if (!d.reachable) {
           textEl.textContent = 'WhatsApp Bot is not running on port 5001 yet.';
-          box.innerHTML = d.qr
-            ? `<p style="font-size:12px;color:var(--muted);">Last captured QR:</p><div class="qr-box"><img src="${esc(d.qr)}" alt="WhatsApp QR" /></div>`
-            : '';
+          if (d.qr && lastRenderedQr !== d.qr) {
+            lastRenderedQr = d.qr;
+            box.innerHTML = `<p style="font-size:12px;color:var(--muted);">Last captured QR:</p><div class="qr-box"><img src="${esc(d.qr)}" alt="WhatsApp QR" /></div>`;
+          }
           return;
         }
         if (d.status === 'connected') {
-          textEl.innerHTML = '<span class="pill green">WhatsApp is Connected and Ready</span>';
+          lastRenderedQr = null;
+          stopQrPolling();
+          const who = d.user?.phone ? ` (+${esc(d.user.phone)}${d.user.name ? ` · ${esc(d.user.name)}` : ''})` : '';
+          textEl.innerHTML = `<span class="pill green">WhatsApp Connected${who}</span>`;
           box.innerHTML = '';
+          if (phoneBox) phoneBox.style.display = 'none';
           return;
         }
-        textEl.textContent = `Bot state: ${d.status}. Open WhatsApp → Linked Devices → Link a Device and scan below.`;
-        box.innerHTML = d.qr
-          ? `<div class="qr-box"><img src="${esc(d.qr)}" alt="WhatsApp Pairing QR" /></div>`
-          : `<p style="font-size:13px;color:var(--amber);">Waiting for QR… ${esc(d.authNote || '')}</p>`;
+        if (phoneBox) phoneBox.style.display = '';
+        const ageText = typeof d.ageSeconds === 'number' ? ` · live QR (${d.ageSeconds}s old, auto-refreshes every 2s)` : '';
+        textEl.textContent = `State: ${d.status}${ageText}. Scan quickly in WhatsApp → Linked Devices → Link a Device.`;
+        if (d.qr) {
+          if (lastRenderedQr !== d.qr) {
+            lastRenderedQr = d.qr;
+            box.innerHTML = `<div class="qr-box"><img src="${esc(d.qr)}" alt="WhatsApp Pairing QR" /></div>`;
+          }
+        } else {
+          lastRenderedQr = null;
+          box.innerHTML = `<p style="font-size:13px;color:var(--amber);">Generating fresh QR… ${esc(d.authNote || '')}</p>`;
+        }
       } catch (err) {
         textEl.textContent = err.message;
       }
     }
 
     async function refreshQr() {
+      lastRenderedQr = null;
       await api('/api/admin/whatsapp/refresh-qr', { method: 'POST' }).catch(() => {});
-      setTimeout(loadWhatsappQr, 1500);
+      setTimeout(loadWhatsappQr, 1000);
+    }
+
+    async function resetWaAuth() {
+      lastRenderedQr = null;
+      await api('/api/admin/whatsapp/reset-auth', { method: 'POST' }).catch(() => {});
+      setTimeout(loadWhatsappQr, 1200);
+    }
+
+    async function requestWaPairingCode() {
+      const input = document.getElementById('waPairPhoneInput');
+      const out = document.getElementById('waPairCodeResult');
+      const phone = (input?.value || '').trim();
+      if (!phone) {
+        out.innerHTML = '<span style="color:var(--amber);">Enter your phone number with country code first (e.g. 919876543210).</span>';
+        return;
+      }
+      out.textContent = 'Requesting 8-digit code from WhatsApp…';
+      try {
+        const res = await api('/api/admin/whatsapp/pairing-code', {
+          method: 'POST',
+          body: JSON.stringify({ phoneNumber: phone }),
+        });
+        const formatted = String(res.data?.code || '').replace(/^(.{4})(.{4})$/, '$1-$2');
+        out.innerHTML = `<div style="padding:10px 12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--green);">
+          <div style="font-size:11px;color:var(--muted);">Enter this code in WhatsApp → Linked Devices → Link a Device → Link with phone number instead:</div>
+          <div style="font-size:22px;font-weight:800;letter-spacing:3px;color:var(--green);margin-top:4px;">${esc(formatted)}</div>
+        </div>`;
+      } catch (err) {
+        out.innerHTML = `<span style="color:var(--red);">${esc(err.message)}</span>`;
+      }
     }
 
     refreshAll();

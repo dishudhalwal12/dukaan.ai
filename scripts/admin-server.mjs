@@ -23,6 +23,8 @@ const PORT = 5055;
 const DASHBOARD_HTML_PATH = join(ROOT, 'scripts', 'admin-dashboard.html');
 const LOCAL_PUSH_LOG_PATH = join(ROOT, '.work', 'admin-push-history.json');
 const WHATSAPP_QR_CACHE_PATH = join(ROOT, '.work', 'whatsapp-qr.png');
+const WHATSAPP_LIVE_QR_JSON_PATH = join(ROOT, '.work', 'whatsapp-live-qr.json');
+const LOCAL_OPS_TOKEN_PATH = join(ROOT, '.work', 'local-ops-token');
 const BOT_BASE = 'http://127.0.0.1:5001';
 
 function loadRootEnv() {
@@ -133,11 +135,26 @@ function missingEnvVars() {
   return missing;
 }
 
-async function fetchBotJson(path, options = {}) {
+function readLocalOpsToken() {
   try {
+    if (!existsSync(LOCAL_OPS_TOKEN_PATH)) return '';
+    return readFileSync(LOCAL_OPS_TOKEN_PATH, 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+async function fetchBotJson(path, options = {}, { useLocalOps = false } = {}) {
+  try {
+    const headers = { ...(options.headers || {}) };
+    if (useLocalOps) {
+      const token = readLocalOpsToken();
+      if (token) headers['x-local-ops-token'] = token;
+    }
     const res = await fetch(`${BOT_BASE}${path}`, {
       ...options,
-      signal: AbortSignal.timeout(2500),
+      headers,
+      signal: AbortSignal.timeout(4000),
     });
     const text = await res.text();
     let json = null;
@@ -152,7 +169,19 @@ async function fetchBotJson(path, options = {}) {
   }
 }
 
+function readLiveQrFileSnapshot() {
+  try {
+    if (existsSync(WHATSAPP_LIVE_QR_JSON_PATH)) {
+      const parsed = JSON.parse(readFileSync(WHATSAPP_LIVE_QR_JSON_PATH, 'utf8'));
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {}
+  return null;
+}
+
 function readCachedQrDataUrl() {
+  const snap = readLiveQrFileSnapshot();
+  if (snap?.qr) return snap.qr;
   try {
     if (!existsSync(WHATSAPP_QR_CACHE_PATH)) return null;
     const buf = readFileSync(WHATSAPP_QR_CACHE_PATH);
@@ -412,21 +441,61 @@ async function handleApi(req, res, pathname, urlObj) {
 
   if (pathname === '/api/admin/whatsapp/qr' && req.method === 'GET') {
     const botStatus = await fetchBotJson('/api/status');
-    const qrRes = await fetchBotJson('/api/qr');
-    const cachedQr = readCachedQrDataUrl();
-    const status = botStatus.data?.status || (botStatus.ok ? 'unknown' : 'offline');
+    const localQrRes = await fetchBotJson('/ops/local/qr', {}, { useLocalOps: true });
+    const fileSnap = readLiveQrFileSnapshot();
+    const fallbackQr = readCachedQrDataUrl();
+
+    const status =
+      (localQrRes.ok && localQrRes.data?.status) ||
+      botStatus.data?.status ||
+      (botStatus.ok ? 'unknown' : 'offline');
+    const updatedAt =
+      (localQrRes.ok && localQrRes.data?.updatedAt) ||
+      fileSnap?.updatedAt ||
+      null;
+    const ageSeconds = updatedAt ? Math.max(0, Math.round((Date.now() - new Date(updatedAt).getTime()) / 1000)) : null;
+
     return sendJson(res, 200, {
       reachable: botStatus.ok,
+      localOpsReady: localQrRes.ok,
       status,
-      qr: qrRes.data?.qr || (status === 'qr_ready' || !botStatus.ok ? cachedQr : null),
-      raw: qrRes.data?.raw || null,
-      authNote: qrRes.status === 401 ? 'Bot /api/qr requires auth token; showing cached QR if available.' : null,
+      qr:
+        (localQrRes.ok ? localQrRes.data?.qr : null) ||
+        (status === 'qr_ready' || !botStatus.ok ? fallbackQr : null),
+      raw: localQrRes.ok ? localQrRes.data?.raw || null : null,
+      user: (localQrRes.ok ? localQrRes.data?.user : null) || fileSnap?.user || null,
+      updatedAt,
+      ageSeconds,
+      lastDisconnectCode: localQrRes.ok ? localQrRes.data?.lastDisconnectCode || null : null,
+      authNote:
+        botStatus.ok && !localQrRes.ok
+          ? 'Start WhatsApp bot with ENABLE_OPS_CONSOLE=1 for live local QR auto-refresh.'
+          : null,
     });
   }
 
   if (pathname === '/api/admin/whatsapp/refresh-qr' && req.method === 'POST') {
-    const refreshRes = await fetchBotJson('/api/refresh-qr', { method: 'POST' });
+    const refreshRes = await fetchBotJson('/ops/local/refresh-qr', { method: 'POST' }, { useLocalOps: true });
     return sendJson(res, refreshRes.ok ? 200 : 502, refreshRes.data || { error: refreshRes.error || 'Bot error' });
+  }
+
+  if (pathname === '/api/admin/whatsapp/reset-auth' && req.method === 'POST') {
+    const resetRes = await fetchBotJson('/ops/local/reset-auth', { method: 'POST' }, { useLocalOps: true });
+    return sendJson(res, resetRes.ok ? 200 : 502, resetRes.data || { error: resetRes.error || 'Bot error' });
+  }
+
+  if (pathname === '/api/admin/whatsapp/pairing-code' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const codeRes = await fetchBotJson(
+      '/ops/local/pairing-code',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phoneNumber: body.phoneNumber || '' }),
+      },
+      { useLocalOps: true }
+    );
+    return sendJson(res, codeRes.ok ? 200 : codeRes.status || 502, codeRes.data || { error: codeRes.error || 'Bot error' });
   }
 
   if (pathname === '/api/admin/push/history' && req.method === 'GET') {

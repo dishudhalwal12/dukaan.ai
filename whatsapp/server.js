@@ -3,6 +3,7 @@ import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { Readable } from 'node:stream';
+import crypto from 'node:crypto';
 import fs from 'fs';
 import dotenv from 'dotenv';
 import QRCode from 'qrcode';
@@ -104,9 +105,140 @@ let sock = null;
 let connectionStatus = 'disconnected'; // 'disconnected' | 'connecting' | 'qr_ready' | 'connected'
 let currentQR = null;
 let currentQRDataUrl = null;
+let currentQrUpdatedAt = null;
+let lastDisconnectCode = null;
 let userInfo = null;
 let sseClients = new Set();
 let webhookLogs = []; // recent 50 logs of webhook deliveries
+
+const WORK_DIR = path.resolve(__dirname, '..', '.work');
+const LIVE_QR_JSON_PATH = path.join(WORK_DIR, 'whatsapp-live-qr.json');
+const LIVE_QR_PNG_PATH = path.join(WORK_DIR, 'whatsapp-qr.png');
+const LOCAL_OPS_TOKEN_PATH = path.join(WORK_DIR, 'local-ops-token');
+const OPS_ENABLED = process.env.ENABLE_OPS_CONSOLE === '1';
+const localOpsToken = OPS_ENABLED ? crypto.randomBytes(24).toString('hex') : '';
+const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+if (OPS_ENABLED) {
+  try {
+    fs.mkdirSync(WORK_DIR, { recursive: true });
+    fs.writeFileSync(LOCAL_OPS_TOKEN_PATH, localOpsToken, { mode: 0o600 });
+  } catch (err) {
+    console.warn('[Ops Local] Could not write local ops token:', err?.message || err);
+  }
+}
+
+function persistLocalQrSnapshot() {
+  if (!OPS_ENABLED) return;
+  try {
+    fs.mkdirSync(WORK_DIR, { recursive: true });
+    const payload = {
+      status: connectionStatus,
+      qr: currentQRDataUrl,
+      raw: currentQR,
+      user: userInfo,
+      updatedAt: currentQrUpdatedAt || new Date().toISOString(),
+      lastDisconnectCode,
+    };
+    const tmpJson = `${LIVE_QR_JSON_PATH}.tmp`;
+    fs.writeFileSync(tmpJson, JSON.stringify(payload));
+    fs.renameSync(tmpJson, LIVE_QR_JSON_PATH);
+
+    if (typeof currentQRDataUrl === 'string' && currentQRDataUrl.startsWith('data:image/png;base64,')) {
+      const b64 = currentQRDataUrl.slice('data:image/png;base64,'.length);
+      const tmpPng = `${LIVE_QR_PNG_PATH}.tmp`;
+      fs.writeFileSync(tmpPng, Buffer.from(b64, 'base64'));
+      fs.renameSync(tmpPng, LIVE_QR_PNG_PATH);
+    }
+  } catch (err) {
+    console.warn('[Ops Local] Could not update live QR snapshot:', err?.message || err);
+  }
+}
+
+async function restartWhatsAppPairing({ wipeAuth = false } = {}) {
+  if (sock && connectionStatus !== 'connected') {
+    try {
+      sock.end();
+    } catch {}
+  }
+  if (wipeAuth) {
+    userInfo = null;
+    currentQR = null;
+    currentQRDataUrl = null;
+    currentQrUpdatedAt = null;
+    try {
+      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    } catch {}
+  } else {
+    try {
+      const credsPath = path.join(AUTH_DIR, 'creds.json');
+      if (fs.existsSync(credsPath)) {
+        const credsData = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+        if (!credsData.registered) {
+          fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+        }
+      }
+    } catch {}
+  }
+  persistLocalQrSnapshot();
+  initWhatsApp();
+}
+
+if (OPS_ENABLED) {
+  const requireLocalOps = (req, res, next) => {
+    const addr = String(req.socket?.remoteAddress || '').trim();
+    const provided = String(req.headers['x-local-ops-token'] || '');
+    const expectedBuf = Buffer.from(localOpsToken, 'utf8');
+    const providedBuf = Buffer.from(provided, 'utf8');
+    const tokenMatch =
+      expectedBuf.length > 0 &&
+      expectedBuf.length === providedBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, providedBuf);
+    if (!LOOPBACK_ADDRS.has(addr) || !tokenMatch) {
+      return res.status(403).json({ error: 'forbidden_local_ops_only' });
+    }
+    return next();
+  };
+
+  app.get('/ops/local/qr', requireLocalOps, (req, res) => {
+    res.json({
+      status: connectionStatus,
+      qr: currentQRDataUrl,
+      raw: currentQR,
+      user: userInfo,
+      updatedAt: currentQrUpdatedAt,
+      lastDisconnectCode,
+    });
+  });
+
+  app.post('/ops/local/refresh-qr', requireLocalOps, async (req, res) => {
+    await restartWhatsAppPairing({ wipeAuth: false });
+    res.json({ success: true, message: 'Refreshing QR code...' });
+  });
+
+  app.post('/ops/local/reset-auth', requireLocalOps, async (req, res) => {
+    await restartWhatsAppPairing({ wipeAuth: true });
+    res.json({ success: true, message: 'Cleared session and restarted pairing...' });
+  });
+
+  app.post('/ops/local/pairing-code', requireLocalOps, async (req, res) => {
+    const cleanNumber = String(req.body?.phoneNumber || '').replace(/\D/g, '');
+    if (cleanNumber.length < 8) {
+      return res.status(400).json({ error: 'Enter full phone number with country code (e.g. 919876543210)' });
+    }
+    if (!sock) {
+      return res.status(503).json({ error: 'WhatsApp socket not initialized yet; retry in 2 seconds' });
+    }
+    try {
+      const code = await sock.requestPairingCode(cleanNumber);
+      console.log(`[Baileys] Local-ops pairing code for ${cleanNumber}: ${code}`);
+      res.json({ success: true, code });
+    } catch (err) {
+      console.error('[Baileys] Local-ops pairing code error:', err?.message || err);
+      res.status(500).json({ error: err?.message || 'Failed to request pairing code' });
+    }
+  });
+}
 
 const logger = pino({ level: 'warn' });
 const rawMessageMap = new Map();
@@ -278,13 +410,16 @@ async function initWhatsApp() {
 
         if (qr) {
           currentQR = qr;
+          currentQrUpdatedAt = new Date().toISOString();
+          lastDisconnectCode = null;
           try {
-            currentQRDataUrl = await QRCode.toDataURL(qr);
+            currentQRDataUrl = await QRCode.toDataURL(qr, { width: 560, margin: 2 });
           } catch (e) {
             console.error('Failed to generate QR data URL:', e);
           }
 
           connectionStatus = 'qr_ready';
+          persistLocalQrSnapshot();
           console.log('\n================ WhatsApp QR Code ================');
           console.log('Scan this QR code with WhatsApp on your phone:');
           qrcodeTerminal.generate(qr, { small: true });
@@ -302,12 +437,15 @@ async function initWhatsApp() {
           connectionStatus = 'connected';
           currentQR = null;
           currentQRDataUrl = null;
+          currentQrUpdatedAt = new Date().toISOString();
+          lastDisconnectCode = null;
 
           userInfo = {
             id: sock.user?.id || '',
             phone: (sock.user?.id || '').replace(/@.*$/, '').replace(/:\d+/, ''),
             name: sock.user?.name || sock.user?.notify || 'WhatsApp User',
           };
+          persistLocalQrSnapshot();
 
           console.log(`\n🎉 [Baileys] Successfully connected as ${userInfo.phone} (${userInfo.name})!\n`);
           broadcastSSE({
@@ -322,6 +460,7 @@ async function initWhatsApp() {
 
         if (connection === 'close') {
           const statusCode = lastDisconnect?.error?.output?.statusCode;
+          lastDisconnectCode = statusCode || null;
           console.log(`[Baileys] Connection closed. Status Code: ${statusCode}`);
 
           if (statusCode === DisconnectReason.loggedOut) {
@@ -330,6 +469,7 @@ async function initWhatsApp() {
             userInfo = null;
             currentQR = null;
             currentQRDataUrl = null;
+            persistLocalQrSnapshot();
             try {
               fs.rmSync(AUTH_DIR, { recursive: true, force: true });
             } catch (e) {}
@@ -337,6 +477,7 @@ async function initWhatsApp() {
             setTimeout(() => initWhatsApp(), 2000);
           } else {
             connectionStatus = 'connecting';
+            persistLocalQrSnapshot();
             broadcastSSE({ type: 'status', status: 'connecting' });
             console.log('[Baileys] Reconnecting in 3 seconds...');
             setTimeout(() => initWhatsApp(), 3000);
