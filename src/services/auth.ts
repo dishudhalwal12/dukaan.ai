@@ -34,6 +34,38 @@ const failure = (error: { message?: string; code?: string; status?: number } | n
 
 /** Set while a Google sign-in has left the page and has not come back yet. */
 export const OAUTH_IN_PROGRESS_KEY = 'dukan-oauth-in-progress';
+const HANDLED_CODES_STORAGE_KEY = 'dukan-handled-oauth-codes';
+
+let oauthExchangeInFlight = false;
+
+export const setOAuthExchangeInFlight = (active: boolean): void => {
+  oauthExchangeInFlight = active;
+};
+
+export const isOAuthExchangeInFlight = (): boolean => oauthExchangeInFlight;
+
+export const hasHandledOAuthCode = (code: string): boolean => {
+  if (!code) return false;
+  try {
+    const raw = sessionStorage.getItem(HANDLED_CODES_STORAGE_KEY);
+    const list: string[] = raw ? JSON.parse(raw) : [];
+    return Array.isArray(list) && list.includes(code);
+  } catch {
+    return false;
+  }
+};
+
+export const markHandledOAuthCode = (code: string): void => {
+  if (!code) return;
+  try {
+    const raw = sessionStorage.getItem(HANDLED_CODES_STORAGE_KEY);
+    const list: string[] = raw ? JSON.parse(raw) : [];
+    const next = Array.from(new Set([...(Array.isArray(list) ? list : []), code])).slice(-10);
+    sessionStorage.setItem(HANDLED_CODES_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage unavailable
+  }
+};
 
 export const isOAuthPending = (): boolean => {
   try {

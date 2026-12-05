@@ -42,6 +42,7 @@ const PUBLIC_NAMES = new Set(['VITE_SUPABASE_ANON_KEY']);
 // Shapes that are always a leak inside the built bundle.
 const FORBIDDEN_SHAPES = [
   { label: 'Supabase secret key', re: /sb_secret_[A-Za-z0-9_-]{12,}/ },
+  { label: 'OpenCode API key', re: /\boc_[A-Za-z0-9_-]{20,}/ },
   { label: 'OpenRouter key', re: /sk-or-v1-[A-Za-z0-9]{20,}/ },
   { label: 'Groq key', re: /gsk_[A-Za-z0-9]{20,}/ },
   { label: 'private key block', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },

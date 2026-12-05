@@ -10,8 +10,9 @@
 export const isTauri = (): boolean =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
-const ORDER_CHANNEL_ID = 'dukan-orders';
-const ALERTS_CHANNEL_ID = 'dukaan_alerts_v2';
+const ORDER_CHANNEL_ID = 'dukaan_orders_v3';
+const DEALS_CHANNEL_ID = 'dukaan_deals_v3';
+const GENERAL_CHANNEL_ID = 'dukaan_general_v3';
 
 let channelReady = false;
 
@@ -48,12 +49,95 @@ export interface MobileDeviceInfo {
   timezone: string | null;
 }
 
+export interface NativeNotificationStatus {
+  supported: boolean;
+  platform: string;
+  granted: boolean;
+  notifications_enabled: boolean;
+  sound_enabled: boolean;
+  channel_blocked: boolean;
+}
+
 /**
- * Requests OS notification permission and ensures the Android high-importance
- * order alert channels exist. Safe no-op on Web/Vercel.
+ * Ensures the Android high-importance order, deals, and general alert channels exist
+ * when permission has already been granted (never auto-nags before the in-app prompt).
  */
+export async function ensureNotificationChannels(): Promise<void> {
+  if (!isTauri() || channelReady) return;
+  try {
+    const notif = await import('@tauri-apps/plugin-notification');
+    const granted = await notif.isPermissionGranted();
+    if (!granted) return;
+    channelReady = true;
+    for (const ch of [
+      {
+        id: ORDER_CHANNEL_ID,
+        name: 'Orders & Urgent Pings',
+        description: 'Loud crisp chime for new orders and urgent alerts',
+        sound: 'dukaan_order_chime',
+      },
+      {
+        id: DEALS_CHANNEL_ID,
+        name: 'Deals & Promos',
+        description: 'Pleasant chime for Dukaan promotions and feature launches',
+        sound: 'dukaan_deal_alert',
+      },
+      {
+        id: GENERAL_CHANNEL_ID,
+        name: 'General Updates',
+        description: 'Standard system notification sound for general updates',
+        sound: 'default',
+      },
+    ]) {
+      try {
+        await notif.createChannel({
+          id: ch.id,
+          name: ch.name,
+          description: ch.description,
+          importance: notif.Importance.High,
+          visibility: notif.Visibility.Public,
+          sound: ch.sound,
+          vibration: true,
+          lights: true,
+        });
+      } catch {
+        // createChannel is Android-only; iOS/desktop ignore it cleanly.
+      }
+    }
+  } catch (err) {
+    console.warn('[NativeBridge] ensureNotificationChannels failed:', err);
+  }
+}
+
 export async function initNativeNotifications(): Promise<void> {
-  if (!isTauri()) return;
+  await ensureNotificationChannels();
+}
+
+export async function getNativeNotificationStatus(): Promise<NativeNotificationStatus | null> {
+  if (!isTauri()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<NativeNotificationStatus>('plugin:dukaan-native|get_notification_status');
+  } catch {
+    try {
+      const notif = await import('@tauri-apps/plugin-notification');
+      const granted = await notif.isPermissionGranted();
+      return {
+        supported: true,
+        platform: 'unknown',
+        granted,
+        notifications_enabled: granted,
+        sound_enabled: granted,
+        channel_blocked: false,
+      };
+    } catch {
+      return null;
+    }
+  }
+}
+
+export async function requestNativeNotificationPermission(): Promise<boolean> {
+  if (!isTauri()) return false;
   try {
     const notif = await import('@tauri-apps/plugin-notification');
     let granted = await notif.isPermissionGranted();
@@ -61,37 +145,23 @@ export async function initNativeNotifications(): Promise<void> {
       const perm = await notif.requestPermission();
       granted = perm === 'granted';
     }
-    if (granted && !channelReady) {
-      channelReady = true;
-      for (const ch of [
-        {
-          id: ORDER_CHANNEL_ID,
-          name: 'New Orders',
-          description: 'Incoming WhatsApp and AI customer orders',
-        },
-        {
-          id: ALERTS_CHANNEL_ID,
-          name: 'Dukaan Orders & Alerts',
-          description: 'Orders and announcements from Dukaan',
-        },
-      ]) {
-        try {
-          await notif.createChannel({
-            id: ch.id,
-            name: ch.name,
-            description: ch.description,
-            importance: notif.Importance.High,
-            visibility: notif.Visibility.Public,
-            vibration: true,
-            lights: true,
-          });
-        } catch {
-          // createChannel is Android-only; iOS/desktop ignore it cleanly.
-        }
-      }
+    if (granted) {
+      await ensureNotificationChannels();
     }
+    return granted;
   } catch (err) {
-    console.warn('[NativeBridge] initNativeNotifications failed:', err);
+    console.warn('[NativeBridge] requestNativeNotificationPermission failed:', err);
+    return false;
+  }
+}
+
+export async function openNativeNotificationSettings(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('plugin:dukaan-native|open_notification_settings');
+  } catch (err) {
+    console.warn('[NativeBridge] openNativeNotificationSettings failed:', err);
   }
 }
 

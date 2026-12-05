@@ -2523,10 +2523,10 @@
           "markdownDescription": "Denies the unregister command without any pre-configured scope."
         },
         {
-          "description": "Allows reading Android FCM push token and native mobile device telemetry\n#### This default permission set includes:\n\n- `allow-get-fcm-token`\n- `allow-get-mobile-device-info`",
+          "description": "Allows reading Android FCM push token and native mobile device telemetry\n#### This default permission set includes:\n\n- `allow-get-fcm-token`\n- `allow-get-mobile-device-info`\n- `allow-get-notification-status`\n- `allow-open-notification-settings`",
           "type": "string",
           "const": "dukaan-native:default",
-          "markdownDescription": "Allows reading Android FCM push token and native mobile device telemetry\n#### This default permission set includes:\n\n- `allow-get-fcm-token`\n- `allow-get-mobile-device-info`"
+          "markdownDescription": "Allows reading Android FCM push token and native mobile device telemetry\n#### This default permission set includes:\n\n- `allow-get-fcm-token`\n- `allow-get-mobile-device-info`\n- `allow-get-notification-status`\n- `allow-open-notification-settings`"
         },
         {
           "description": "Enables the get_fcm_token command without any pre-configured scope.",
@@ -2541,6 +2541,18 @@
           "markdownDescription": "Enables the get_mobile_device_info command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_notification_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "dukaan-native:allow-get-notification-status",
+          "markdownDescription": "Enables the get_notification_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_notification_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "dukaan-native:allow-open-notification-settings",
+          "markdownDescription": "Enables the open_notification_settings command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_fcm_token command without any pre-configured scope.",
           "type": "string",
           "const": "dukaan-native:deny-get-fcm-token",
@@ -2551,6 +2563,18 @@
           "type": "string",
           "const": "dukaan-native:deny-get-mobile-device-info",
           "markdownDescription": "Denies the get_mobile_device_info command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_notification_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "dukaan-native:deny-get-notification-status",
+          "markdownDescription": "Denies the get_notification_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_notification_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "dukaan-native:deny-open-notification-settings",
+          "markdownDescription": "Denies the open_notification_settings command without any pre-configured scope."
         },
         {
           "description": "Enables the impact_feedback command without any pre-configured scope.",

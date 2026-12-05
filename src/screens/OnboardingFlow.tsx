@@ -24,7 +24,7 @@ const NameStep: React.FC<{ onNext: (name: string) => void }> = ({ onNext }) => {
   };
 
   return (
-    <div className="bg-[#1A1A1A] rounded-2xl p-6 max-w-sm w-full text-center shadow-lg max-h-[90dvh] overflow-y-auto overscroll-contain">
+    <div className="bg-[#1A1A1A] rounded-2xl p-6 max-w-sm w-full text-center shadow-lg max-h-[calc(100dvh-env(safe-area-inset-top)-var(--kb-height,0px)-24px)] overflow-y-auto overscroll-contain">
       <h2 className="text-white text-2xl font-bold mb-6">What should we call you?</h2>
       <div className="mb-6">
         <input
@@ -75,7 +75,7 @@ const StoreDetailsStep: React.FC<{ onNext: (details: { storeName: string; storeC
   const canContinue = Boolean(storeName.trim() && storeCategory.trim());
 
   return (
-    <div className="bg-[#1A1A1A] rounded-2xl p-6 max-w-sm w-full text-center shadow-lg max-h-[90dvh] overflow-y-auto overscroll-contain">
+    <div className="bg-[#1A1A1A] rounded-2xl p-6 max-w-sm w-full text-center shadow-lg max-h-[calc(100dvh-env(safe-area-inset-top)-var(--kb-height,0px)-24px)] overflow-y-auto overscroll-contain">
       <h2 className="text-white text-2xl font-bold mb-6">Set up your store</h2>
       <div className="space-y-6 text-left">
         <div>
@@ -142,7 +142,7 @@ const LanguageStep: React.FC<{ onNext: () => void }> = ({ onNext }) => {
   const { language, setLanguage, t } = useLanguage();
 
   return (
-    <div className="bg-[#1A1A1A] rounded-2xl p-6 max-w-sm w-full shadow-lg flex flex-col max-h-[80dvh]">
+    <div className="bg-[#1A1A1A] rounded-2xl p-6 max-w-sm w-full shadow-lg flex flex-col max-h-[calc(100dvh-env(safe-area-inset-top)-var(--kb-height,0px)-24px)] overflow-y-auto overscroll-contain">
       <h2 className="text-white text-2xl font-bold mb-1 text-center">{t('onboarding_language_title')}</h2>
       <p className="text-neutral-400 text-xs text-center mb-4">{t('onboarding_language_hint')}</p>
 
@@ -770,7 +770,7 @@ const OnboardingFlow: React.FC<OnboardingFlowProps> = ({ onComplete }) => {
 
 
   return (
-    <div className="fixed inset-0 bg-black bg-opacity-50 backdrop-blur-sm flex items-center justify-center p-4 z-50 overflow-y-auto overscroll-contain pb-[calc(1rem+var(--kb-height,0px))]">
+    <div className="fixed inset-0 bg-black bg-opacity-50 backdrop-blur-sm flex items-center justify-center p-4 pt-[max(1rem,env(safe-area-inset-top))] z-50 overflow-y-auto overscroll-contain pb-[calc(1rem+var(--kb-height,0px))]">
         {step === 'name' && <NameStep onNext={handleNameNext} />}
         {step === 'language' && <LanguageStep onNext={handleLanguageNext} />}
         {step === 'storeDetails' && <StoreDetailsStep onNext={handleStoreDetailsNext} />}

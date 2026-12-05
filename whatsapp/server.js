@@ -18,7 +18,13 @@ import { registryStatus, mirrorOrder } from './dukanCloud.js';
 import { installPosRoutes } from './posStatic.js';
 import { createApiAuth } from './apiAuth.js';
 import { corsOptionsFor, parseOrigins, FIRST_PARTY_ORIGINS } from './corsPolicy.js';
-import { buildUpstreamRequest, resolveModelConfig } from './aiProxy.js';
+import {
+  buildAiCandidateRequests,
+  buildOpenCodeRequest,
+  buildUpstreamRequest,
+  resolveModelConfig,
+  resolveOpenCodeConfig,
+} from './aiProxy.js';
 import { resolveLocation } from './locationFetcher.js';
 import { transcribeAudioMessage } from './audioTranscriber.js';
 import {
@@ -259,6 +265,31 @@ if (OPS_ENABLED) {
 
 const logger = pino({ level: 'warn' });
 const rawMessageMap = new Map();
+const processedInboundIds = new Set();
+const recentTriggerReplies = new Map();
+const customerTurnQueues = new Map();
+
+function markInboundSeen(msgId) {
+  if (!msgId) return true;
+  if (processedInboundIds.has(msgId)) return false;
+  processedInboundIds.add(msgId);
+  if (processedInboundIds.size > 2000) {
+    const oldest = processedInboundIds.values().next().value;
+    processedInboundIds.delete(oldest);
+  }
+  return true;
+}
+
+function enqueueCustomerTurn(key, fn) {
+  const prev = customerTurnQueues.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn).finally(() => {
+    if (customerTurnQueues.get(key) === next) {
+      customerTurnQueues.delete(key);
+    }
+  });
+  customerTurnQueues.set(key, next);
+  return next;
+}
 
 // Helper to push Server-Sent Events to all connected browser clients
 function broadcastSSE(data) {
@@ -505,12 +536,17 @@ async function initWhatsApp() {
       // Incoming messages
       if (events['messages.upsert']) {
         const upsert = events['messages.upsert'];
+        const isHistorySync = upsert.type && upsert.type !== 'notify';
         for (const msg of upsert.messages) {
           if (!msg.message) continue;
+          const msgId = msg.key?.id;
+          if (msgId && !markInboundSeen(msgId)) {
+            continue;
+          }
 
           // Cache raw message for retries
-          if (msg.key.id) {
-            rawMessageMap.set(msg.key.id, msg.message);
+          if (msgId) {
+            rawMessageMap.set(msgId, msg.message);
             if (rawMessageMap.size > 500) {
               const firstKey = rawMessageMap.keys().next().value;
               rawMessageMap.delete(firstKey);
@@ -590,17 +626,31 @@ async function initWhatsApp() {
             message: messageRecord,
           });
 
-          // Forward to n8n webhook if it's an incoming message
-          if (!fromMe && (text || locationData)) {
+          // Forward to n8n webhook if it's an incoming live message
+          if (!fromMe && !isHistorySync && (text || locationData)) {
             forwardToN8n(messageRecord);
 
             // Dukan AI Bot order automation (for individual customer chats)
             if (!isGroup) {
-              if (!dukanBot.shouldEngage(remoteJid, text)) {
-                // Not engaged: the bot only answers after the customer sends "/hey".
-                // Personal contacts messaging the shopkeeper's number are left untouched.
-                console.log(`[Dukan Bot] Ignored (no "/hey" trigger): ${remoteJid}`);
-              } else {
+              const turnKey = customerPhone || remoteJid;
+              void enqueueCustomerTurn(turnKey, async () => {
+                // Guard against Baileys delivering an identical /hey trigger twice across @lid and @s.whatsapp.net
+                const normText = String(text || '').trim().toLowerCase();
+                if (/^\/hey\b/.test(normText)) {
+                  const prevAt = recentTriggerReplies.get(turnKey) || 0;
+                  if (Date.now() - prevAt < 4000) {
+                    console.log(`[Dukan Bot] Suppressed duplicate /hey for ${turnKey} (${remoteJid})`);
+                    return;
+                  }
+                  recentTriggerReplies.set(turnKey, Date.now());
+                }
+
+                if (!dukanBot.shouldEngage(remoteJid, text)) {
+                  // Not engaged: the bot only answers after the customer sends "/hey".
+                  // Personal contacts messaging the shopkeeper's number are left untouched.
+                  console.log(`[Dukan Bot] Ignored (no "/hey" trigger): ${remoteJid}`);
+                  return;
+                }
                 try {
                   const botResult = await dukanBot.handleMessage(messageRecord, sock, locationData);
                   if (botResult?.reply) {
@@ -640,7 +690,7 @@ async function initWhatsApp() {
                 } catch (botErr) {
                   console.error('[Dukan Bot Error]:', botErr);
                 }
-              }
+              });
             }
           }
         }
@@ -689,36 +739,81 @@ function aiConfig() {
 }
 
 app.post('/api/ai/chat/completions', async (req, res) => {
-  const apiKey = process.env.OPENROUTER_API_KEY || '';
-  if (!apiKey) {
+  const sessionId =
+    req.get('x-opencode-session') ||
+    (req.auth?.userId ? `pos-${req.auth.userId}` : 'dukaan-pos-proxy');
+  const candidates = buildAiCandidateRequests({
+    body: req.body,
+    env: process.env,
+    referer: `${req.protocol}://${req.get('host')}`,
+    title: 'Dukaan.AI',
+    sessionId,
+  });
+
+  if (candidates.length === 0) {
     return res.status(503).json({ error: 'ai_not_configured' });
   }
 
-  try {
-    const { url, init } = buildUpstreamRequest({
-      body: req.body,
-      apiKey,
-      referer: `${req.protocol}://${req.get('host')}`,
-      title: 'Dukaan.AI',
-      ...aiConfig(),
-    });
+  let lastStatus = 502;
+  let lastText = '';
+  let lastContentType = 'application/json';
 
-    const upstream = await fetch(url, init);
-    res.status(upstream.status);
-    const contentType = upstream.headers.get('content-type');
-    if (contentType) res.setHeader('Content-Type', contentType);
+  for (const candidate of candidates) {
+    try {
+      const upstream = await fetch(candidate.url, candidate.init);
+      const contentType = upstream.headers.get('content-type') || 'application/json';
 
-    if (req.body && req.body.stream && upstream.ok && upstream.body) {
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('X-Accel-Buffering', 'no');
-      Readable.fromWeb(upstream.body).pipe(res);
-      return;
+      if (req.body && req.body.stream && upstream.ok && upstream.body) {
+        res.status(upstream.status);
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('X-Accel-Buffering', 'no');
+        Readable.fromWeb(upstream.body).pipe(res);
+        return;
+      }
+
+      const rawText = await upstream.text();
+      if (upstream.ok) {
+        let hasUsableContent = true;
+        try {
+          const parsed = JSON.parse(rawText);
+          const content = parsed?.choices?.[0]?.message?.content;
+          if (typeof content === 'string' && !content.trim()) {
+            hasUsableContent = false;
+          }
+        } catch {
+          // Non-JSON ok response is passed through as-is
+        }
+        if (hasUsableContent) {
+          res.status(upstream.status);
+          res.setHeader('Content-Type', contentType);
+          res.send(rawText);
+          return;
+        }
+        console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) returned empty content; trying fallback.`);
+        lastStatus = 502;
+        lastText = rawText;
+        lastContentType = contentType;
+        continue;
+      }
+
+      console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) HTTP ${upstream.status}`);
+      lastStatus = upstream.status;
+      lastText = rawText;
+      lastContentType = contentType;
+    } catch (err) {
+      console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) failed:`, err?.message || err);
     }
+  }
 
-    res.send(await upstream.text());
-  } catch (err) {
-    console.error('[AI Proxy] upstream failed:', err?.message || err);
-    if (!res.headersSent) res.status(502).json({ error: 'ai_upstream_failed' });
+  if (!res.headersSent) {
+    res.status(lastStatus);
+    if (lastText) {
+      res.setHeader('Content-Type', lastContentType);
+      res.send(lastText);
+    } else {
+      res.json({ error: 'ai_upstream_failed' });
+    }
   }
 });
 
@@ -977,24 +1072,36 @@ app.post('/api/logout', async (req, res) => {
 
 // Get AI Config
 app.get('/api/dukan/ai-config', (req, res) => {
+  const oc = resolveOpenCodeConfig(process.env);
+  const hasOpenCode = Boolean(oc.apiKey);
   const hasGroq = Boolean(process.env.GROQ_API_KEY && process.env.GROQ_API_KEY.trim());
+  const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY && process.env.OPENROUTER_API_KEY.trim());
   res.json({
-    hasApiKey: hasGroq || Boolean(process.env.OPENROUTER_API_KEY && process.env.OPENROUTER_API_KEY.trim()),
-    model: hasGroq ? (process.env.GROQ_MODEL || 'qwen/qwen3.8-27b') : (process.env.OPENROUTER_MODEL || 'openrouter/free'),
-    provider: hasGroq ? 'Groq' : 'OpenRouter'
+    hasApiKey: hasOpenCode || hasGroq || hasOpenRouter,
+    model: hasOpenCode
+      ? oc.model
+      : hasGroq
+        ? (process.env.GROQ_MODEL || 'qwen/qwen3.8-27b')
+        : (process.env.OPENROUTER_MODEL || 'openrouter/free'),
+    provider: hasOpenCode ? 'OpenCode Go' : hasGroq ? 'Groq' : 'OpenRouter',
   });
 });
 
-// Update AI Config (Save Groq or OpenRouter Key & Model)
+// Update AI Config (Save OpenCode Go, Groq or OpenRouter Key & Model)
 app.post('/api/dukan/ai-config', (req, res) => {
   const { apiKey, model, provider } = req.body;
-  const isGroq = provider === 'Groq' || (apiKey && apiKey.trim().startsWith('gsk_'));
+  const trimmedKey = typeof apiKey === 'string' ? apiKey.trim() : undefined;
+  const isOpenCode = provider === 'OpenCode Go' || (trimmedKey && trimmedKey.startsWith('oc_'));
+  const isGroq = !isOpenCode && (provider === 'Groq' || (trimmedKey && trimmedKey.startsWith('gsk_')));
 
-  if (isGroq) {
-    if (apiKey !== undefined) process.env.GROQ_API_KEY = apiKey.trim();
+  if (isOpenCode) {
+    if (trimmedKey !== undefined) process.env.OPENCODE_API_KEY = trimmedKey;
+    if (model) process.env.OPENCODE_MODEL = model.trim();
+  } else if (isGroq) {
+    if (trimmedKey !== undefined) process.env.GROQ_API_KEY = trimmedKey;
     if (model) process.env.GROQ_MODEL = model.trim();
   } else {
-    if (apiKey !== undefined) process.env.OPENROUTER_API_KEY = apiKey.trim();
+    if (trimmedKey !== undefined) process.env.OPENROUTER_API_KEY = trimmedKey;
     if (model) process.env.OPENROUTER_MODEL = model.trim();
   }
 
@@ -1002,29 +1109,23 @@ app.post('/api/dukan/ai-config', (req, res) => {
   try {
     const envPath = path.resolve(process.cwd(), '.env');
     let envContent = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+    const upsertEnv = (k, v) => {
+      if (envContent.includes(`${k}=`)) {
+        envContent = envContent.replace(new RegExp(`${k}=.*`, 'g'), `${k}=${v}`);
+      } else {
+        envContent += `\n${k}=${v}\n`;
+      }
+    };
 
-    if (isGroq) {
-      if (envContent.includes('GROQ_API_KEY=')) {
-        envContent = envContent.replace(/GROQ_API_KEY=.*/g, `GROQ_API_KEY=${process.env.GROQ_API_KEY || ''}`);
-      } else {
-        envContent += `\nGROQ_API_KEY=${process.env.GROQ_API_KEY || ''}\n`;
-      }
-      if (envContent.includes('GROQ_MODEL=')) {
-        envContent = envContent.replace(/GROQ_MODEL=.*/g, `GROQ_MODEL=${process.env.GROQ_MODEL || 'qwen/qwen3.8-27b'}`);
-      } else {
-        envContent += `\nGROQ_MODEL=${process.env.GROQ_MODEL || 'qwen/qwen3.8-27b'}\n`;
-      }
+    if (isOpenCode) {
+      upsertEnv('OPENCODE_API_KEY', process.env.OPENCODE_API_KEY || '');
+      upsertEnv('OPENCODE_MODEL', process.env.OPENCODE_MODEL || 'deepseek-v4.1-flash');
+    } else if (isGroq) {
+      upsertEnv('GROQ_API_KEY', process.env.GROQ_API_KEY || '');
+      upsertEnv('GROQ_MODEL', process.env.GROQ_MODEL || 'qwen/qwen3.8-27b');
     } else {
-      if (envContent.includes('OPENROUTER_API_KEY=')) {
-        envContent = envContent.replace(/OPENROUTER_API_KEY=.*/g, `OPENROUTER_API_KEY=${process.env.OPENROUTER_API_KEY || ''}`);
-      } else {
-        envContent += `\nOPENROUTER_API_KEY=${process.env.OPENROUTER_API_KEY || ''}\n`;
-      }
-      if (envContent.includes('OPENROUTER_MODEL=')) {
-        envContent = envContent.replace(/OPENROUTER_MODEL=.*/g, `OPENROUTER_MODEL=${process.env.OPENROUTER_MODEL || 'openrouter/free'}`);
-      } else {
-        envContent += `\nOPENROUTER_MODEL=${process.env.OPENROUTER_MODEL || 'openrouter/free'}\n`;
-      }
+      upsertEnv('OPENROUTER_API_KEY', process.env.OPENROUTER_API_KEY || '');
+      upsertEnv('OPENROUTER_MODEL', process.env.OPENROUTER_MODEL || 'openrouter/free');
     }
 
     fs.writeFileSync(envPath, envContent);
@@ -1032,21 +1133,66 @@ app.post('/api/dukan/ai-config', (req, res) => {
     console.error('Failed to update .env:', err.message);
   }
 
+  const oc = resolveOpenCodeConfig(process.env);
+  const hasOpenCode = Boolean(oc.apiKey);
   const hasGroq = Boolean(process.env.GROQ_API_KEY && process.env.GROQ_API_KEY.trim());
   res.json({
     success: true,
-    hasApiKey: hasGroq || Boolean(process.env.OPENROUTER_API_KEY && process.env.OPENROUTER_API_KEY.trim()),
-    model: hasGroq ? (process.env.GROQ_MODEL || 'qwen/qwen3.8-27b') : (process.env.OPENROUTER_MODEL || 'openrouter/free'),
-    provider: hasGroq ? 'Groq' : 'OpenRouter'
+    hasApiKey: hasOpenCode || hasGroq || Boolean(process.env.OPENROUTER_API_KEY && process.env.OPENROUTER_API_KEY.trim()),
+    model: hasOpenCode ? oc.model : hasGroq ? (process.env.GROQ_MODEL || 'qwen/qwen3.8-27b') : (process.env.OPENROUTER_MODEL || 'openrouter/free'),
+    provider: hasOpenCode ? 'OpenCode Go' : hasGroq ? 'Groq' : 'OpenRouter'
   });
 });
 
-// Test AI Connection (Groq or OpenRouter)
+// Test AI Connection (OpenCode Go primary, then Groq or OpenRouter)
 app.post('/api/dukan/ai-test', async (req, res) => {
+  const oc = resolveOpenCodeConfig(process.env);
   const groqKey = (process.env.GROQ_API_KEY || '').trim();
   const groqModel = (process.env.GROQ_MODEL || 'qwen/qwen3.8-27b').trim();
   const openRouterKey = (process.env.OPENROUTER_API_KEY || '').trim();
   const openRouterModel = (process.env.OPENROUTER_MODEL || 'openrouter/free').trim();
+
+  if (oc.apiKey) {
+    try {
+      const startTime = Date.now();
+      const { url, init } = buildOpenCodeRequest({
+        body: {
+          messages: [
+            { role: 'system', content: 'You are Bhaiya from Dukan shop. Reply cleanly in 1 warm sentence.' },
+            { role: 'user', content: 'Bhaiya, Maggi hai kya?' }
+          ],
+          temperature: 0.5,
+          max_tokens: 1000,
+        },
+        apiKey: oc.apiKey,
+        baseUrl: oc.baseUrl,
+        model: oc.model,
+        sessionId: 'dukaan-ai-connectivity-test',
+        reasoningEffort: 'low',
+      });
+      const response = await fetch(url, init);
+      const data = await response.json();
+      const durationMs = Date.now() - startTime;
+      if (!response.ok) {
+        return res.status(response.status).json({
+          success: false,
+          error: data.error?.message || `HTTP ${response.status}`,
+          durationMs,
+        });
+      }
+      const reply = data.choices?.[0]?.message?.content || 'No text returned';
+      return res.json({
+        success: true,
+        model: oc.model,
+        provider: 'OpenCode Go',
+        reply,
+        durationMs,
+      });
+    } catch (err) {
+      console.error('[AI Test OpenCode Go] Error:', err?.message || err);
+      return res.status(500).json({ success: false, error: 'AI connectivity test failed' });
+    }
+  }
 
   if (groqKey) {
     try {

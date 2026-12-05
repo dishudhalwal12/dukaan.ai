@@ -18,13 +18,33 @@ import { generateRandomPhoneNumber } from './utils/phone.ts';
 import Toast from './components/Toast.tsx';
 import AuthModal from './components/AuthModal.tsx';
 import WelcomeBackModal from './components/WelcomeBackModal.tsx';
+import NotificationPermissionModal, { NOTIF_PROMPT_DISMISSED_KEY } from './components/NotificationPermissionModal.tsx';
 import EmailConfirmScreen from './components/EmailConfirmScreen.tsx';
 import { captureEmailConfirmParams, readEmailConfirmParams } from './utils/confirmLink.ts';
 import type { ConfirmParams } from './utils/confirmLink.ts';
 import { supabase, isSupabaseConfigured } from './supabase.ts';
 import { installMobileViewport } from './utils/mobileViewport.ts';
-import { initNativeNotifications, isTauri, notifyNewOrder, triggerHaptic, registerDeepLinkListener } from './utils/nativeBridge.ts';
-import { listenToAuthState, signOutUser, User, getAuthUrlError, isOAuthPending, clearOAuthPending, abandonPendingOAuth } from './services/auth.ts';
+import {
+  getNativeNotificationStatus,
+  initNativeNotifications,
+  isTauri,
+  notifyNewOrder,
+  triggerHaptic,
+  registerDeepLinkListener,
+} from './utils/nativeBridge.ts';
+import {
+  listenToAuthState,
+  signOutUser,
+  User,
+  getAuthUrlError,
+  isOAuthPending,
+  clearOAuthPending,
+  abandonPendingOAuth,
+  setOAuthExchangeInFlight,
+  isOAuthExchangeInFlight,
+  hasHandledOAuthCode,
+  markHandledOAuthCode,
+} from './services/auth.ts';
 import { syncOrdersToCloud, syncOnLogin, syncDeviceSessionOnceForAppLoad, syncMerchantPreferencesOnceForAppLoad, syncUserIdentityOnceForAppLoad, syncPushTokenToCloud, deactivatePushTokenInCloud, isNewSignupForWalkthrough, fetchOrdersFromCloud, updateOrderStatusInCloud } from './services/cloudSync.ts';
 import { hasStoreLocation, saveStoreLocation } from './utils/location.ts';
 import { getInstallId } from './utils/telemetry.ts';
@@ -111,6 +131,7 @@ const AppContent: React.FC = () => {
   const pollPrimedRef = useRef(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [welcomeBackName, setWelcomeBackName] = useState<string | null>(null);
+  const [showNotifPrompt, setShowNotifPrompt] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
 
@@ -158,14 +179,14 @@ const AppContent: React.FC = () => {
     });
   }, []);
 
-  // Initialize native OS notifications and handle custom-scheme deep links (e.g. dukaan://auth/callback)
+  // Initialize native OS notification channels and handle custom-scheme deep links (e.g. dukaan://auth/callback)
   useEffect(() => {
     void initNativeNotifications();
 
     const onResumeCheck = () => {
       if (document.visibilityState !== 'visible' || !isOAuthPending()) return;
       window.setTimeout(async () => {
-        if (!isOAuthPending()) return;
+        if (!isOAuthPending() || isOAuthExchangeInFlight()) return;
         let hasSession = false;
         try {
           const { data } = await supabase.auth.getSession();
@@ -173,8 +194,9 @@ const AppContent: React.FC = () => {
         } catch {
           hasSession = false;
         }
+        if (isOAuthExchangeInFlight()) return;
         abandonPendingOAuth(hasSession);
-      }, 1500);
+      }, 3500);
     };
     document.addEventListener('visibilitychange', onResumeCheck);
 
@@ -193,21 +215,34 @@ const AppContent: React.FC = () => {
 
         if (errorDesc) {
           clearOAuthPending();
-          setError(decodeURIComponent(errorDesc.replace(/\+/g, ' ')));
+          const { data: sessData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+          if (!sessData?.session?.user && !currentUserRef.current) {
+            setError(decodeURIComponent(errorDesc.replace(/\+/g, ' ')));
+          }
           return;
         }
 
         if (code && isSupabaseConfigured()) {
-          if (handledAuthCodes.has(code)) return;
+          if (handledAuthCodes.has(code) || hasHandledOAuthCode(code)) return;
           handledAuthCodes.add(code);
-          markFreshSignIn();
-          const { data, error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
-          clearOAuthPending();
-          if (exchangeError) {
-            setError(exchangeError.message);
-          } else if (data?.session?.user) {
-            void syncDeviceSessionOnceForAppLoad();
-            void syncPushTokenToCloud(data.session.user.id);
+          markHandledOAuthCode(code);
+          setOAuthExchangeInFlight(true);
+          try {
+            markFreshSignIn();
+            const { data, error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
+            clearOAuthPending();
+            if (exchangeError) {
+              const { data: sessData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+              if (!sessData?.session?.user && !currentUserRef.current) {
+                setError(exchangeError.message);
+              }
+            } else if (data?.session?.user) {
+              setError(null);
+              void syncDeviceSessionOnceForAppLoad();
+              void syncPushTokenToCloud(data.session.user.id);
+            }
+          } finally {
+            setOAuthExchangeInFlight(false);
           }
           return;
         }
@@ -215,17 +250,26 @@ const AppContent: React.FC = () => {
         const accessToken = hashParams.get('access_token');
         const refreshToken = hashParams.get('refresh_token');
         if (accessToken && refreshToken && isSupabaseConfigured()) {
-          markFreshSignIn();
-          const { data, error: sessionError } = await supabase.auth.setSession({
-            access_token: accessToken,
-            refresh_token: refreshToken,
-          });
-          clearOAuthPending();
-          if (sessionError) {
-            setError(sessionError.message);
-          } else if (data?.session?.user) {
-            void syncDeviceSessionOnceForAppLoad();
-            void syncPushTokenToCloud(data.session.user.id);
+          setOAuthExchangeInFlight(true);
+          try {
+            markFreshSignIn();
+            const { data, error: sessionError } = await supabase.auth.setSession({
+              access_token: accessToken,
+              refresh_token: refreshToken,
+            });
+            clearOAuthPending();
+            if (sessionError) {
+              const { data: sessData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+              if (!sessData?.session?.user && !currentUserRef.current) {
+                setError(sessionError.message);
+              }
+            } else if (data?.session?.user) {
+              setError(null);
+              void syncDeviceSessionOnceForAppLoad();
+              void syncPushTokenToCloud(data.session.user.id);
+            }
+          } finally {
+            setOAuthExchangeInFlight(false);
           }
           return;
         }
@@ -342,6 +386,7 @@ const AppContent: React.FC = () => {
       }
 
       if (user) {
+        setError(null);
         setShowAuthModal(false); // Close modal on successful authentication
         localStorage.removeItem('dukan-guest-mode');
         localStorage.removeItem('dukan-oauth-in-progress');
@@ -933,6 +978,30 @@ const AppContent: React.FC = () => {
     window.setTimeout(() => setIsWalkthroughActive(true), 500);
   }, []);
 
+  // Prompt for Android notification permission cleanly in-app (never on Web).
+  useEffect(() => {
+    if (!isTauri() || !currentUser || showOnboarding || showAuthModal || welcomeBackName || newOrderForPopup) {
+      return;
+    }
+    try {
+      if (localStorage.getItem(NOTIF_PROMPT_DISMISSED_KEY) === 'true') return;
+    } catch {
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      const st = await getNativeNotificationStatus();
+      if (cancelled || !st || !st.supported) return;
+      if (!st.granted || st.channel_blocked || !st.sound_enabled) {
+        setShowNotifPrompt(true);
+      }
+    }, 900);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [currentUser, showOnboarding, showAuthModal, welcomeBackName, newOrderForPopup]);
+
   // The tour is compulsory for eligible accounts on Web; paused inside Tauri mobile.
   useEffect(() => {
     if (isTauri()) return;
@@ -1057,9 +1126,27 @@ const AppContent: React.FC = () => {
         {welcomeBackName && (
           <WelcomeBackModal name={welcomeBackName} onContinue={() => setWelcomeBackName(null)} />
         )}
+        <NotificationPermissionModal
+          isOpen={showNotifPrompt}
+          onGranted={() => {
+            setShowNotifPrompt(false);
+            if (currentUser?.id) void syncPushTokenToCloud(currentUser.id);
+          }}
+          onDismiss={() => {
+            setShowNotifPrompt(false);
+            try {
+              localStorage.setItem(NOTIF_PROMPT_DISMISSED_KEY, 'true');
+            } catch {
+              // Ignore storage unavailable
+            }
+          }}
+        />
         {showAuthModal && (
           <AuthModal 
-            onSuccess={() => setShowAuthModal(false)} 
+            onSuccess={() => {
+              setError(null);
+              setShowAuthModal(false);
+            }} 
             onOpenPrivacy={() => setShowPrivacy(true)}
           />
         )}

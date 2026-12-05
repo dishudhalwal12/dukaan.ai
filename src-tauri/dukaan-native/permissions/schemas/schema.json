@@ -319,10 +319,34 @@
           "markdownDescription": "Denies the get_mobile_device_info command without any pre-configured scope."
         },
         {
-          "description": "Allows reading Android FCM push token and native mobile device telemetry\n#### This default permission set includes:\n\n- `allow-get-fcm-token`\n- `allow-get-mobile-device-info`",
+          "description": "Enables the get_notification_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-notification-status",
+          "markdownDescription": "Enables the get_notification_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_notification_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-notification-status",
+          "markdownDescription": "Denies the get_notification_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_notification_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-notification-settings",
+          "markdownDescription": "Enables the open_notification_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_notification_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-notification-settings",
+          "markdownDescription": "Denies the open_notification_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Allows reading Android FCM push token and native mobile device telemetry\n#### This default permission set includes:\n\n- `allow-get-fcm-token`\n- `allow-get-mobile-device-info`\n- `allow-get-notification-status`\n- `allow-open-notification-settings`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Allows reading Android FCM push token and native mobile device telemetry\n#### This default permission set includes:\n\n- `allow-get-fcm-token`\n- `allow-get-mobile-device-info`"
+          "markdownDescription": "Allows reading Android FCM push token and native mobile device telemetry\n#### This default permission set includes:\n\n- `allow-get-fcm-token`\n- `allow-get-mobile-device-info`\n- `allow-get-notification-status`\n- `allow-open-notification-settings`"
         }
       ]
     }

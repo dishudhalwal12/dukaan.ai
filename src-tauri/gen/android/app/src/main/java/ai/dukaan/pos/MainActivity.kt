@@ -6,7 +6,9 @@ import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import kotlin.math.max
 
 class MainActivity : TauriActivity() {
   private var dukaanWebView: WebView? = null
@@ -16,15 +18,24 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
-    DukaanFirebaseMessagingService.ensureAlertsNotificationChannel(this)
+
+    val controller = WindowCompat.getInsetsController(window, window.decorView)
+    controller.isAppearanceLightStatusBars = false
+    controller.isAppearanceLightNavigationBars = false
+
+    DukaanFirebaseMessagingService.ensureNotificationChannels(this)
 
     val contentRoot = findViewById<View>(android.R.id.content)
     if (contentRoot != null) {
       ViewCompat.setOnApplyWindowInsetsListener(contentRoot) { view, insets ->
+        val sysBars = insets.getInsets(
+          WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+        )
         val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-        view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, imeBottom)
-        insets
+        view.setPadding(sysBars.left, sysBars.top, sysBars.right, max(sysBars.bottom, imeBottom))
+        WindowInsetsCompat.CONSUMED
       }
+      ViewCompat.requestApplyInsets(contentRoot)
     }
 
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {

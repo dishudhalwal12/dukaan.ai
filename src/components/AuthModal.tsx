@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { signInWithEmail, signUpWithEmail, signInWithGoogle, resendConfirmationEmail, getEmailConfirmationStatus, abandonPendingOAuth, User } from '../services/auth.ts';
+import { signInWithEmail, signUpWithEmail, signInWithGoogle, resendConfirmationEmail, getEmailConfirmationStatus, abandonPendingOAuth, isOAuthExchangeInFlight, User } from '../services/auth.ts';
+import { urlCarriesOAuthCallback } from '../utils/oauthState.ts';
 import { syncOnLogin } from '../services/cloudSync.ts';
 import { GoogleIcon } from './Icons.tsx';
 import { classifyAuthOutcome, isUnconfirmedEmailError } from '../utils/authOutcome.ts';
@@ -53,6 +54,9 @@ const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, onOpenPrivacy }) => {
   const completeSignIn = useCallback(async (user: User) => {
     if (completedRef.current) return;
     completedRef.current = true;
+    setError(null);
+    setErrorAction('none');
+    setGoogleLoading(false);
     localStorage.setItem('dukan-auth-user', JSON.stringify({
       id: user.id,
       email: user.email,
@@ -66,12 +70,10 @@ const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, onOpenPrivacy }) => {
     onSuccessRef.current();
   }, []);
 
-  // Auto-close the moment the confirmation link is opened in this browser: a
-  // second tab on the same origin shares localStorage, so the session lands
-  // here too. The email link now redirects back to this page (see auth.ts).
+  // Auto-close the moment the confirmation link or OAuth callback lands.
   useEffect(() => {
     const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
-      if (session?.user && (event === 'SIGNED_IN' || event === 'USER_UPDATED')) {
+      if (session?.user && (event === 'SIGNED_IN' || event === 'USER_UPDATED' || event === 'INITIAL_SESSION')) {
         await completeSignIn(session.user);
       }
     });
@@ -81,17 +83,19 @@ const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, onOpenPrivacy }) => {
     };
   }, [completeSignIn]);
 
-  // Closing Google's window leaves this page exactly as it was: no redirect
-  // happened, so nothing ever resets the button and it spins until the tab is
-  // reloaded. That is what reads as "the app keeps refreshing". Reset it as soon
-  // as the page is back in front of the user with no session.
+  // Closing Google's window leaves this page without a callback. Wait a short
+  // grace window on resume so deep-link PKCE exchange (`dukaan://auth/callback`)
+  // has time to start/finish before assuming the user cancelled.
   useEffect(() => {
     if (!googleLoading) return;
 
     let settled = false;
-    const reset = async () => {
-      if (settled) return;
+    let resumeTimer: number | null = null;
+
+    const resetIfActuallyCancelled = async () => {
+      if (settled || completedRef.current) return;
       if (document.visibilityState === 'hidden') return;
+      if (isOAuthExchangeInFlight() || urlCarriesOAuthCallback(window.location.href)) return;
 
       let signedIn = false;
       try {
@@ -100,8 +104,13 @@ const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, onOpenPrivacy }) => {
       } catch {
         signedIn = false;
       }
-      if (settled) return;
-      if (signedIn) return; // the redirect did complete; the shell takes over
+      if (settled || completedRef.current) return;
+      if (signedIn) {
+        setError(null);
+        setGoogleLoading(false);
+        return;
+      }
+      if (isOAuthExchangeInFlight() || urlCarriesOAuthCallback(window.location.href)) return;
 
       settled = true;
       abandonPendingOAuth(false);
@@ -110,17 +119,29 @@ const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, onOpenPrivacy }) => {
       setErrorAction('none');
     };
 
-    const timer = window.setTimeout(reset, GOOGLE_STUCK_MS);
-    document.addEventListener('visibilitychange', reset);
-    window.addEventListener('focus', reset);
-    window.addEventListener('pageshow', reset);
+    const scheduleResumeCheck = () => {
+      if (settled || completedRef.current) return;
+      if (document.visibilityState === 'hidden') return;
+      if (resumeTimer) window.clearTimeout(resumeTimer);
+      resumeTimer = window.setTimeout(() => {
+        void resetIfActuallyCancelled();
+      }, 2800);
+    };
+
+    const stuckTimer = window.setTimeout(() => {
+      void resetIfActuallyCancelled();
+    }, GOOGLE_STUCK_MS);
+    document.addEventListener('visibilitychange', scheduleResumeCheck);
+    window.addEventListener('focus', scheduleResumeCheck);
+    window.addEventListener('pageshow', scheduleResumeCheck);
 
     return () => {
       settled = true;
-      window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', reset);
-      window.removeEventListener('focus', reset);
-      window.removeEventListener('pageshow', reset);
+      if (resumeTimer) window.clearTimeout(resumeTimer);
+      window.clearTimeout(stuckTimer);
+      document.removeEventListener('visibilitychange', scheduleResumeCheck);
+      window.removeEventListener('focus', scheduleResumeCheck);
+      window.removeEventListener('pageshow', scheduleResumeCheck);
     };
   }, [googleLoading]);
 
@@ -267,8 +288,8 @@ const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, onOpenPrivacy }) => {
   };
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 overflow-y-auto overscroll-contain animate-in fade-in duration-300 pb-[calc(1rem+var(--kb-height,0px))]">
-      <div className="bg-[#1A1A1A] w-full max-w-sm rounded-2xl shadow-xl border border-neutral-800 max-h-[90dvh] overflow-y-auto overscroll-contain">
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 pt-[max(1rem,env(safe-area-inset-top))] overflow-y-auto overscroll-contain animate-in fade-in duration-300 pb-[calc(1rem+var(--kb-height,0px))]">
+      <div className="bg-[#1A1A1A] w-full max-w-sm rounded-2xl shadow-xl border border-neutral-800 max-h-[calc(100dvh-env(safe-area-inset-top)-var(--kb-height,0px)-24px)] overflow-y-auto overscroll-contain">
         <div className="p-6 relative">
           <div className="text-center mb-5 mt-1">
             <h2 className="text-2xl font-bold text-white mb-1.5">Sync Your Store</h2>

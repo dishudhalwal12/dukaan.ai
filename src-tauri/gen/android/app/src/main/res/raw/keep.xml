@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@raw/dukaan_order_chime,@raw/dukaan_deal_alert,@drawable/ic_stat_dukaan" />

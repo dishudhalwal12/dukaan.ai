@@ -1,18 +1,25 @@
 package ai.dukaan.pos.bridge
 
+import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import android.provider.Settings
 import android.telephony.TelephonyManager
 import android.webkit.WebView
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
@@ -167,6 +174,79 @@ class DukaanNativePlugin(private val activity: Activity) : Plugin(activity) {
         ret.put("locale", Locale.getDefault().toLanguageTag())
         ret.put("timezone", TimeZone.getDefault().id)
 
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun getNotificationStatus(invoke: Invoke) {
+        val ctx = activity.applicationContext
+        val permissionGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        val osEnabled = try {
+            NotificationManagerCompat.from(ctx).areNotificationsEnabled()
+        } catch (_: Throwable) {
+            permissionGranted
+        }
+
+        var soundEnabled = osEnabled && permissionGranted
+        var channelBlocked = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                val channel = nm?.getNotificationChannel("dukaan_orders_v3")
+                if (channel != null) {
+                    if (channel.importance == NotificationManager.IMPORTANCE_NONE) {
+                        channelBlocked = true
+                        soundEnabled = false
+                    } else if (channel.sound == null || channel.importance < NotificationManager.IMPORTANCE_DEFAULT) {
+                        soundEnabled = false
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        val ret = JSObject()
+        ret.put("supported", true)
+        ret.put("platform", "android")
+        ret.put("granted", permissionGranted && osEnabled)
+        ret.put("notifications_enabled", osEnabled)
+        ret.put("sound_enabled", soundEnabled)
+        ret.put("channel_blocked", channelBlocked)
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun openNotificationSettings(invoke: Invoke) {
+        val ctx = activity.applicationContext
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+                }
+            } else {
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.fromParts("package", ctx.packageName, null)
+                }
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(intent)
+        } catch (_: Throwable) {
+            try {
+                val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.fromParts("package", ctx.packageName, null)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                ctx.startActivity(fallback)
+            } catch (_: Throwable) {
+            }
+        }
+        val ret = JSObject()
+        ret.put("opened", true)
         invoke.resolve(ret)
     }
 

@@ -86,6 +86,43 @@ export function getAliasesForName(name) {
   return Array.from(new Set(aliases));
 }
 
+function collapseRepeats(str) {
+  return String(str || '').replace(/(.)\1+/g, '$1');
+}
+
+function boundedEditDistance(a, b, maxDist = 2) {
+  const al = a.length;
+  const bl = b.length;
+  if (Math.abs(al - bl) > maxDist) return maxDist + 1;
+  if (a === b) return 0;
+
+  let prev = Array.from({ length: bl + 1 }, (_, i) => i);
+  for (let i = 1; i <= al; i++) {
+    const curr = [i];
+    let rowMin = i;
+    for (let j = 1; j <= bl; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      const val = Math.min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost);
+      curr.push(val);
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    prev = curr;
+  }
+  return prev[bl];
+}
+
+function isFuzzyTokenMatch(queryTok, candidateWord) {
+  if (!queryTok || !candidateWord || queryTok.length < 4 || candidateWord.length < 3) return false;
+  if (queryTok[0] !== candidateWord[0]) return false;
+  const maxDist = queryTok.length >= 6 ? 2 : 1;
+  if (boundedEditDistance(queryTok, candidateWord, maxDist) <= maxDist) return true;
+  const cq = collapseRepeats(queryTok);
+  const cc = collapseRepeats(candidateWord);
+  if (cq.length >= 3 && (cq === cc || boundedEditDistance(cq, cc, 1) <= 1)) return true;
+  return false;
+}
+
 /**
  * Searches ONE catalog. Pure: it reads only the array it is given, so the bot
  * can search the matched shop's catalog without touching the global one.
@@ -152,6 +189,15 @@ export function searchInCatalog(products, query) {
         matchedTokenCount++;
         if (inNameSub) score += 10;
         if (inKwSub) score += 10;
+      } else if (tok.length >= 4) {
+        const kwWords = pKeywords.flatMap((k) => k.split(/[\s-]+/)).filter(Boolean);
+        const fuzzyHit =
+          nameWords.some((w) => isFuzzyTokenMatch(tok, w)) ||
+          kwWords.some((w) => isFuzzyTokenMatch(tok, w));
+        if (fuzzyHit) {
+          matchedTokenCount++;
+          score += 25;
+        }
       }
     }
 

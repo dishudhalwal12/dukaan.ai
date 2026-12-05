@@ -5,4 +5,6 @@ description = "Allows reading Android FCM push token and native mobile device te
 permissions = [
   "allow-get-fcm-token",
   "allow-get-mobile-device-info",
+  "allow-get-notification-status",
+  "allow-open-notification-settings",
 ]

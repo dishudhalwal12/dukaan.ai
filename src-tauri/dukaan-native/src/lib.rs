@@ -33,6 +33,16 @@ pub struct MobileDeviceInfo {
     pub timezone: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationStatusResponse {
+    pub supported: bool,
+    pub platform: String,
+    pub granted: bool,
+    pub notifications_enabled: bool,
+    pub sound_enabled: bool,
+    pub channel_blocked: bool,
+}
+
 pub struct DukaanNative<R: Runtime> {
     #[cfg(target_os = "android")]
     handle: PluginHandle<R>,
@@ -113,6 +123,42 @@ impl<R: Runtime> DukaanNative<R> {
             })
         }
     }
+
+    pub fn get_notification_status(&self) -> Result<NotificationStatusResponse, String> {
+        #[cfg(target_os = "android")]
+        {
+            return self
+                .handle
+                .run_mobile_plugin::<NotificationStatusResponse>("getNotificationStatus", ())
+                .map_err(|e| e.to_string());
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            Ok(NotificationStatusResponse {
+                supported: cfg!(target_os = "ios"),
+                platform: if cfg!(target_os = "ios") {
+                    "ios".to_string()
+                } else {
+                    std::env::consts::OS.to_string()
+                },
+                granted: true,
+                notifications_enabled: true,
+                sound_enabled: true,
+                channel_blocked: false,
+            })
+        }
+    }
+
+    pub fn open_notification_settings(&self) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            self.handle
+                .run_mobile_plugin::<serde_json::Value>("openNotificationSettings", ())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -125,11 +171,25 @@ fn get_mobile_device_info<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Mobile
     app.state::<DukaanNative<R>>().get_mobile_device_info()
 }
 
+#[tauri::command]
+fn get_notification_status<R: Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<NotificationStatusResponse, String> {
+    app.state::<DukaanNative<R>>().get_notification_status()
+}
+
+#[tauri::command]
+fn open_notification_settings<R: Runtime>(app: tauri::AppHandle<R>) -> Result<(), String> {
+    app.state::<DukaanNative<R>>().open_notification_settings()
+}
+
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("dukaan-native")
         .invoke_handler(tauri::generate_handler![
             get_fcm_token,
-            get_mobile_device_info
+            get_mobile_device_info,
+            get_notification_status,
+            open_notification_settings
         ])
         .setup(|app, api| {
             #[cfg(target_os = "android")]

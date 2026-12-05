@@ -758,6 +758,38 @@ async function handleApi(req, res, pathname, urlObj) {
     const title = String(body.title || '').trim();
     const messageBody = String(body.body || '').trim();
     const target = String(body.target || 'all');
+    const soundStyleRaw = String(body.soundStyle || 'order').trim().toLowerCase();
+    const soundStyle = ['order', 'deal', 'default'].includes(soundStyleRaw) ? soundStyleRaw : 'order';
+    const channelId =
+      soundStyle === 'deal'
+        ? 'dukaan_deals_v3'
+        : soundStyle === 'default'
+          ? 'dukaan_general_v3'
+          : 'dukaan_orders_v3';
+    const androidSound =
+      soundStyle === 'deal'
+        ? 'dukaan_deal_alert'
+        : soundStyle === 'default'
+          ? 'default'
+          : 'dukaan_order_chime';
+
+    const rawColor = String(body.color || '#E6E6FA').trim();
+    const accentColor = /^#[0-9a-fA-F]{6}$/.test(rawColor) ? rawColor.toUpperCase() : '#E6E6FA';
+
+    const rawImageUrl = String(body.imageUrl || '').trim();
+    let imageUrl = '';
+    if (rawImageUrl) {
+      try {
+        const parsedImg = new URL(rawImageUrl);
+        if (parsedImg.protocol !== 'https:') {
+          return sendJson(res, 400, { error: 'Banner image URL must start with https://' });
+        }
+        imageUrl = parsedImg.toString();
+      } catch {
+        return sendJson(res, 400, { error: 'Banner image URL is not a valid URL.' });
+      }
+    }
+
     if (!title || !messageBody) {
       return sendJson(res, 400, { error: 'Notification title and message body are required.' });
     }
@@ -807,24 +839,32 @@ async function handleApi(req, res, pathname, urlObj) {
       const chunk = tokenEntries.slice(i, i + 500);
       const response = await firebaseMessaging.sendEachForMulticast({
         tokens: chunk.map((c) => c.token),
-        notification: { title, body: messageBody },
+        notification: {
+          title,
+          body: messageBody,
+          ...(imageUrl ? { imageUrl } : {}),
+        },
         android: {
           priority: 'high',
           notification: {
-            channelId: 'dukaan_alerts_v2',
+            channelId,
             icon: 'ic_stat_dukaan',
-            color: '#000000',
-            sound: 'default',
-            defaultSound: true,
+            color: accentColor,
+            sound: androidSound,
             defaultVibrateTimings: true,
             visibility: 'public',
             notificationPriority: 'PRIORITY_MAX',
+            ...(imageUrl ? { imageUrl } : {}),
           },
         },
         data: {
           type: 'admin_push',
           title,
           body: messageBody,
+          channelId,
+          soundStyle,
+          color: accentColor,
+          ...(imageUrl ? { imageUrl } : {}),
           ...(body.data && typeof body.data === 'object' ? body.data : {}),
         },
       });

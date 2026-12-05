@@ -369,6 +369,29 @@
             <label>Message</label>
             <textarea id="pushBody" class="textarea" placeholder="Write a short friendly message for shopkeepers…" oninput="updatePreview()"></textarea>
           </div>
+          <div class="field">
+            <label>4. Sound Style</label>
+            <select id="pushSoundStyle" class="select" onchange="updatePreview()">
+              <option value="order">Order Chime (Loud &amp; Crisp)</option>
+              <option value="deal">Deal Alert (Warm Promo Chime)</option>
+              <option value="default">System Default Notification Sound</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>5. Accent Color</label>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="filter-pill color-swatch active" data-color="#E6E6FA" onclick="setPushColor('#E6E6FA', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#E6E6FA;"></span>Lavender</button>
+              <button type="button" class="filter-pill color-swatch" data-color="#22C55E" onclick="setPushColor('#22C55E', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#22C55E;"></span>Emerald</button>
+              <button type="button" class="filter-pill color-swatch" data-color="#F59E0B" onclick="setPushColor('#F59E0B', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#F59E0B;"></span>Amber</button>
+              <button type="button" class="filter-pill color-swatch" data-color="#3B82F6" onclick="setPushColor('#3B82F6', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#3B82F6;"></span>Blue</button>
+              <button type="button" class="filter-pill color-swatch" data-color="#EF4444" onclick="setPushColor('#EF4444', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#EF4444;"></span>Coral</button>
+              <input id="pushColorInput" type="color" value="#E6E6FA" oninput="setPushColor(this.value)" style="width:38px;height:32px;border-radius:8px;border:1px solid var(--border);background:transparent;cursor:pointer;" title="Custom accent color" />
+            </div>
+          </div>
+          <div class="field">
+            <label>6. Banner Image URL (Optional, https://)</label>
+            <input id="pushImageUrl" class="input" type="url" placeholder="https://example.com/offer-banner.jpg" oninput="updatePreview()" />
+          </div>
 
           <button id="sendPushBtn" class="btn primary" style="width:100%;" onclick="sendBroadcastPush()">Send Notification Now</button>
           <div id="pushResultBox" style="margin-top:12px;font-size:13px;color:var(--muted);"></div>
@@ -379,13 +402,14 @@
             <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:var(--soft);text-align:center;">Android Lock-Screen Preview</div>
             <div class="phone-time">12:45</div>
             <div class="phone-date">Saturday, Dec 5</div>
-            <div class="notif-card">
+            <div class="notif-card" id="previewNotifCard" style="border-left:3px solid #E6E6FA;">
               <div class="notif-head">
-                <span class="notif-app-dot">D</span>
-                <span>Dukaan · now</span>
+                <span class="notif-app-dot" id="previewAppDot" style="background:#E6E6FA;color:#000;">D</span>
+                <span id="previewMetaLabel" style="color:#E6E6FA;">Dukaan · now · Order Chime</span>
               </div>
               <div class="notif-title" id="previewTitle">Your notification title</div>
               <div class="notif-body" id="previewBody">Your message preview will appear right here as the shopkeeper sees it.</div>
+              <img id="previewHeroImg" alt="Banner preview" style="display:none;width:100%;max-height:140px;object-fit:cover;border-radius:10px;margin-top:10px;border:1px solid rgba(255,255,255,0.12);" />
             </div>
           </div>
 
@@ -872,6 +896,20 @@
       }
     }
 
+    let selectedPushColor = '#E6E6FA';
+
+    function setPushColor(hex, btnEl) {
+      if (/^#[0-9a-fA-F]{6}$/.test(String(hex || ''))) {
+        selectedPushColor = hex.toUpperCase();
+        const picker = document.getElementById('pushColorInput');
+        if (picker) picker.value = selectedPushColor;
+      }
+      document.querySelectorAll('.color-swatch').forEach((b) => {
+        b.classList.toggle('active', b === btnEl);
+      });
+      updatePreview();
+    }
+
     function applyPreset(title, body) {
       document.getElementById('pushTitle').value = title;
       document.getElementById('pushBody').value = body;
@@ -879,8 +917,31 @@
     }
 
     function updatePreview() {
+      const soundSelect = document.getElementById('pushSoundStyle');
+      const soundLabel = soundSelect?.value === 'deal' ? 'Deal Alert' : soundSelect?.value === 'default' ? 'System Sound' : 'Order Chime';
       document.getElementById('previewTitle').textContent = document.getElementById('pushTitle').value.trim() || 'Your notification title';
       document.getElementById('previewBody').textContent = document.getElementById('pushBody').value.trim() || 'Your message preview will appear right here as the shopkeeper sees it.';
+      const card = document.getElementById('previewNotifCard');
+      const dot = document.getElementById('previewAppDot');
+      const meta = document.getElementById('previewMetaLabel');
+      if (card) card.style.borderLeft = `3px solid ${selectedPushColor}`;
+      if (dot) dot.style.background = selectedPushColor;
+      if (meta) {
+        meta.style.color = selectedPushColor;
+        meta.textContent = `Dukaan · now · ${soundLabel}`;
+      }
+      const imgUrl = (document.getElementById('pushImageUrl')?.value || '').trim();
+      const imgEl = document.getElementById('previewHeroImg');
+      if (imgEl) {
+        if (imgUrl && /^https:\/\//i.test(imgUrl)) {
+          imgEl.src = imgUrl;
+          imgEl.style.display = 'block';
+          imgEl.onerror = () => { imgEl.style.display = 'none'; };
+        } else {
+          imgEl.style.display = 'none';
+          imgEl.removeAttribute('src');
+        }
+      }
     }
 
     function onTargetChange() {
@@ -893,10 +954,13 @@
       const target = document.getElementById('pushTarget').value;
       const title = document.getElementById('pushTitle').value.trim();
       const body = document.getElementById('pushBody').value.trim();
+      const soundStyle = document.getElementById('pushSoundStyle')?.value || 'order';
+      const imageUrl = (document.getElementById('pushImageUrl')?.value || '').trim();
       const box = document.getElementById('pushResultBox');
       if (!title || !body) { showToast('Please enter a title and message'); return; }
 
-      const payload = { target, title, body };
+      const payload = { target, title, body, soundStyle, color: selectedPushColor };
+      if (imageUrl) payload.imageUrl = imageUrl;
       if (target === 'language') payload.language = document.getElementById('pushLanguage').value;
       if (target === 'custom') {
         payload.target = 'all';

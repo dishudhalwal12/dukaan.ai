@@ -6,6 +6,8 @@ Allows reading Android FCM push token and native mobile device telemetry
 
 - `allow-get-fcm-token`
 - `allow-get-mobile-device-info`
+- `allow-get-notification-status`
+- `allow-open-notification-settings`
 
 ## Permission Table
 
@@ -64,6 +66,58 @@ Enables the get_mobile_device_info command without any pre-configured scope.
 <td>
 
 Denies the get_mobile_device_info command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dukaan-native:allow-get-notification-status`
+
+</td>
+<td>
+
+Enables the get_notification_status command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dukaan-native:deny-get-notification-status`
+
+</td>
+<td>
+
+Denies the get_notification_status command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dukaan-native:allow-open-notification-settings`
+
+</td>
+<td>
+
+Enables the open_notification_settings command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dukaan-native:deny-open-notification-settings`
+
+</td>
+<td>
+
+Denies the open_notification_settings command without any pre-configured scope.
 
 </td>
 </tr>

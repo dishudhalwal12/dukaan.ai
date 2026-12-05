@@ -18,20 +18,34 @@ export function installMobileViewport(onHardwareBackFallback?: () => boolean): (
   }
 
   let baselineHeight = window.innerHeight;
+  let lastWidth = window.innerWidth;
   let focusTimer: number | null = null;
 
   const updateKeyboardState = () => {
     const vv = window.visualViewport;
-    if (window.innerHeight > baselineHeight) {
+    if (Math.abs(window.innerWidth - lastWidth) > 20) {
+      lastWidth = window.innerWidth;
+      baselineHeight = window.innerHeight;
+    } else if (window.innerHeight > baselineHeight) {
       baselineHeight = window.innerHeight;
     }
-    const rawKbHeight = vv
-      ? Math.max(0, Math.round(baselineHeight - (vv.height + vv.offsetTop)))
+
+    const visibleHeight = vv ? vv.height + vv.offsetTop : window.innerHeight;
+    const totalShrink = Math.max(0, Math.round(baselineHeight - visibleHeight));
+    const isKeyboardOpen = totalShrink > KEYBOARD_OPEN_THRESHOLD_PX;
+
+    // Single source of truth for bottom padding:
+    // If Android IME inset padding or interactive-widget=resizes-content ALREADY
+    // shrank `window.innerHeight`, `window.innerHeight - visibleHeight` is ~0, so
+    // `--kb-height` stays 0px (no double offset). On platforms that do not shrink
+    // the layout viewport (iOS WKWebView), `--kb-height` applies the difference once.
+    const unresizedOverlap = vv
+      ? Math.max(0, Math.round(window.innerHeight - visibleHeight))
       : 0;
-    const kbHeight = rawKbHeight > KEYBOARD_OPEN_THRESHOLD_PX ? rawKbHeight : 0;
+    const kbHeight = unresizedOverlap > 40 ? unresizedOverlap : 0;
 
     document.documentElement.style.setProperty('--kb-height', `${kbHeight}px`);
-    document.body.classList.toggle('keyboard-open', kbHeight > 0);
+    document.body.classList.toggle('keyboard-open', isKeyboardOpen);
   };
 
   const handleFocusIn = (e: FocusEvent) => {
@@ -44,7 +58,7 @@ export function installMobileViewport(onHardwareBackFallback?: () => boolean): (
     focusTimer = window.setTimeout(() => {
       updateKeyboardState();
       try {
-        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
       } catch {
         el.scrollIntoView();
       }

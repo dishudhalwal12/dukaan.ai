@@ -105,8 +105,8 @@ const LocationModal: React.FC<LocationModalProps> = ({
   const canDismiss = mode === 'required' || mode === 'edit';
 
   return (
-    <div className="fixed inset-0 bg-black bg-opacity-50 backdrop-blur-sm flex items-center justify-center p-4 z-50 overflow-y-auto overscroll-contain">
-      <div className="bg-[#1A1A1A] rounded-2xl p-6 max-w-sm w-full text-center shadow-lg max-h-[90dvh] overflow-y-auto overscroll-contain">
+    <div className="fixed inset-0 bg-black bg-opacity-50 backdrop-blur-sm flex items-center justify-center p-4 pt-[max(1rem,env(safe-area-inset-top))] z-50 overflow-y-auto overscroll-contain">
+      <div className="bg-[#1A1A1A] rounded-2xl p-6 max-w-sm w-full text-center shadow-lg max-h-[calc(100dvh-env(safe-area-inset-top)-var(--kb-height,0px)-24px)] overflow-y-auto overscroll-contain">
         <div className="flex justify-center mb-4">
           <div className="flex h-14 w-14 items-center justify-center rounded-full bg-[#2D2D2D]">
             <span className="material-symbols-outlined text-3xl text-[#E6E6FA]">location_on</span>

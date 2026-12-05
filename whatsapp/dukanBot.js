@@ -6,7 +6,12 @@ import { dukanOrders } from './dukanOrders.js';
 import { matchNearestShop, loadShops } from './dukanShops.js';
 import { registryStatus, loadShopCatalog } from './dukanCloud.js';
 import { callLocalSlm } from './localSlm.js';
-import { resolveFallbackModels } from './aiProxy.js';
+import {
+  resolveFallbackModels,
+  resolveOpenCodeConfig,
+  buildOpenCodeRequest,
+  OPENCODE_TEXT_FALLBACKS,
+} from './aiProxy.js';
 import {
   MESSAGE_TEMPLATES,
   welcomeMessage,
@@ -1101,14 +1106,50 @@ const CORRECTIVE_NUDGE =
   'Reply again in clear English, as a complete and friendly sentence, following every rule above. Do not mention this correction.';
 
 /**
- * The model chain: Groq first, then the OpenRouter free models from the env
- * policy, then a local SLM if one is configured. Returns the first usable text.
+ * The model chain: OpenCode Go (`deepseek-v4.1-flash`) as primary, Groq and
+ * OpenRouter as fallbacks, then a local SLM if configured. Returns the first usable text.
  */
-async function generateReply(messages, cfg) {
+async function generateReply(messages, cfg, sessionId = 'dukaan-whatsapp') {
   let reply = null;
 
-  // PRIMARY: Groq
-  if (cfg.groqKey && cfg.groqKey !== 'placeholder') {
+  // PRIMARY: OpenCode Go (deepseek-v4.1-flash + Go fallbacks)
+  if (cfg.openCodeKey && cfg.openCodeKey !== 'placeholder') {
+    const ocModels = Array.from(new Set([cfg.openCodeModel, ...OPENCODE_TEXT_FALLBACKS])).filter(Boolean);
+    for (const ocModel of ocModels) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 25000);
+        const { url, init } = buildOpenCodeRequest({
+          body: { messages, temperature: 0.5, max_tokens: 1800 },
+          apiKey: cfg.openCodeKey,
+          baseUrl: cfg.openCodeBaseUrl,
+          model: ocModel,
+          sessionId,
+          reasoningEffort: 'low',
+        });
+        const res = await fetch(url, { ...init, signal: ctrl.signal });
+        clearTimeout(timer);
+
+        if (res.ok) {
+          const data = await res.json();
+          const content = String(data.choices?.[0]?.message?.content || '').trim();
+          if (content) {
+            console.log(`[AI Engine] Reply generated via OpenCode Go (${ocModel})`);
+            reply = content;
+            break;
+          }
+          console.warn(`[AI Engine] OpenCode Go (${ocModel}) returned empty content; trying next model.`);
+        } else {
+          console.warn(`[AI Engine] OpenCode Go (${ocModel}) HTTP ${res.status}: ${await res.text()}`);
+        }
+      } catch (e) {
+        console.warn(`[AI Engine] OpenCode Go (${ocModel}) error (${e.message})`);
+      }
+    }
+  }
+
+  // SECONDARY: Groq
+  if (!reply && cfg.groqKey && cfg.groqKey !== 'placeholder') {
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 20000);
@@ -1145,8 +1186,7 @@ async function generateReply(messages, cfg) {
     }
   }
 
-  // SECONDARY: OpenRouter. The model list comes from AI_MODEL_FALLBACKS, capped at
-  // three by OpenRouter itself, so one env edit governs this path too.
+  // FALLBACK: OpenRouter. Ensure default is a valid model rather than retired liquid model.
   if (!reply && cfg.openRouterKey && cfg.openRouterKey !== 'placeholder') {
     try {
       const ctrl = new AbortController();
@@ -1167,7 +1207,7 @@ async function generateReply(messages, cfg) {
           ...(models.length > 1 ? { models } : {}),
           messages,
           temperature: 0.5,
-          max_tokens: 600
+          max_tokens: 800
         }),
         signal: ctrl.signal
       });
@@ -1177,7 +1217,7 @@ async function generateReply(messages, cfg) {
         const data = await res.json();
         const content = data.choices?.[0]?.message?.content;
         if (content && content.trim()) {
-          console.log(`[AI Engine] Reply generated via OpenRouter (${cfg.openRouterModel})`);
+          console.log(`[AI Engine] Reply generated via OpenRouter (${models[0]})`);
           reply = content.trim();
         }
       } else {
@@ -1200,12 +1240,32 @@ async function generateReply(messages, cfg) {
   return reply;
 }
 
+/** Deterministic catalog-grounded fallback ONLY when every AI provider failed. */
+function catalogAssistedFallback(userText, catalog = []) {
+  if (!Array.isArray(catalog) || catalog.length === 0) return null;
+  const available = catalog.filter((p) => p && p.inStock !== false);
+  if (available.length === 0) return null;
+
+  const matches = searchInCatalog(available, userText).slice(0, 3);
+  if (matches.length > 0) {
+    const list = matches.map((p) => `• *${p.name}* (${p.unit || 'unit'}) — ₹${p.price}`).join('\n');
+    return `Here is what we have matching your request:\n${list}\n\nTell me which item and how many packs you would like to add.`;
+  }
+
+  const featured = available.slice(0, 4).map((p) => `• *${p.name}* — ₹${p.price}`).join('\n');
+  return `Here are a few popular items available right now:\n${featured}\n\nReply with the item name and quantity (for example, "2 Maggi") and I will add it to your cart.`;
+}
+
 async function callAiEngine(userText, customerName, customerPhone, jid, locationData = null) {
+  const oc = resolveOpenCodeConfig(process.env);
   const cfg = {
+    openCodeKey: oc.apiKey,
+    openCodeBaseUrl: oc.baseUrl,
+    openCodeModel: oc.model,
     groqKey: (process.env.GROQ_API_KEY || '').trim(),
     groqModel: (process.env.GROQ_MODEL || 'qwen/qwen3.8-27b').trim(),
     openRouterKey: (process.env.OPENROUTER_API_KEY || '').trim(),
-    openRouterModel: (process.env.OPENROUTER_MODEL || 'liquid/lfm-2.5-2.6b:free').trim(),
+    openRouterModel: (process.env.OPENROUTER_MODEL || 'openrouter/free').trim(),
     fallbacks: resolveFallbackModels(process.env.AI_MODEL_FALLBACKS),
   };
 
@@ -1224,7 +1284,8 @@ async function callAiEngine(userText, customerName, customerPhone, jid, location
     { role: 'user', content: userText }
   ];
 
-  let rawReply = await generateReply(messages, cfg);
+  const sessionId = `wa-${String(customerPhone || jid || 'guest').replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  let rawReply = await generateReply(messages, cfg, sessionId);
 
   // One corrective retry when the reply is clearly unfit to send.
   const verdict = validateReply(rawReply);
@@ -1232,7 +1293,8 @@ async function callAiEngine(userText, customerName, customerPhone, jid, location
     console.warn(`[AI Engine] reply rejected (${verdict.reason}); retrying once`);
     const retry = await generateReply(
       [messages[0], { role: 'system', content: CORRECTIVE_NUDGE }, ...messages.slice(1)],
-      cfg
+      cfg,
+      sessionId
     );
     if (retry && validateReply(retry).ok) {
       rawReply = retry;
@@ -1242,7 +1304,14 @@ async function callAiEngine(userText, customerName, customerPhone, jid, location
     }
   }
 
-  if (!rawReply) return null;
+  if (!rawReply) {
+    const emergency = catalogAssistedFallback(userText, catalog);
+    if (emergency) {
+      rememberTurn(jid, userText, emergency);
+      return { reply: emergency, newOrder: null };
+    }
+    return null;
+  }
 
   const rawClean = rawReply.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 

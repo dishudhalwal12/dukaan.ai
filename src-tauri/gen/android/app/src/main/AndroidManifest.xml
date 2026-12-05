@@ -62,7 +62,7 @@
             android:resource="@color/dukaan_notification_accent" />
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
-            android:value="dukaan_alerts_v2" />
+            android:value="dukaan_orders_v3" />
 
         <provider
           android:name="androidx.core.content.FileProvider"
