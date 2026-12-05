@@ -10,7 +10,7 @@ configs:
 settingGroups:
   app:
     base:
-      PRODUCT_NAME: Dukaan.AI
+      PRODUCT_NAME: Dukaan
       PRODUCT_BUNDLE_IDENTIFIER: ai.dukaan.pos
 targetTemplates:
   app:
@@ -58,7 +58,7 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         CFBundleShortVersionString: 0.1.0
         CFBundleVersion: "0.1.0"
-        CFBundleDisplayName: Dukaan.AI
+        CFBundleDisplayName: Dukaan
         NSCameraUsageDescription: Take bill and product photos for your shop catalog.
         NSPhotoLibraryUsageDescription: Choose product and bill images from your photo library.
         NSLocationWhenInUseUsageDescription: Pin your shop location for nearby customer delivery.

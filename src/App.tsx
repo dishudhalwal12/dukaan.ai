@@ -23,8 +23,8 @@ import { captureEmailConfirmParams, readEmailConfirmParams } from './utils/confi
 import type { ConfirmParams } from './utils/confirmLink.ts';
 import { supabase, isSupabaseConfigured } from './supabase.ts';
 import { initNativeNotifications, notifyNewOrder, triggerHaptic, registerDeepLinkListener } from './utils/nativeBridge.ts';
-import { listenToAuthState, signOutUser, User, getAuthUrlError, isOAuthPending, clearOAuthPending } from './services/auth.ts';
-import { syncOrdersToCloud, syncOnLogin, syncDeviceSessionOnceForAppLoad, syncMerchantPreferencesOnceForAppLoad, syncUserIdentityOnceForAppLoad, isNewSignupForWalkthrough, fetchOrdersFromCloud, updateOrderStatusInCloud } from './services/cloudSync.ts';
+import { listenToAuthState, signOutUser, User, getAuthUrlError, isOAuthPending, clearOAuthPending, abandonPendingOAuth } from './services/auth.ts';
+import { syncOrdersToCloud, syncOnLogin, syncDeviceSessionOnceForAppLoad, syncMerchantPreferencesOnceForAppLoad, syncUserIdentityOnceForAppLoad, syncPushTokenToCloud, isNewSignupForWalkthrough, fetchOrdersFromCloud, updateOrderStatusInCloud } from './services/cloudSync.ts';
 import { hasStoreLocation, saveStoreLocation } from './utils/location.ts';
 import { getInstallId } from './utils/telemetry.ts';
 import { resolveTabsFromBusinessType, TabConfig } from './utils/tabResolver.ts';
@@ -137,7 +137,24 @@ const AppContent: React.FC = () => {
   // Initialize native OS notifications and handle custom-scheme deep links (e.g. dukaan://auth/callback)
   useEffect(() => {
     void initNativeNotifications();
-    return registerDeepLinkListener(async (rawUrl) => {
+
+    const onResumeCheck = () => {
+      if (document.visibilityState !== 'visible' || !isOAuthPending()) return;
+      window.setTimeout(async () => {
+        if (!isOAuthPending()) return;
+        let hasSession = false;
+        try {
+          const { data } = await supabase.auth.getSession();
+          hasSession = Boolean(data?.session?.user);
+        } catch {
+          hasSession = false;
+        }
+        abandonPendingOAuth(hasSession);
+      }, 1500);
+    };
+    document.addEventListener('visibilitychange', onResumeCheck);
+
+    const unlistenDeepLink = registerDeepLinkListener(async (rawUrl) => {
       try {
         const parsed = new URL(rawUrl);
         const code = parsed.searchParams.get('code');
@@ -156,10 +173,13 @@ const AppContent: React.FC = () => {
 
         if (code && isSupabaseConfigured()) {
           markFreshSignIn();
-          const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
+          const { data, error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
+          clearOAuthPending();
           if (exchangeError) {
-            clearOAuthPending();
             setError(exchangeError.message);
+          } else if (data?.session?.user) {
+            void syncDeviceSessionOnceForAppLoad();
+            void syncPushTokenToCloud(data.session.user.id);
           }
           return;
         }
@@ -168,13 +188,16 @@ const AppContent: React.FC = () => {
         const refreshToken = hashParams.get('refresh_token');
         if (accessToken && refreshToken && isSupabaseConfigured()) {
           markFreshSignIn();
-          const { error: sessionError } = await supabase.auth.setSession({
+          const { data, error: sessionError } = await supabase.auth.setSession({
             access_token: accessToken,
             refresh_token: refreshToken,
           });
+          clearOAuthPending();
           if (sessionError) {
-            clearOAuthPending();
             setError(sessionError.message);
+          } else if (data?.session?.user) {
+            void syncDeviceSessionOnceForAppLoad();
+            void syncPushTokenToCloud(data.session.user.id);
           }
           return;
         }
@@ -187,6 +210,11 @@ const AppContent: React.FC = () => {
         console.warn('[DeepLink] Failed to process callback URL:', err);
       }
     });
+
+    return () => {
+      document.removeEventListener('visibilitychange', onResumeCheck);
+      unlistenDeepLink();
+    };
   }, []);
 
   // Auth state with local storage caching for immediate session persistence across page loads
@@ -297,6 +325,7 @@ const AppContent: React.FC = () => {
         // Supabase dashboard is their only reader and none may delay the shopkeeper.
         void syncDeviceSessionOnceForAppLoad();
         void syncUserIdentityOnceForAppLoad();
+        void syncPushTokenToCloud(user.id);
 
         // Restore store data from Supabase DB or migrate existing local store to cloud with user ID
         const cloudData = await syncOnLogin(ordersRef.current, productsRef.current, user);

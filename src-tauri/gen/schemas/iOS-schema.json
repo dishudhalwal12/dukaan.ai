@@ -2523,6 +2523,36 @@
           "markdownDescription": "Denies the unregister command without any pre-configured scope."
         },
         {
+          "description": "Allows reading Android FCM push token and native mobile device telemetry\n#### This default permission set includes:\n\n- `allow-get-fcm-token`\n- `allow-get-mobile-device-info`",
+          "type": "string",
+          "const": "dukaan-native:default",
+          "markdownDescription": "Allows reading Android FCM push token and native mobile device telemetry\n#### This default permission set includes:\n\n- `allow-get-fcm-token`\n- `allow-get-mobile-device-info`"
+        },
+        {
+          "description": "Enables the get_fcm_token command without any pre-configured scope.",
+          "type": "string",
+          "const": "dukaan-native:allow-get-fcm-token",
+          "markdownDescription": "Enables the get_fcm_token command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_mobile_device_info command without any pre-configured scope.",
+          "type": "string",
+          "const": "dukaan-native:allow-get-mobile-device-info",
+          "markdownDescription": "Enables the get_mobile_device_info command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_fcm_token command without any pre-configured scope.",
+          "type": "string",
+          "const": "dukaan-native:deny-get-fcm-token",
+          "markdownDescription": "Denies the get_fcm_token command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_mobile_device_info command without any pre-configured scope.",
+          "type": "string",
+          "const": "dukaan-native:deny-get-mobile-device-info",
+          "markdownDescription": "Denies the get_mobile_device_info command without any pre-configured scope."
+        },
+        {
           "description": "Enables the impact_feedback command without any pre-configured scope.",
           "type": "string",
           "const": "haptics:allow-impact-feedback",

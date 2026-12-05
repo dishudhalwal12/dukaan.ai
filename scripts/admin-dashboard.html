@@ -1,0 +1,964 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dukaan Boss Panel · Localhost Only</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #000000;
+      --card: #111114;
+      --card-elev: #18181d;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #ffffff;
+      --muted: #9ca3af;
+      --soft: #6b7280;
+      --green: #4ade80;
+      --green-bg: rgba(74, 222, 128, 0.14);
+      --amber: #fbbf24;
+      --amber-bg: rgba(251, 191, 36, 0.14);
+      --red: #f87171;
+      --red-bg: rgba(248, 113, 113, 0.14);
+      --lavender: #e6e6fa;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input, select, textarea { font-family: inherit; }
+    .container { max-width: 1240px; margin: 0 auto; padding: 20px 20px 64px; }
+
+    /* Top bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 20px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .logo-mark {
+      width: 40px; height: 40px; border-radius: 12px;
+      background: var(--lavender); color: #000;
+      display: grid; place-items: center;
+      font-weight: 800; font-size: 20px;
+    }
+    .brand-title { font-size: 18px; font-weight: 800; letter-spacing: -0.02em; }
+    .brand-sub { font-size: 12px; color: var(--muted); }
+    .topbar-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+    /* Pills & buttons */
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 12px; border-radius: 999px;
+      font-size: 12px; font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--card);
+    }
+    .pill.green { color: var(--green); background: var(--green-bg); border-color: rgba(74, 222, 128, 0.28); }
+    .pill.amber { color: var(--amber); background: var(--amber-bg); border-color: rgba(251, 191, 36, 0.28); }
+    .pill.red { color: var(--red); background: var(--red-bg); border-color: rgba(248, 113, 113, 0.28); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      border-radius: 999px; padding: 9px 16px;
+      font-size: 13px; font-weight: 600; cursor: pointer;
+      border: 1px solid var(--border); background: var(--card); color: var(--text);
+      transition: opacity 0.15s ease, background 0.15s ease;
+    }
+    .btn:hover { background: var(--card-elev); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn.primary { background: #ffffff; color: #000000; border-color: #ffffff; }
+    .btn.primary:hover { opacity: 0.9; background: #ffffff; }
+    .btn.danger { background: var(--red-bg); color: var(--red); border-color: rgba(248, 113, 113, 0.3); }
+    .btn.sm { padding: 7px 13px; font-size: 12px; }
+
+    /* Banners */
+    .banner {
+      background: var(--card); border: 1px solid var(--border-strong);
+      border-radius: 16px; padding: 16px 18px; margin-bottom: 18px;
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
+    }
+    .banner.amber { border-color: rgba(251, 191, 36, 0.35); background: rgba(251, 191, 36, 0.07); }
+    .banner.red { border-color: rgba(248, 113, 113, 0.35); background: rgba(248, 113, 113, 0.08); }
+    .banner h3 { margin: 0 0 4px; font-size: 14px; font-weight: 700; }
+    .banner p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.5; }
+    code {
+      background: rgba(255, 255, 255, 0.08); padding: 2px 6px;
+      border-radius: 6px; font-size: 12px; color: var(--lavender);
+    }
+
+    /* KPI Grid */
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px; margin-bottom: 22px;
+    }
+    @media (max-width: 900px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 520px) { .kpi-grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 18px; padding: 18px;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); font-weight: 500; margin-bottom: 8px; }
+    .kpi-value { font-size: 28px; font-weight: 800; letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 12px; color: var(--soft); margin-top: 6px; }
+
+    /* Tabs */
+    .tabs {
+      display: flex; gap: 8px; flex-wrap: wrap;
+      margin-bottom: 18px;
+    }
+    .tab-btn {
+      padding: 10px 18px; border-radius: 999px; cursor: pointer;
+      font-size: 13px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--card); color: var(--muted);
+    }
+    .tab-btn.active { background: #ffffff; color: #000000; border-color: #ffffff; }
+
+    /* Search & filter */
+    .toolbar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; flex-wrap: wrap; margin-bottom: 14px;
+    }
+    .search-input {
+      flex: 1; min-width: 240px;
+      background: var(--card); border: 1px solid var(--border);
+      color: var(--text); border-radius: 999px;
+      padding: 10px 16px; font-size: 13px; outline: none;
+    }
+    .search-input:focus { border-color: rgba(255, 255, 255, 0.35); }
+    .filter-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .filter-pill {
+      padding: 7px 13px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: var(--card); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+    }
+    .filter-pill.active { background: var(--card-elev); color: #fff; border-color: var(--border-strong); }
+
+    /* Shop rows */
+    .shop-list { display: flex; flex-direction: column; gap: 10px; }
+    .shop-row {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 16px; padding: 14px 16px;
+      display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+    }
+    .shop-row:hover { border-color: var(--border-strong); }
+    .shop-main { display: flex; align-items: center; gap: 12px; min-width: 240px; flex: 1; }
+    .avatar {
+      width: 42px; height: 42px; border-radius: 12px;
+      background: var(--card-elev); border: 1px solid var(--border);
+      display: grid; place-items: center; font-weight: 700; font-size: 15px; color: var(--lavender);
+      overflow: hidden; flex-shrink: 0;
+    }
+    .avatar img { width: 100%; height: 100%; object-fit: cover; }
+    .shop-title { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .shop-meta { font-size: 12px; color: var(--muted); margin-top: 3px; display: flex; gap: 10px; flex-wrap: wrap; }
+    .shop-stats { display: flex; align-items: center; gap: 16px; font-size: 12px; color: var(--muted); }
+    .shop-actions { display: flex; align-items: center; gap: 8px; }
+
+    /* Push studio */
+    .split-grid { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 18px; }
+    @media (max-width: 900px) { .split-grid { grid-template-columns: 1fr; } }
+    .field { margin-bottom: 14px; }
+    .field label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+    .input, .select, .textarea {
+      width: 100%; background: #09090b; border: 1px solid var(--border);
+      color: var(--text); border-radius: 12px; padding: 10px 12px; font-size: 13px; outline: none;
+    }
+    .textarea { min-height: 92px; resize: vertical; }
+    .input:focus, .select:focus, .textarea:focus { border-color: rgba(255, 255, 255, 0.35); }
+
+    /* Android Lock Screen Preview */
+    .phone-preview {
+      background: linear-gradient(180deg, #16161b 0%, #09090b 100%);
+      border: 1px solid var(--border-strong);
+      border-radius: 26px; padding: 20px 16px;
+    }
+    .phone-time { text-align: center; font-size: 36px; font-weight: 700; letter-spacing: -0.03em; margin: 12px 0 4px; }
+    .phone-date { text-align: center; font-size: 12px; color: var(--muted); margin-bottom: 22px; }
+    .notif-card {
+      background: rgba(34, 34, 40, 0.96);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 16px; padding: 14px;
+    }
+    .notif-head { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+    .notif-app-dot { width: 16px; height: 16px; border-radius: 5px; background: var(--lavender); color: #000; font-weight: 800; font-size: 10px; display: grid; place-items: center; }
+    .notif-title { font-size: 14px; font-weight: 700; margin-bottom: 3px; }
+    .notif-body { font-size: 13px; color: #d1d5db; line-height: 1.4; }
+
+    /* Slide-over */
+    .backdrop {
+      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.72);
+      backdrop-filter: blur(4px); z-index: 40; display: none;
+    }
+    .backdrop.open { display: block; }
+    .drawer {
+      position: fixed; top: 0; right: 0; bottom: 0;
+      width: min(680px, 100vw); background: #0a0a0c;
+      border-left: 1px solid var(--border-strong);
+      z-index: 50; display: none; flex-direction: column;
+    }
+    .drawer.open { display: flex; }
+    .drawer-head {
+      padding: 18px 20px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .drawer-tabs {
+      display: flex; gap: 6px; overflow-x: auto; padding: 10px 20px;
+      border-bottom: 1px solid var(--border); background: #0d0d10;
+    }
+    .drawer-tab {
+      padding: 7px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      border: 1px solid transparent; background: transparent; color: var(--muted); cursor: pointer; white-space: nowrap;
+    }
+    .drawer-tab.active { background: var(--card-elev); color: #fff; border-color: var(--border-strong); }
+    .drawer-body { flex: 1; overflow-y: auto; padding: 18px 20px 36px; }
+
+    .tile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 560px) { .tile-grid { grid-template-columns: 1fr; } }
+    .tile {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 12px;
+    }
+    .tile-k { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+    .tile-v { font-size: 14px; font-weight: 600; word-break: break-word; }
+
+    .toast {
+      position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+      background: #ffffff; color: #000000; padding: 10px 18px;
+      border-radius: 999px; font-size: 13px; font-weight: 700;
+      z-index: 100; display: none; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    }
+    .toast.show { display: block; }
+    pre.json-box {
+      background: #070709; border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px; font-size: 11px; color: #d1d5db; overflow-x: auto; max-height: 460px;
+    }
+    .qr-box {
+      background: #ffffff; padding: 14px; border-radius: 16px;
+      display: inline-block; margin: 10px 0;
+    }
+    .qr-box img { display: block; width: 220px; height: 220px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo-mark">D</div>
+        <div>
+          <div class="brand-title">Dukaan Boss Panel</div>
+          <div class="brand-sub">Simple shop, phone &amp; notification control center</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span class="pill green"><span class="dot"></span> Localhost Only (Secure)</span>
+        <button id="qrTopBtn" class="btn sm" onclick="switchTab('health')">WhatsApp QR: <span id="qrTopStatus">Checking…</span></button>
+        <button class="btn primary sm" onclick="refreshAll()">Refresh</button>
+      </div>
+    </header>
+
+    <div id="setupBanner" class="banner amber" style="display:none;"></div>
+
+    <section class="kpi-grid">
+      <div class="card">
+        <div class="kpi-label">Total Shops</div>
+        <div class="kpi-value" id="kpiTotalShops">—</div>
+        <div class="kpi-sub">Registered store owners</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Active Today</div>
+        <div class="kpi-value" id="kpiActiveToday">—</div>
+        <div class="kpi-sub">Opened app in last 24h</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Phones Reachable (Push)</div>
+        <div class="kpi-value" id="kpiPushReady">—</div>
+        <div class="kpi-sub">Android phones ready for alerts</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Total Orders &amp; Sales</div>
+        <div class="kpi-value" id="kpiOrdersSales">—</div>
+        <div class="kpi-sub" id="kpiSalesSub">Across all shops</div>
+      </div>
+    </section>
+
+    <nav class="tabs">
+      <button class="tab-btn active" data-tab="shops" onclick="switchTab('shops')">Shop Owners</button>
+      <button class="tab-btn" data-tab="push" onclick="switchTab('push')">Send Deal / Notification</button>
+      <button class="tab-btn" data-tab="health" onclick="switchTab('health')">WhatsApp Bot &amp; Health</button>
+    </nav>
+
+    <!-- TAB 1: SHOP OWNERS -->
+    <section id="tab-shops">
+      <div class="toolbar">
+        <input id="searchInput" class="search-input" type="search" placeholder="Search shop name, owner name, city, or phone model…" oninput="renderShops()" />
+        <div class="filter-row">
+          <button class="filter-pill active" data-filter="all" onclick="setFilter('all')">All Shops</button>
+          <button class="filter-pill" data-filter="active" onclick="setFilter('active')">Active Today</button>
+          <button class="filter-pill" data-filter="push" onclick="setFilter('push')">Push Ready</button>
+          <button class="filter-pill" data-filter="ai" onclick="setFilter('ai')">AI Orders On</button>
+          <button class="filter-pill" data-filter="paused" onclick="setFilter('paused')">Paused</button>
+        </div>
+      </div>
+      <div id="shopList" class="shop-list"></div>
+    </section>
+
+    <!-- TAB 2: SEND DEAL / NOTIFICATION -->
+    <section id="tab-push" style="display:none;">
+      <div class="split-grid">
+        <div class="card">
+          <h3 style="margin:0 0 4px;">Send Notification to Shop Owners</h3>
+          <p style="margin:0 0 16px;font-size:13px;color:var(--muted);">Reaches phones even when the screen is off or the app is closed.</p>
+
+          <div class="field">
+            <label>1. Quick Templates</label>
+            <div class="filter-row">
+              <button class="filter-pill" type="button" onclick="applyPreset('Festival Deal 🎉', 'Special festival offer! Turn on AI Orders today to double your neighbourhood WhatsApp &amp; chat orders.')">Festival Deal</button>
+              <button class="filter-pill" type="button" onclick="applyPreset('New Dukaan Feature ✨', 'Update ready: faster WhatsApp bill scanning and instant voice/photo orders are now live.')">New Feature</button>
+              <button class="filter-pill" type="button" onclick="applyPreset('Orders Waiting 🛎️', 'Check your Dukaan app — keep your catalog updated so nearby customers can order today.')">Order Reminder</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>2. Who Should Receive This?</label>
+            <select id="pushTarget" class="select" onchange="onTargetChange()">
+              <option value="all">All Registered Phones</option>
+              <option value="active_24h">Active Shops (Last 24 Hours)</option>
+              <option value="android">All Android Phones</option>
+              <option value="language">By Language</option>
+              <option value="custom">Pick Specific Shops</option>
+            </select>
+          </div>
+
+          <div id="pushLangWrap" class="field" style="display:none;">
+            <label>Language</label>
+            <select id="pushLanguage" class="select">
+              <option value="en">English (en)</option>
+              <option value="hi">Hindi (hi)</option>
+              <option value="pa">Punjabi (pa)</option>
+              <option value="gu">Gujarati (gu)</option>
+              <option value="ta">Tamil (ta)</option>
+              <option value="kn">Kannada (kn)</option>
+              <option value="ur">Urdu (ur)</option>
+            </select>
+          </div>
+
+          <div id="pushPickWrap" class="field" style="display:none;">
+            <label>Pick Shops (hold Cmd/Ctrl for multiple)</label>
+            <select id="pushPickUsers" class="select" multiple style="min-height:110px;"></select>
+          </div>
+
+          <div class="field">
+            <label>3. Title</label>
+            <input id="pushTitle" class="input" type="text" placeholder="e.g. Weekend Mega Offer" oninput="updatePreview()" />
+          </div>
+          <div class="field">
+            <label>Message</label>
+            <textarea id="pushBody" class="textarea" placeholder="Write a short friendly message for shopkeepers…" oninput="updatePreview()"></textarea>
+          </div>
+
+          <button id="sendPushBtn" class="btn primary" style="width:100%;" onclick="sendBroadcastPush()">Send Notification Now</button>
+          <div id="pushResultBox" style="margin-top:12px;font-size:13px;color:var(--muted);"></div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:16px;">
+          <div class="phone-preview">
+            <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:var(--soft);text-align:center;">Android Lock-Screen Preview</div>
+            <div class="phone-time">12:45</div>
+            <div class="phone-date">Saturday, Dec 5</div>
+            <div class="notif-card">
+              <div class="notif-head">
+                <span class="notif-app-dot">D</span>
+                <span>Dukaan · now</span>
+              </div>
+              <div class="notif-title" id="previewTitle">Your notification title</div>
+              <div class="notif-body" id="previewBody">Your message preview will appear right here as the shopkeeper sees it.</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h4 style="margin:0 0 10px;font-size:14px;">Recent Sent Notifications</h4>
+            <div id="pushHistoryList" style="display:flex;flex-direction:column;gap:8px;font-size:13px;color:var(--muted);">Loading…</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: WHATSAPP BOT & HEALTH -->
+    <section id="tab-health" style="display:none;">
+      <div class="split-grid">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;">
+            <h3 style="margin:0;">WhatsApp Bot Pairing</h3>
+            <button class="btn sm" onclick="refreshQr()">Refresh QR</button>
+          </div>
+          <p id="waStatusText" style="font-size:13px;color:var(--muted);margin:0 0 12px;">Checking local bot on port 5001…</p>
+          <div id="waQrContainer"></div>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 12px;">System Connections</h3>
+          <div id="healthDetails" style="display:flex;flex-direction:column;gap:10px;"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- SLIDE-OVER SHOP DRAWER -->
+  <div id="drawerBackdrop" class="backdrop" onclick="closeDrawer()"></div>
+  <aside id="shopDrawer" class="drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <div>
+        <div id="drawerTitle" style="font-size:17px;font-weight:800;">Shop Owner</div>
+        <div id="drawerSub" style="font-size:12px;color:var(--muted);"></div>
+      </div>
+      <button class="btn sm" onclick="closeDrawer()">Close</button>
+    </div>
+    <div class="drawer-tabs">
+      <button class="drawer-tab active" data-dtab="edit" onclick="switchDrawerTab('edit')">Shop &amp; Edit</button>
+      <button class="drawer-tab" data-dtab="push" onclick="switchDrawerTab('push')">Send Push</button>
+      <button class="drawer-tab" data-dtab="orders" onclick="switchDrawerTab('orders')">Orders</button>
+      <button class="drawer-tab" data-dtab="products" onclick="switchDrawerTab('products')">Products</button>
+      <button class="drawer-tab" data-dtab="device" onclick="switchDrawerTab('device')">Phone &amp; Location</button>
+      <button class="drawer-tab" data-dtab="raw" onclick="switchDrawerTab('raw')">Full Data</button>
+    </div>
+    <div id="drawerBody" class="drawer-body"></div>
+  </aside>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const API_BASE = window.location.protocol === 'http:' && window.location.port === '5055'
+      ? ''
+      : 'http://127.0.0.1:5055';
+
+    let state = {
+      health: null,
+      users: [],
+      filter: 'all',
+      activeTab: 'shops',
+      selectedUserId: null,
+      detail: null,
+      drawerTab: 'edit',
+    };
+
+    function esc(v) {
+      return String(v == null ? '' : v)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      setTimeout(() => el.classList.remove('show'), 2600);
+    }
+
+    function timeAgo(iso) {
+      if (!iso) return 'Never';
+      const sec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+      if (sec < 60) return 'Just now';
+      if (sec < 3600) return `${Math.floor(sec / 60)} mins ago`;
+      if (sec < 86400) return `${Math.floor(sec / 3600)} hours ago`;
+      return `${Math.floor(sec / 86400)} days ago`;
+    }
+
+    async function api(path, options = {}) {
+      const res = await fetch(`${API_BASE}${path}`, {
+        ...options,
+        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok && !data.setupRequired) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      return { status: res.status, data };
+    }
+
+    function switchTab(tab) {
+      state.activeTab = tab;
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+      document.getElementById('tab-shops').style.display = tab === 'shops' ? '' : 'none';
+      document.getElementById('tab-push').style.display = tab === 'push' ? '' : 'none';
+      document.getElementById('tab-health').style.display = tab === 'health' ? '' : 'none';
+      if (tab === 'push') loadPushHistory();
+      if (tab === 'health') loadWhatsappQr();
+    }
+
+    function setFilter(f) {
+      state.filter = f;
+      document.querySelectorAll('.filter-pill[data-filter]').forEach((b) => b.classList.toggle('active', b.dataset.filter === f));
+      renderShops();
+    }
+
+    async function refreshAll() {
+      const banner = document.getElementById('setupBanner');
+      try {
+        const healthRes = await api('/api/admin/health');
+        state.health = healthRes.data;
+        renderHealth(healthRes.data);
+
+        const waStatus = healthRes.data.whatsappBot?.status || 'offline';
+        document.getElementById('qrTopStatus').textContent = waStatus === 'connected' ? 'Connected' : waStatus === 'qr_ready' ? 'Scan QR' : waStatus;
+
+        if (!healthRes.data.supabaseConfigured || !healthRes.data.supabaseOk) {
+          banner.style.display = 'flex';
+          banner.className = 'banner amber';
+          const missing = (healthRes.data.missingEnv || []).map((k) => `<code>${esc(k)}</code>`).join(', ');
+          banner.innerHTML = `
+            <div>
+              <h3>Finish Your One-Time Setup</h3>
+              <p>Paste your Supabase Service Key into <code>.env</code> so Boss Panel can load all shops and send push alerts.<br/>
+              Missing / needed: ${missing || '<code>SUPABASE_SERVICE_KEY</code>'}${healthRes.data.supabaseError ? ` · Error: ${esc(healthRes.data.supabaseError)}` : ''}</p>
+            </div>
+            <button class="btn sm" onclick="switchTab('health')">Check Health</button>
+          `;
+          document.getElementById('kpiTotalShops').textContent = 'Setup';
+          document.getElementById('kpiActiveToday').textContent = '—';
+          document.getElementById('kpiPushReady').textContent = '—';
+          document.getElementById('kpiOrdersSales').textContent = '—';
+          document.getElementById('shopList').innerHTML = '<div class="card" style="color:var(--muted);">Add <code>SUPABASE_SERVICE_KEY</code> to <code>.env</code> and restart <code>npm run admin</code> to see your shops here.</div>';
+          return;
+        }
+
+        banner.style.display = 'none';
+        const [ovRes, usersRes] = await Promise.all([api('/api/admin/overview'), api('/api/admin/users')]);
+        const ov = ovRes.data;
+        state.users = usersRes.data.users || [];
+
+        document.getElementById('kpiTotalShops').textContent = ov.totalShops;
+        document.getElementById('kpiActiveToday').textContent = ov.activeToday;
+        document.getElementById('kpiPushReady').textContent = ov.pushReadyPhones;
+        document.getElementById('kpiOrdersSales').textContent = `${ov.totalOrders} · ₹${Math.round(ov.totalSales).toLocaleString('en-IN')}`;
+
+        const pickSel = document.getElementById('pushPickUsers');
+        pickSel.innerHTML = state.users
+          .map((u) => `<option value="${esc(u.user_id)}">${esc(u.store_name)} (${esc(u.owner_name)})</option>`)
+          .join('');
+
+        renderShops();
+      } catch (err) {
+        banner.style.display = 'flex';
+        banner.className = 'banner red';
+        banner.innerHTML = `
+          <div>
+            <h3>Local Admin Server Is Offline</h3>
+            <p>Start the secure localhost server in Terminal: <code>npm run admin</code> (runs only on <code>http://127.0.0.1:5055</code>).<br/>Details: ${esc(err.message)}</p>
+          </div>
+          <button class="btn sm primary" onclick="refreshAll()">Try Again</button>
+        `;
+      }
+    }
+
+    function renderShops() {
+      const q = (document.getElementById('searchInput').value || '').trim().toLowerCase();
+      const filtered = state.users.filter((u) => {
+        if (state.filter === 'active' && !u.is_active_24h) return false;
+        if (state.filter === 'push' && !u.push_ready) return false;
+        if (state.filter === 'ai' && !u.mcp_enabled) return false;
+        if (state.filter === 'paused' && !u.orders_paused) return false;
+        if (!q) return true;
+        return [u.store_name, u.owner_name, u.email, u.city, u.device_model, u.os_name]
+          .filter(Boolean)
+          .some((v) => String(v).toLowerCase().includes(q));
+      });
+
+      const list = document.getElementById('shopList');
+      if (filtered.length === 0) {
+        list.innerHTML = '<div class="card" style="color:var(--muted);">No matching shops found.</div>';
+        return;
+      }
+
+      list.innerHTML = filtered.map((u) => {
+        const initials = (u.store_name || u.owner_name || 'D').slice(0, 1).toUpperCase();
+        const avatar = u.avatar_url ? `<img src="${esc(u.avatar_url)}" alt="" />` : esc(initials);
+        const phoneStr = [u.device_model, u.os_name && u.os_version ? `${u.os_name} ${u.os_version}` : u.os_name].filter(Boolean).join(' · ') || 'Web / Unknown device';
+        const place = [u.city, u.region].filter(Boolean).join(', ') || 'Location not shared';
+        const statusPill = u.is_suspended
+          ? '<span class="pill red">Suspended</span>'
+          : u.orders_paused
+            ? '<span class="pill amber">Paused</span>'
+            : u.push_ready
+              ? '<span class="pill green">Push Ready</span>'
+              : '<span class="pill">Web Only</span>';
+
+        return `
+          <div class="shop-row">
+            <div class="shop-main">
+              <div class="avatar">${avatar}</div>
+              <div>
+                <div class="shop-title">
+                  <span>${esc(u.store_name)}</span>
+                  ${statusPill}
+                </div>
+                <div class="shop-meta">
+                  <span>${esc(u.owner_name)}</span>
+                  <span>· ${esc(place)}</span>
+                  <span>· ${esc(phoneStr)}</span>
+                  <span>· Seen ${esc(timeAgo(u.last_seen_at))}</span>
+                </div>
+              </div>
+            </div>
+            <div class="shop-stats">
+              <div><strong style="color:#fff;">${u.total_orders}</strong> orders</div>
+              <div><strong style="color:#fff;">₹${Math.round(u.total_sales).toLocaleString('en-IN')}</strong></div>
+            </div>
+            <div class="shop-actions">
+              <button class="btn sm" onclick="openShop('${esc(u.user_id)}', 'push')">Send Message</button>
+              <button class="btn sm primary" onclick="openShop('${esc(u.user_id)}', 'edit')">Open Shop</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function openShop(userId, initialTab = 'edit') {
+      state.selectedUserId = userId;
+      state.drawerTab = initialTab;
+      document.getElementById('drawerBackdrop').classList.add('open');
+      document.getElementById('shopDrawer').classList.add('open');
+      document.getElementById('drawerBody').innerHTML = '<p style="color:var(--muted);">Loading shop details…</p>';
+
+      try {
+        const res = await api(`/api/admin/users/${encodeURIComponent(userId)}`);
+        state.detail = res.data;
+        const summary = state.users.find((u) => u.user_id === userId);
+        document.getElementById('drawerTitle').textContent = summary?.store_name || res.data.profile?.store_name || 'Shop Owner';
+        document.getElementById('drawerSub').textContent = `${summary?.owner_name || ''} · ${summary?.email || ''}`;
+        switchDrawerTab(initialTab);
+      } catch (err) {
+        document.getElementById('drawerBody').innerHTML = `<div class="banner red"><div><h3>Could not load shop</h3><p>${esc(err.message)}</p></div></div>`;
+      }
+    }
+
+    function closeDrawer() {
+      document.getElementById('drawerBackdrop').classList.remove('open');
+      document.getElementById('shopDrawer').classList.remove('open');
+    }
+
+    function switchDrawerTab(tab) {
+      state.drawerTab = tab;
+      document.querySelectorAll('.drawer-tab').forEach((b) => b.classList.toggle('active', b.dataset.dtab === tab));
+      renderDrawer();
+    }
+
+    function renderDrawer() {
+      const d = state.detail;
+      if (!d) return;
+      const body = document.getElementById('drawerBody');
+      const p = d.profile || {};
+      const id = d.identity || {};
+      const pref = d.preferences || {};
+      const role = d.role || {};
+      const auth = d.authUser || {};
+      const summary = state.users.find((u) => u.user_id === state.selectedUserId) || {};
+      const latest = (d.deviceSessions || [])[0] || {};
+
+      if (state.drawerTab === 'edit') {
+        body.innerHTML = `
+          <div class="field"><label>Store Name</label><input id="edStoreName" class="input" value="${esc(p.store_name || '')}" /></div>
+          <div class="tile-grid">
+            <div class="field"><label>Owner First Name</label><input id="edFirst" class="input" value="${esc(p.owner_first_name || id.owner_first_name || '')}" /></div>
+            <div class="field"><label>Owner Last Name</label><input id="edLast" class="input" value="${esc(p.owner_last_name || id.owner_last_name || '')}" /></div>
+          </div>
+          <div class="tile-grid">
+            <div class="field"><label>Category</label><input id="edCat" class="input" value="${esc(p.category || '')}" /></div>
+            <div class="field"><label>Preferred Language</label>
+              <select id="edLang" class="select">
+                ${['en','hi','pa','gu','ta','kn','ur'].map((l) => `<option value="${l}" ${(pref.preferred_language || p.preferred_language || 'en') === l ? 'selected' : ''}>${l}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+          <div class="tile-grid">
+            <div class="field"><label>Delivery Radius (km)</label><input id="edRadius" class="input" type="number" min="1" max="10" value="${esc(p.delivery_radius_km ?? 5)}" /></div>
+            <div class="field"><label>Account Role</label>
+              <select id="edRole" class="select">
+                ${['owner','staff','support','admin'].map((r) => `<option value="${r}" ${(role.user_role || 'owner') === r ? 'selected' : ''}>${r}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+          <div style="display:flex;gap:14px;flex-wrap:wrap;margin:10px 0 18px;">
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;"><input id="edMcp" type="checkbox" ${p.mcp_enabled !== false ? 'checked' : ''} /> AI Orders On</label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;"><input id="edPaused" type="checkbox" ${p.orders_paused ? 'checked' : ''} /> Pause Store Orders</label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;"><input id="edVerified" type="checkbox" ${auth.email_confirmed_at ? 'checked' : ''} /> Email Verified</label>
+          </div>
+          <button class="btn primary" style="width:100%;margin-bottom:14px;" onclick="saveUserEdits()">Save Changes</button>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;">
+            <button class="btn sm" onclick="toggleSuspend(${!summary.is_suspended})">${summary.is_suspended ? 'Unsuspend Account' : 'Suspend Account'}</button>
+            <button class="btn sm danger" onclick="deleteAccount()">Delete Account Permanently</button>
+          </div>
+        `;
+      } else if (state.drawerTab === 'push') {
+        body.innerHTML = `
+          <div class="card" style="margin-bottom:14px;">
+            <div style="font-size:13px;color:var(--muted);">Registered Phones: <strong style="color:#fff;">${(d.pushTokens || []).length}</strong></div>
+          </div>
+          <div class="field"><label>Notification Title</label><input id="uPushTitle" class="input" placeholder="e.g. Quick reminder from Dukaan" /></div>
+          <div class="field"><label>Message</label><textarea id="uPushBody" class="textarea" placeholder="Write a message directly to this shop owner…"></textarea></div>
+          <button class="btn primary" style="width:100%;" onclick="sendSinglePush()">Send Push to This Phone</button>
+          <div id="uPushStatus" style="margin-top:12px;font-size:13px;color:var(--muted);"></div>
+        `;
+      } else if (state.drawerTab === 'orders') {
+        const orders = d.orders || [];
+        if (orders.length === 0) {
+          body.innerHTML = '<div class="card" style="color:var(--muted);">No orders yet for this shop.</div>';
+          return;
+        }
+        body.innerHTML = orders.map((o) => `
+          <div class="card" style="margin-bottom:10px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+              <strong>${esc(o.external_id || o.id)} · ₹${esc(o.total)}</strong>
+              <span style="font-size:12px;color:var(--muted);">${esc(timeAgo(o.created_at))}</span>
+            </div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">${esc(o.customer_name || 'Customer')} · ${esc(o.customer_phone || '')} · ${esc(o.payment_method)}</div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <select id="ord-${esc(o.id)}" class="select" style="max-width:200px;">
+                ${['NEW','PREPARING','READY_FOR_PICKUP','COMPLETED','REJECTED','CANCELLED'].map((s) => `<option value="${s}" ${o.status === s ? 'selected' : ''}>${s}</option>`).join('')}
+              </select>
+              <button class="btn sm" onclick="saveOrderStatus('${esc(o.id)}')">Update Status</button>
+            </div>
+          </div>
+        `).join('');
+      } else if (state.drawerTab === 'products') {
+        const products = d.products || [];
+        if (products.length === 0) {
+          body.innerHTML = '<div class="card" style="color:var(--muted);">No products in catalog yet.</div>';
+          return;
+        }
+        body.innerHTML = products.map((pr) => `
+          <div class="card" style="margin-bottom:10px;">
+            <div style="font-weight:700;margin-bottom:8px;">${esc(pr.name)}</div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <input id="prPrice-${esc(pr.id)}" class="input" style="max-width:110px;" value="${esc(pr.price)}" placeholder="Price" />
+              <input id="prStock-${esc(pr.id)}" class="input" type="number" min="0" style="max-width:90px;" value="${esc(pr.stock)}" placeholder="Stock" />
+              <button class="btn sm" onclick="saveProduct('${esc(pr.id)}')">Save</button>
+            </div>
+          </div>
+        `).join('');
+      } else if (state.drawerTab === 'device') {
+        const nativeDev = latest.extra?.native_device || {};
+        const tiles = [
+          ['IP City / State / Postal', [latest.ip_derived_city, latest.ip_derived_region_state, latest.ip_derived_postal_code, latest.ip_derived_country].filter(Boolean).join(', ') || 'Not captured'],
+          ['Device Model', latest.ua_ch_model || [nativeDev.manufacturer, nativeDev.model].filter(Boolean).join(' ') || 'Unknown'],
+          ['Operating System', [latest.operating_system, latest.os_version].filter(Boolean).join(' ') || 'Unknown'],
+          ['Browser / App', latest.browser_name ? `${latest.browser_name} (${latest.display_mode || 'web'})` : 'Unknown'],
+          ['Battery', latest.battery_level_percentage != null ? `${latest.battery_level_percentage}% ${latest.is_device_charging ? '(Charging)' : ''}` : 'Not reported'],
+          ['Network Speed / Type', [latest.network_effective_type, latest.downlink_speed_mbps ? `${latest.downlink_speed_mbps} Mbps` : null].filter(Boolean).join(' · ') || 'Unknown'],
+          ['Screen Size', latest.screen_width_css ? `${latest.screen_width_css}×${latest.screen_height_css} (${latest.device_pixel_ratio || 1}x)` : 'Unknown'],
+          ['RAM / Storage', [latest.device_memory_gb ? `${latest.device_memory_gb} GB RAM` : null, latest.storage_quota_bytes ? `${(latest.storage_quota_bytes / (1024**3)).toFixed(1)} GB total` : null].filter(Boolean).join(' · ') || 'Not reported'],
+          ['Timezone & Language', [latest.current_timezone, latest.browser_language].filter(Boolean).join(' · ') || 'Unknown'],
+          ['Push Status', (d.pushTokens || []).length > 0 ? `Ready (${d.pushTokens.length} token)` : 'Not registered yet'],
+        ];
+        body.innerHTML = `<div class="tile-grid">${tiles.map(([k, v]) => `<div class="tile"><div class="tile-k">${esc(k)}</div><div class="tile-v">${esc(v)}</div></div>`).join('')}</div>`;
+      } else if (state.drawerTab === 'raw') {
+        body.innerHTML = `<pre class="json-box">${esc(JSON.stringify(d, null, 2))}</pre>`;
+      }
+    }
+
+    async function saveUserEdits() {
+      const payload = {
+        store_name: document.getElementById('edStoreName').value,
+        owner_first_name: document.getElementById('edFirst').value,
+        owner_last_name: document.getElementById('edLast').value,
+        category: document.getElementById('edCat').value,
+        preferred_language: document.getElementById('edLang').value,
+        delivery_radius_km: Number(document.getElementById('edRadius').value),
+        user_role: document.getElementById('edRole').value,
+        mcp_enabled: document.getElementById('edMcp').checked,
+        orders_paused: document.getElementById('edPaused').checked,
+        email_confirm: document.getElementById('edVerified').checked,
+      };
+      await api(`/api/admin/users/${encodeURIComponent(state.selectedUserId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      showToast('Shop changes saved');
+      await refreshAll();
+      await openShop(state.selectedUserId, 'edit');
+    }
+
+    async function toggleSuspend(suspended) {
+      if (!confirm(suspended ? 'Suspend this account?' : 'Unsuspend this account?')) return;
+      await api(`/api/admin/users/${encodeURIComponent(state.selectedUserId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ suspended }),
+      });
+      showToast(suspended ? 'Account suspended' : 'Account reactivated');
+      await refreshAll();
+      await openShop(state.selectedUserId, 'edit');
+    }
+
+    async function deleteAccount() {
+      if (!confirm('Delete this user account permanently? This removes all store data and orders.')) return;
+      await api(`/api/admin/users/${encodeURIComponent(state.selectedUserId)}`, { method: 'DELETE' });
+      closeDrawer();
+      showToast('Account deleted');
+      await refreshAll();
+    }
+
+    async function saveOrderStatus(orderId) {
+      const status = document.getElementById(`ord-${orderId}`).value;
+      await api(`/api/admin/orders/${encodeURIComponent(orderId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      showToast('Order status updated');
+    }
+
+    async function saveProduct(productId) {
+      const price = document.getElementById(`prPrice-${productId}`).value;
+      const stock = Number(document.getElementById(`prStock-${productId}`).value);
+      await api(`/api/admin/products/${encodeURIComponent(productId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ price, stock }),
+      });
+      showToast('Product updated');
+    }
+
+    async function sendSinglePush() {
+      const title = document.getElementById('uPushTitle').value.trim();
+      const body = document.getElementById('uPushBody').value.trim();
+      const statusEl = document.getElementById('uPushStatus');
+      if (!title || !body) { showToast('Enter title and message'); return; }
+      statusEl.textContent = 'Sending…';
+      try {
+        const res = await api('/api/admin/push/send', {
+          method: 'POST',
+          body: JSON.stringify({ target: 'user', userId: state.selectedUserId, title, body }),
+        });
+        statusEl.innerHTML = `<span class="pill green">Sent: ${res.data.sent} / Targeted: ${res.data.targeted}</span>`;
+        showToast(`Delivered to ${res.data.sent} phone(s)`);
+      } catch (err) {
+        statusEl.innerHTML = `<span class="pill red">${esc(err.message)}</span>`;
+      }
+    }
+
+    function applyPreset(title, body) {
+      document.getElementById('pushTitle').value = title;
+      document.getElementById('pushBody').value = body;
+      updatePreview();
+    }
+
+    function updatePreview() {
+      document.getElementById('previewTitle').textContent = document.getElementById('pushTitle').value.trim() || 'Your notification title';
+      document.getElementById('previewBody').textContent = document.getElementById('pushBody').value.trim() || 'Your message preview will appear right here as the shopkeeper sees it.';
+    }
+
+    function onTargetChange() {
+      const t = document.getElementById('pushTarget').value;
+      document.getElementById('pushLangWrap').style.display = t === 'language' ? '' : 'none';
+      document.getElementById('pushPickWrap').style.display = t === 'custom' ? '' : 'none';
+    }
+
+    async function sendBroadcastPush() {
+      const target = document.getElementById('pushTarget').value;
+      const title = document.getElementById('pushTitle').value.trim();
+      const body = document.getElementById('pushBody').value.trim();
+      const box = document.getElementById('pushResultBox');
+      if (!title || !body) { showToast('Please enter a title and message'); return; }
+
+      const payload = { target, title, body };
+      if (target === 'language') payload.language = document.getElementById('pushLanguage').value;
+      if (target === 'custom') {
+        payload.target = 'all';
+        payload.userIds = Array.from(document.getElementById('pushPickUsers').selectedOptions).map((o) => o.value);
+      }
+
+      document.getElementById('sendPushBtn').disabled = true;
+      box.textContent = 'Sending push notifications…';
+      try {
+        const res = await api('/api/admin/push/send', { method: 'POST', body: JSON.stringify(payload) });
+        const d = res.data;
+        box.innerHTML = `<span class="pill green">Targeted ${d.targeted} · Delivered ${d.sent} · Failed ${d.failed}</span> ${d.message ? esc(d.message) : ''}`;
+        showToast(`Sent to ${d.sent} phone(s)`);
+        loadPushHistory();
+      } catch (err) {
+        box.innerHTML = `<span class="pill red">${esc(err.message)}</span>`;
+      } finally {
+        document.getElementById('sendPushBtn').disabled = false;
+      }
+    }
+
+    async function loadPushHistory() {
+      const el = document.getElementById('pushHistoryList');
+      try {
+        const res = await api('/api/admin/push/history');
+        const logs = res.data.logs || [];
+        if (logs.length === 0) {
+          el.textContent = 'No notifications sent yet.';
+          return;
+        }
+        el.innerHTML = logs.slice(0, 12).map((l) => `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--border);">
+            <div>
+              <div style="color:#fff;font-weight:600;">${esc(l.title)}</div>
+              <div style="font-size:11px;color:var(--soft);">${esc(l.target_scope)} · ${esc(timeAgo(l.sent_at))}</div>
+            </div>
+            <span class="pill green">${l.success_count}/${l.target_count} delivered</span>
+          </div>
+        `).join('');
+      } catch (err) {
+        el.textContent = err.message;
+      }
+    }
+
+    function renderHealth(h) {
+      const el = document.getElementById('healthDetails');
+      el.innerHTML = `
+        <div class="tile"><div class="tile-k">Admin Server Security</div><div class="tile-v"><span class="pill green">127.0.0.1 Only (Remote Blocked)</span></div></div>
+        <div class="tile"><div class="tile-k">Supabase Service Role</div><div class="tile-v">${h.supabaseOk ? '<span class="pill green">Connected</span>' : `<span class="pill amber">${esc(h.supabaseError || 'Needs SUPABASE_SERVICE_KEY in .env')}</span>`}</div></div>
+        <div class="tile"><div class="tile-k">Firebase Cloud Messaging (FCM)</div><div class="tile-v">${h.firebaseConfigured ? `<span class="pill green">Ready (${esc(h.firebaseProjectId)})</span>` : `<span class="pill red">${esc(h.firebaseError || 'Not configured')}</span>`}</div></div>
+        <div class="tile"><div class="tile-k">Local WhatsApp Bot (port 5001)</div><div class="tile-v">${h.whatsappBot?.reachable ? `<span class="pill green">${esc(h.whatsappBot.status)}</span>` : '<span class="pill amber">Offline — start with cd whatsapp &amp;&amp; npm start</span>'}</div></div>
+      `;
+    }
+
+    async function loadWhatsappQr() {
+      const textEl = document.getElementById('waStatusText');
+      const box = document.getElementById('waQrContainer');
+      try {
+        const res = await api('/api/admin/whatsapp/qr');
+        const d = res.data;
+        if (!d.reachable) {
+          textEl.textContent = 'WhatsApp Bot is not running on port 5001 yet.';
+          box.innerHTML = d.qr
+            ? `<p style="font-size:12px;color:var(--muted);">Last captured QR:</p><div class="qr-box"><img src="${esc(d.qr)}" alt="WhatsApp QR" /></div>`
+            : '';
+          return;
+        }
+        if (d.status === 'connected') {
+          textEl.innerHTML = '<span class="pill green">WhatsApp is Connected and Ready</span>';
+          box.innerHTML = '';
+          return;
+        }
+        textEl.textContent = `Bot state: ${d.status}. Open WhatsApp → Linked Devices → Link a Device and scan below.`;
+        box.innerHTML = d.qr
+          ? `<div class="qr-box"><img src="${esc(d.qr)}" alt="WhatsApp Pairing QR" /></div>`
+          : `<p style="font-size:13px;color:var(--amber);">Waiting for QR… ${esc(d.authNote || '')}</p>`;
+      } catch (err) {
+        textEl.textContent = err.message;
+      }
+    }
+
+    async function refreshQr() {
+      await api('/api/admin/whatsapp/refresh-qr', { method: 'POST' }).catch(() => {});
+      setTimeout(loadWhatsappQr, 1500);
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>

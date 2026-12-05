@@ -1,22 +1,7 @@
 # Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
-
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
-
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
-
-# Keep Tauri v2 and Dukaan.AI classes intact under R8 shrinking
+# Keep Tauri v2, Firebase Messaging, GMS, and Dukaan classes intact under R8 shrinking.
 -keep class app.tauri.** { *; }
 -keep class ai.dukaan.pos.** { *; }
+-keep class com.google.firebase.** { *; }
+-keep class com.google.android.gms.** { *; }
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod

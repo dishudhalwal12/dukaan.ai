@@ -1,0 +1,840 @@
+#!/usr/bin/env node
+/**
+ * Dukaan Localhost-Only Boss Admin Server (127.0.0.1:5055)
+ *
+ * Security invariants:
+ *   1. Binds strictly to 127.0.0.1 (never 0.0.0.0).
+ *   2. Rejects any socket whose remoteAddress is not loopback (403 Forbidden).
+ *   3. Holds Supabase service_role + Firebase Admin credentials ONLY in memory
+ *      on localhost — never exposed to the public Vite dist/ bundle or HTML.
+ */
+
+import http from 'node:http';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { join, dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createClient } from '@supabase/supabase-js';
+import { initializeApp, cert, getApps } from 'firebase-admin/app';
+import { getMessaging } from 'firebase-admin/messaging';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const HOST = '127.0.0.1';
+const PORT = 5055;
+const DASHBOARD_HTML_PATH = join(ROOT, 'scripts', 'admin-dashboard.html');
+const LOCAL_PUSH_LOG_PATH = join(ROOT, '.work', 'admin-push-history.json');
+const WHATSAPP_QR_CACHE_PATH = join(ROOT, '.work', 'whatsapp-qr.png');
+const BOT_BASE = 'http://127.0.0.1:5001';
+
+function loadRootEnv() {
+  const envPath = join(ROOT, '.env');
+  const out = {};
+  if (!existsSync(envPath)) return out;
+  const text = readFileSync(envPath, 'utf8');
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+    if (!m) continue;
+    let val = m[2].trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    out[m[1]] = val;
+  }
+  return out;
+}
+
+function getEnv(fileEnv, key) {
+  return (process.env[key] || fileEnv[key] || '').trim();
+}
+
+const fileEnv = loadRootEnv();
+const SUPABASE_URL = getEnv(fileEnv, 'SUPABASE_URL') || getEnv(fileEnv, 'VITE_SUPABASE_URL');
+const SUPABASE_SERVICE_KEY =
+  getEnv(fileEnv, 'SUPABASE_SERVICE_KEY') || getEnv(fileEnv, 'SUPABASE_SERVICE_ROLE_KEY');
+const OPENROUTER_API_KEY = getEnv(fileEnv, 'OPENROUTER_API_KEY');
+const FIREBASE_SA_RAW =
+  getEnv(fileEnv, 'FIREBASE_SERVICE_ACCOUNT_PATH') || './.secrets/firebase-admin.json';
+const FIREBASE_SA_PATH = resolve(ROOT, FIREBASE_SA_RAW);
+
+const supabaseAdmin =
+  SUPABASE_URL && SUPABASE_SERVICE_KEY
+    ? createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
+    : null;
+
+let firebaseMessaging = null;
+let firebaseProjectId = null;
+let firebaseInitError = null;
+
+try {
+  if (existsSync(FIREBASE_SA_PATH)) {
+    const serviceAccount = JSON.parse(readFileSync(FIREBASE_SA_PATH, 'utf8'));
+    firebaseProjectId = serviceAccount.project_id || null;
+    const app =
+      getApps().length > 0
+        ? getApps()[0]
+        : initializeApp({ credential: cert(serviceAccount) });
+    firebaseMessaging = getMessaging(app);
+  } else {
+    firebaseInitError = `Service account file not found at ${FIREBASE_SA_RAW}`;
+  }
+} catch (err) {
+  firebaseInitError = err?.message || 'Failed to initialize firebase-admin';
+}
+
+const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const ALLOWED_ORIGINS = new Set([
+  `http://127.0.0.1:${PORT}`,
+  `http://localhost:${PORT}`,
+  'null', // Allows opening ~/Downloads/dukaan-admin.html directly via file://
+]);
+
+export function isLoopbackAddress(addr) {
+  return LOOPBACK_ADDRS.has(String(addr || '').trim());
+}
+
+function applyCors(req, res) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  if (ALLOWED_ORIGINS.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    return true;
+  }
+  return false;
+}
+
+function sendJson(res, status, data) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(data));
+}
+
+async function readJsonBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > 2 * 1024 * 1024) throw new Error('Payload too large');
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  return JSON.parse(raw);
+}
+
+function missingEnvVars() {
+  const missing = [];
+  if (!SUPABASE_URL) missing.push('SUPABASE_URL');
+  if (!SUPABASE_SERVICE_KEY) missing.push('SUPABASE_SERVICE_KEY');
+  if (!OPENROUTER_API_KEY) missing.push('OPENROUTER_API_KEY (needed by WhatsApp AI bot)');
+  if (!firebaseMessaging) missing.push('FIREBASE_SERVICE_ACCOUNT_PATH');
+  return missing;
+}
+
+async function fetchBotJson(path, options = {}) {
+  try {
+    const res = await fetch(`${BOT_BASE}${path}`, {
+      ...options,
+      signal: AbortSignal.timeout(2500),
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = { raw: text };
+    }
+    return { ok: res.ok, status: res.status, data: json };
+  } catch (err) {
+    return { ok: false, status: 0, error: err?.message || 'Bot unreachable', data: null };
+  }
+}
+
+function readCachedQrDataUrl() {
+  try {
+    if (!existsSync(WHATSAPP_QR_CACHE_PATH)) return null;
+    const buf = readFileSync(WHATSAPP_QR_CACHE_PATH);
+    return `data:image/png;base64,${buf.toString('base64')}`;
+  } catch {
+    return null;
+  }
+}
+
+async function listAllAuthUsers() {
+  const users = [];
+  let page = 1;
+  const perPage = 200;
+  for (;;) {
+    const { data, error } = await supabaseAdmin.auth.admin.listUsers({ page, perPage });
+    if (error) throw error;
+    const batch = data?.users || [];
+    users.push(...batch);
+    if (batch.length < perPage) break;
+    page += 1;
+  }
+  return users;
+}
+
+async function safeSelect(table, queryBuilder = (q) => q) {
+  try {
+    const { data, error } = await queryBuilder(supabaseAdmin.from(table).select('*'));
+    if (error) return { data: [], missing: /schema cache|does not exist/i.test(error.message), error };
+    return { data: data || [], missing: false, error: null };
+  } catch (err) {
+    return { data: [], missing: true, error: err };
+  }
+}
+
+function extractTokensForUser(userId, pushTokenRows, prefRow) {
+  const tokens = [];
+  const seen = new Set();
+
+  for (const row of pushTokenRows) {
+    if (row.user_id === userId && row.is_active !== false && row.fcm_token) {
+      if (!seen.has(row.fcm_token)) {
+        seen.add(row.fcm_token);
+        tokens.push({
+          token: row.fcm_token,
+          platform: row.platform || 'android',
+          device_model: row.device_model || null,
+          source: 'user_push_tokens',
+          last_seen_at: row.last_seen_at || row.updated_at || null,
+        });
+      }
+    }
+  }
+
+  const flagToken =
+    prefRow?.feature_flags_enabled &&
+    typeof prefRow.feature_flags_enabled === 'object' &&
+    !Array.isArray(prefRow.feature_flags_enabled)
+      ? prefRow.feature_flags_enabled.fcm_token
+      : null;
+  const fallbackToken = flagToken || prefRow?.push_token_web || null;
+  if (typeof fallbackToken === 'string' && fallbackToken.trim() && !seen.has(fallbackToken.trim())) {
+    seen.add(fallbackToken.trim());
+    tokens.push({
+      token: fallbackToken.trim(),
+      platform: prefRow?.feature_flags_enabled?.fcm_platform || 'android',
+      device_model: prefRow?.feature_flags_enabled?.fcm_model || null,
+      source: 'merchant_preferences',
+      last_seen_at: prefRow?.feature_flags_enabled?.fcm_updated_at || prefRow?.updated_at || null,
+    });
+  }
+
+  return tokens;
+}
+
+async function buildMergedUsers() {
+  const [
+    authUsers,
+    v360Res,
+    identitiesRes,
+    profilesRes,
+    prefsRes,
+    rolesRes,
+    pushTokensRes,
+    sessionsRes,
+    ordersRes,
+  ] = await Promise.all([
+    listAllAuthUsers(),
+    safeSelect('v_user_360'),
+    safeSelect('user_identities'),
+    safeSelect('business_profiles'),
+    safeSelect('merchant_preferences'),
+    safeSelect('user_roles'),
+    safeSelect('user_push_tokens'),
+    safeSelect('device_sessions', (q) => q.order('started_at', { ascending: false }).limit(1000)),
+    safeSelect('orders', (q) => q.select('user_id, total, status, created_at')),
+  ]);
+
+  const byUser = (rows) => {
+    const map = new Map();
+    for (const r of rows) {
+      if (r.user_id && !map.has(r.user_id)) map.set(r.user_id, r);
+    }
+    return map;
+  };
+
+  const v360Map = byUser(v360Res.data);
+  const idMap = byUser(identitiesRes.data);
+  const profileMap = byUser(profilesRes.data);
+  const prefMap = byUser(prefsRes.data);
+  const roleMap = byUser(rolesRes.data);
+  const latestSessionMap = byUser(sessionsRes.data);
+
+  const orderStatsMap = new Map();
+  for (const o of ordersRes.data) {
+    if (!o.user_id) continue;
+    const cur = orderStatsMap.get(o.user_id) || { count: 0, sales: 0 };
+    cur.count += 1;
+    if (!['REJECTED', 'CANCELLED'].includes(String(o.status || ''))) {
+      cur.sales += Number(o.total) || 0;
+    }
+    orderStatsMap.set(o.user_id, cur);
+  }
+
+  const nowMs = Date.now();
+  const oneDayMs = 24 * 60 * 60 * 1000;
+
+  return authUsers.map((u) => {
+    const uid = u.id;
+    const v = v360Map.get(uid) || {};
+    const idRow = idMap.get(uid) || {};
+    const prof = profileMap.get(uid) || {};
+    const pref = prefMap.get(uid) || {};
+    const roleRow = roleMap.get(uid) || {};
+    const session = latestSessionMap.get(uid) || {};
+    const oStats = orderStatsMap.get(uid) || { count: 0, sales: 0 };
+    const pushTokens = extractTokensForUser(uid, pushTokensRes.data, pref);
+
+    const lastSeen =
+      session.last_active_at ||
+      session.started_at ||
+      v.last_session_at ||
+      u.last_sign_in_at ||
+      u.created_at;
+    const lastSeenMs = lastSeen ? new Date(lastSeen).getTime() : 0;
+    const isActive24h = lastSeenMs > 0 && nowMs - lastSeenMs <= oneDayMs;
+    const isSuspended = Boolean(u.banned_until && new Date(u.banned_until).getTime() > nowMs);
+
+    const ownerName =
+      [prof.owner_first_name || idRow.owner_first_name, prof.owner_last_name || idRow.owner_last_name]
+        .filter(Boolean)
+        .join(' ')
+        .trim() ||
+      idRow.display_name ||
+      u.user_metadata?.full_name ||
+      u.email?.split('@')[0] ||
+      'Store Owner';
+
+    return {
+      user_id: uid,
+      email: u.email || idRow.email || prof.owner_email || null,
+      phone: u.phone || idRow.phone || null,
+      email_verified: Boolean(u.email_confirmed_at || idRow.email_verified),
+      auth_provider: u.app_metadata?.provider || idRow.auth_provider || prof.auth_provider || 'email',
+      owner_name: ownerName,
+      owner_first_name: prof.owner_first_name || idRow.owner_first_name || null,
+      owner_last_name: prof.owner_last_name || idRow.owner_last_name || null,
+      avatar_url: idRow.avatar_url || prof.google_picture_url || u.user_metadata?.picture || null,
+      store_name: prof.store_name || v.store_name || 'Unconfigured Store',
+      category: prof.category || v.category || null,
+      preferred_language:
+        pref.preferred_language || prof.preferred_language || idRow.preferred_language || 'en',
+      mcp_enabled: prof.mcp_enabled ?? true,
+      orders_paused: Boolean(prof.orders_paused),
+      delivery_radius_km: Number(prof.delivery_radius_km ?? 5),
+      public_shop_id: prof.public_shop_id || null,
+      user_role: roleRow.user_role || 'owner',
+      is_suspended: isSuspended,
+      banned_until: u.banned_until || null,
+      total_orders: Number(v.total_orders ?? oStats.count ?? 0),
+      total_sales: Number(v.total_gross_merchandise_value ?? oStats.sales ?? 0),
+      active_days: Number(v.active_days ?? 0),
+      device_count: Number(v.device_count ?? 0),
+      latest_session: session,
+      city: session.ip_derived_city || session.geo_city || v.geo_city || null,
+      region: session.ip_derived_region_state || session.geo_region || v.geo_region || null,
+      country: session.ip_derived_country || session.geo_country || v.geo_country || null,
+      device_model: session.ua_ch_model || session.extra?.native_device?.model || null,
+      os_name: session.operating_system || v.latest_operating_system || null,
+      os_version: session.os_version || null,
+      browser_name: session.browser_name || v.latest_browser_name || null,
+      last_seen_at: lastSeen || null,
+      is_active_24h: isActive24h,
+      push_ready: pushTokens.length > 0,
+      push_tokens: pushTokens,
+      created_at: u.created_at,
+    };
+  });
+}
+
+function appendLocalPushLog(entry) {
+  try {
+    mkdirSync(dirname(LOCAL_PUSH_LOG_PATH), { recursive: true });
+    const existing = existsSync(LOCAL_PUSH_LOG_PATH)
+      ? JSON.parse(readFileSync(LOCAL_PUSH_LOG_PATH, 'utf8'))
+      : [];
+    const next = [entry, ...(Array.isArray(existing) ? existing : [])].slice(0, 100);
+    writeFileSync(LOCAL_PUSH_LOG_PATH, JSON.stringify(next, null, 2));
+  } catch {
+    // Non-fatal
+  }
+}
+
+function readLocalPushLogs() {
+  try {
+    if (!existsSync(LOCAL_PUSH_LOG_PATH)) return [];
+    const parsed = JSON.parse(readFileSync(LOCAL_PUSH_LOG_PATH, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function handleApi(req, res, pathname, urlObj) {
+  if (pathname === '/api/admin/health' && req.method === 'GET') {
+    let supabaseOk = false;
+    let supabaseError = null;
+    if (supabaseAdmin) {
+      try {
+        const { error } = await supabaseAdmin.auth.admin.listUsers({ page: 1, perPage: 1 });
+        if (error) throw error;
+        supabaseOk = true;
+      } catch (err) {
+        supabaseError = err?.message || 'Supabase auth check failed';
+      }
+    }
+
+    const botStatus = await fetchBotJson('/api/status');
+    const cachedQr = readCachedQrDataUrl();
+
+    return sendJson(res, 200, {
+      ok: true,
+      localhostOnly: true,
+      supabaseConfigured: Boolean(supabaseAdmin),
+      supabaseOk,
+      supabaseError,
+      firebaseConfigured: Boolean(firebaseMessaging),
+      firebaseProjectId,
+      firebaseError: firebaseInitError,
+      whatsappBot: {
+        reachable: botStatus.ok,
+        status: botStatus.data?.status || (botStatus.ok ? 'unknown' : 'offline'),
+        hasCachedQr: Boolean(cachedQr),
+      },
+      missingEnv: missingEnvVars(),
+    });
+  }
+
+  if (pathname === '/api/admin/whatsapp/qr' && req.method === 'GET') {
+    const botStatus = await fetchBotJson('/api/status');
+    const qrRes = await fetchBotJson('/api/qr');
+    const cachedQr = readCachedQrDataUrl();
+    const status = botStatus.data?.status || (botStatus.ok ? 'unknown' : 'offline');
+    return sendJson(res, 200, {
+      reachable: botStatus.ok,
+      status,
+      qr: qrRes.data?.qr || (status === 'qr_ready' || !botStatus.ok ? cachedQr : null),
+      raw: qrRes.data?.raw || null,
+      authNote: qrRes.status === 401 ? 'Bot /api/qr requires auth token; showing cached QR if available.' : null,
+    });
+  }
+
+  if (pathname === '/api/admin/whatsapp/refresh-qr' && req.method === 'POST') {
+    const refreshRes = await fetchBotJson('/api/refresh-qr', { method: 'POST' });
+    return sendJson(res, refreshRes.ok ? 200 : 502, refreshRes.data || { error: refreshRes.error || 'Bot error' });
+  }
+
+  if (pathname === '/api/admin/push/history' && req.method === 'GET') {
+    let dbLogs = [];
+    if (supabaseAdmin) {
+      const resLogs = await safeSelect('admin_push_logs', (q) =>
+        q.order('sent_at', { ascending: false }).limit(50)
+      );
+      if (!resLogs.missing) dbLogs = resLogs.data;
+    }
+    const localLogs = readLocalPushLogs();
+    return sendJson(res, 200, {
+      logs: dbLogs.length > 0 ? dbLogs : localLogs,
+    });
+  }
+
+  if (!supabaseAdmin) {
+    return sendJson(res, 503, {
+      setupRequired: true,
+      error: 'SUPABASE_SERVICE_KEY is not set in .env yet.',
+      missingEnv: missingEnvVars(),
+    });
+  }
+
+  if (pathname === '/api/admin/overview' && req.method === 'GET') {
+    const users = await buildMergedUsers();
+    const botStatus = await fetchBotJson('/api/status');
+    const totalOrders = users.reduce((s, u) => s + u.total_orders, 0);
+    const totalSales = users.reduce((s, u) => s + u.total_sales, 0);
+    return sendJson(res, 200, {
+      totalShops: users.length,
+      activeToday: users.filter((u) => u.is_active_24h).length,
+      pushReadyPhones: users.filter((u) => u.push_ready).length,
+      totalOrders,
+      totalSales,
+      whatsappStatus: botStatus.data?.status || (botStatus.ok ? 'unknown' : 'offline'),
+    });
+  }
+
+  if (pathname === '/api/admin/users' && req.method === 'GET') {
+    const users = await buildMergedUsers();
+    users.sort((a, b) => new Date(b.last_seen_at || 0).getTime() - new Date(a.last_seen_at || 0).getTime());
+    return sendJson(res, 200, { users });
+  }
+
+  const userDetailMatch = /^\/api\/admin\/users\/([^/]+)$/.exec(pathname);
+  if (userDetailMatch) {
+    const userId = decodeURIComponent(userDetailMatch[1]);
+
+    if (req.method === 'GET') {
+      const [authRes, profileRes, identityRes, prefRes, roleRes, tokensRes, sessionsRes, ordersRes, productsRes, suppliersRes] =
+        await Promise.all([
+          supabaseAdmin.auth.admin.getUserById(userId),
+          safeSelect('business_profiles', (q) => q.eq('user_id', userId)),
+          safeSelect('user_identities', (q) => q.eq('user_id', userId)),
+          safeSelect('merchant_preferences', (q) => q.eq('user_id', userId)),
+          safeSelect('user_roles', (q) => q.eq('user_id', userId)),
+          safeSelect('user_push_tokens', (q) => q.eq('user_id', userId)),
+          safeSelect('device_sessions', (q) => q.eq('user_id', userId).order('started_at', { ascending: false }).limit(50)),
+          safeSelect('orders', (q) => q.eq('user_id', userId).order('created_at', { ascending: false }).limit(100)),
+          safeSelect('products', (q) => q.eq('user_id', userId).order('name', { ascending: true }).limit(250)),
+          safeSelect('suppliers', (q) => q.eq('user_id', userId)),
+        ]);
+
+      if (authRes.error) return sendJson(res, 404, { error: authRes.error.message });
+      const prefRow = prefRes.data[0] || null;
+      const pushTokens = extractTokensForUser(userId, tokensRes.data, prefRow);
+
+      return sendJson(res, 200, {
+        authUser: authRes.data.user,
+        profile: profileRes.data[0] || null,
+        identity: identityRes.data[0] || null,
+        preferences: prefRow,
+        role: roleRes.data[0] || null,
+        pushTokens,
+        deviceSessions: sessionsRes.data,
+        orders: ordersRes.data,
+        products: productsRes.data,
+        suppliers: suppliersRes.data,
+      });
+    }
+
+    if (req.method === 'PATCH') {
+      const body = await readJsonBody(req);
+      const nowIso = new Date().toISOString();
+
+      // 1. business_profiles updates
+      const profilePatch = {};
+      if (typeof body.store_name === 'string' && body.store_name.trim()) profilePatch.store_name = body.store_name.trim();
+      if (typeof body.owner_first_name === 'string') profilePatch.owner_first_name = body.owner_first_name.trim();
+      if (typeof body.owner_last_name === 'string') profilePatch.owner_last_name = body.owner_last_name.trim();
+      if (typeof body.category === 'string') profilePatch.category = body.category.trim();
+      if (typeof body.preferred_language === 'string') profilePatch.preferred_language = body.preferred_language.trim();
+      if (body.delivery_radius_km !== undefined) profilePatch.delivery_radius_km = Number(body.delivery_radius_km);
+      if (typeof body.mcp_enabled === 'boolean') profilePatch.mcp_enabled = body.mcp_enabled;
+      if (typeof body.orders_paused === 'boolean') profilePatch.orders_paused = body.orders_paused;
+
+      if (Object.keys(profilePatch).length > 0) {
+        profilePatch.updated_at = nowIso;
+        const { data: existingProf } = await supabaseAdmin
+          .from('business_profiles')
+          .select('user_id')
+          .eq('user_id', userId)
+          .maybeSingle();
+        if (existingProf) {
+          const { error } = await supabaseAdmin.from('business_profiles').update(profilePatch).eq('user_id', userId);
+          if (error) return sendJson(res, 400, { error: error.message });
+        } else {
+          const { error } = await supabaseAdmin.from('business_profiles').insert({
+            user_id: userId,
+            store_name: profilePatch.store_name || 'Dukaan Store',
+            ...profilePatch,
+          });
+          if (error) return sendJson(res, 400, { error: error.message });
+        }
+      }
+
+      // 2. user_identities & merchant_preferences mirror
+      const idPatch = {};
+      if (typeof body.owner_first_name === 'string') idPatch.owner_first_name = body.owner_first_name.trim();
+      if (typeof body.owner_last_name === 'string') idPatch.owner_last_name = body.owner_last_name.trim();
+      if (body.owner_first_name !== undefined || body.owner_last_name !== undefined) {
+        idPatch.display_name = `${body.owner_first_name || ''} ${body.owner_last_name || ''}`.trim() || undefined;
+      }
+      if (typeof body.preferred_language === 'string') idPatch.preferred_language = body.preferred_language.trim();
+      if (typeof body.email_verified === 'boolean') idPatch.email_verified = body.email_verified;
+      if (Object.keys(idPatch).length > 0) {
+        idPatch.updated_at = nowIso;
+        await supabaseAdmin.from('user_identities').update(idPatch).eq('user_id', userId);
+      }
+
+      if (typeof body.preferred_language === 'string') {
+        await supabaseAdmin
+          .from('merchant_preferences')
+          .upsert({ user_id: userId, preferred_language: body.preferred_language.trim(), updated_at: nowIso }, { onConflict: 'user_id' });
+      }
+
+      // 3. user_roles
+      if (typeof body.user_role === 'string' && ['owner', 'staff', 'support', 'admin'].includes(body.user_role)) {
+        const { error } = await supabaseAdmin
+          .from('user_roles')
+          .upsert({ user_id: userId, user_role: body.user_role, role_changed_at: nowIso }, { onConflict: 'user_id' });
+        if (error) return sendJson(res, 400, { error: error.message });
+      }
+
+      // 4. auth.admin updates (verify email/phone or suspend/unsuspend)
+      const authUpdate = {};
+      if (typeof body.email_confirm === 'boolean') authUpdate.email_confirm = body.email_confirm;
+      if (typeof body.phone_confirm === 'boolean') authUpdate.phone_confirm = body.phone_confirm;
+      if (typeof body.suspended === 'boolean') {
+        authUpdate.ban_duration = body.suspended ? '876000h' : 'none';
+      }
+      if (Object.keys(authUpdate).length > 0) {
+        const { error } = await supabaseAdmin.auth.admin.updateUserById(userId, authUpdate);
+        if (error) return sendJson(res, 400, { error: error.message });
+      }
+
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === 'DELETE') {
+      const { error } = await supabaseAdmin.auth.admin.deleteUser(userId);
+      if (error) return sendJson(res, 400, { error: error.message });
+      return sendJson(res, 200, { ok: true, deleted: userId });
+    }
+  }
+
+  const orderMatch = /^\/api\/admin\/orders\/([^/]+)$/.exec(pathname);
+  if (orderMatch && req.method === 'PATCH') {
+    const orderId = decodeURIComponent(orderMatch[1]);
+    const body = await readJsonBody(req);
+    const patch = {};
+    if (typeof body.status === 'string') patch.status = body.status;
+    if (typeof body.notes === 'string') patch.notes = body.notes;
+    if (typeof body.payment_method === 'string') patch.payment_method = body.payment_method;
+    patch.updated_at = new Date().toISOString();
+
+    const isNumeric = /^\d+$/.test(orderId);
+    const { data, error } = await supabaseAdmin
+      .from('orders')
+      .update(patch)
+      .eq(isNumeric ? 'id' : 'external_id', isNumeric ? Number(orderId) : orderId)
+      .select()
+      .maybeSingle();
+    if (error) return sendJson(res, 400, { error: error.message });
+    return sendJson(res, 200, { ok: true, order: data });
+  }
+
+  const productMatch = /^\/api\/admin\/products\/([^/]+)$/.exec(pathname);
+  if (productMatch && req.method === 'PATCH') {
+    const productId = decodeURIComponent(productMatch[1]);
+    const body = await readJsonBody(req);
+    const patch = {};
+    if (typeof body.name === 'string') patch.name = body.name.trim();
+    if (body.price !== undefined) patch.price = String(body.price);
+    if (body.stock !== undefined) patch.stock = Math.max(0, Math.floor(Number(body.stock) || 0));
+    patch.updated_at = new Date().toISOString();
+
+    const isNumeric = /^\d+$/.test(productId);
+    const { data, error } = await supabaseAdmin
+      .from('products')
+      .update(patch)
+      .eq(isNumeric ? 'id' : 'external_id', isNumeric ? Number(productId) : productId)
+      .select()
+      .maybeSingle();
+    if (error) return sendJson(res, 400, { error: error.message });
+    return sendJson(res, 200, { ok: true, product: data });
+  }
+
+  if (pathname === '/api/admin/push/send' && req.method === 'POST') {
+    if (!firebaseMessaging) {
+      return sendJson(res, 503, { error: firebaseInitError || 'Firebase Admin is not configured.' });
+    }
+    const body = await readJsonBody(req);
+    const title = String(body.title || '').trim();
+    const messageBody = String(body.body || '').trim();
+    const target = String(body.target || 'all');
+    if (!title || !messageBody) {
+      return sendJson(res, 400, { error: 'Notification title and message body are required.' });
+    }
+
+    const users = await buildMergedUsers();
+    let selectedUsers = users;
+    if (target === 'user' && body.userId) {
+      selectedUsers = users.filter((u) => u.user_id === body.userId);
+    } else if (target === 'active_24h') {
+      selectedUsers = users.filter((u) => u.is_active_24h);
+    } else if (target === 'android') {
+      selectedUsers = users.filter((u) => u.push_tokens.some((t) => t.platform === 'android'));
+    } else if (target === 'language' && body.language) {
+      selectedUsers = users.filter((u) => u.preferred_language === body.language);
+    } else if (Array.isArray(body.userIds) && body.userIds.length > 0) {
+      const idSet = new Set(body.userIds);
+      selectedUsers = users.filter((u) => idSet.has(u.user_id));
+    }
+
+    const tokenEntries = [];
+    const seenTokens = new Set();
+    for (const u of selectedUsers) {
+      for (const t of u.push_tokens) {
+        if (t.token && !seenTokens.has(t.token)) {
+          seenTokens.add(t.token);
+          tokenEntries.push({ token: t.token, userId: u.user_id, storeName: u.store_name });
+        }
+      }
+    }
+
+    if (tokenEntries.length === 0) {
+      return sendJson(res, 200, {
+        targeted: 0,
+        sent: 0,
+        failed: 0,
+        details: [],
+        message: 'No registered Android push tokens found for this target group.',
+      });
+    }
+
+    let sentCount = 0;
+    let failedCount = 0;
+    const details = [];
+    const staleTokens = [];
+
+    for (let i = 0; i < tokenEntries.length; i += 500) {
+      const chunk = tokenEntries.slice(i, i + 500);
+      const response = await firebaseMessaging.sendEachForMulticast({
+        tokens: chunk.map((c) => c.token),
+        notification: { title, body: messageBody },
+        android: {
+          priority: 'high',
+          notification: {
+            channelId: 'dukaan_alerts',
+            sound: 'default',
+          },
+        },
+        data: {
+          type: 'admin_push',
+          title,
+          body: messageBody,
+          ...(body.data && typeof body.data === 'object' ? body.data : {}),
+        },
+      });
+
+      response.responses.forEach((resp, idx) => {
+        const entry = chunk[idx];
+        if (resp.success) {
+          sentCount += 1;
+          details.push({ userId: entry.userId, storeName: entry.storeName, ok: true, messageId: resp.messageId });
+        } else {
+          failedCount += 1;
+          const code = resp.error?.code || 'unknown';
+          if (
+            code === 'messaging/registration-token-not-registered' ||
+            code === 'messaging/invalid-registration-token'
+          ) {
+            staleTokens.push(entry.token);
+          }
+          details.push({
+            userId: entry.userId,
+            storeName: entry.storeName,
+            ok: false,
+            error: resp.error?.message || code,
+          });
+        }
+      });
+    }
+
+    if (staleTokens.length > 0) {
+      try {
+        await supabaseAdmin
+          .from('user_push_tokens')
+          .update({ is_active: false, updated_at: new Date().toISOString() })
+          .in('fcm_token', staleTokens);
+      } catch {
+        // Table may not be migrated yet
+      }
+    }
+
+    const logEntry = {
+      id: `local-${Date.now()}`,
+      title,
+      body: messageBody,
+      target_scope: target === 'language' ? `language:${body.language}` : target,
+      target_count: tokenEntries.length,
+      success_count: sentCount,
+      failure_count: failedCount,
+      sent_at: new Date().toISOString(),
+    };
+    appendLocalPushLog(logEntry);
+
+    try {
+      await supabaseAdmin.from('admin_push_logs').insert({
+        title: logEntry.title,
+        body: logEntry.body,
+        target_scope: logEntry.target_scope,
+        target_count: logEntry.target_count,
+        success_count: logEntry.success_count,
+        failure_count: logEntry.failure_count,
+      });
+    } catch {
+      // Ignore if migration hasn't been applied
+    }
+
+    return sendJson(res, 200, {
+      targeted: tokenEntries.length,
+      sent: sentCount,
+      failed: failedCount,
+      cleanedInvalidTokens: staleTokens.length,
+      details,
+    });
+  }
+
+  return sendJson(res, 404, { error: 'Not found' });
+}
+
+export function createAdminServer() {
+  return http.createServer(async (req, res) => {
+    // Security invariant: refuse any non-loopback socket.
+    if (!isLoopbackAddress(req.socket?.remoteAddress)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden: localhost only' }));
+      return;
+    }
+
+    if (!applyCors(req, res)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden origin' }));
+      return;
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const urlObj = new URL(req.url || '/', `http://${HOST}:${PORT}`);
+    const pathname = urlObj.pathname;
+
+    if (pathname === '/' && req.method === 'GET') {
+      const html = readFileSync(DASHBOARD_HTML_PATH, 'utf8');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return;
+    }
+
+    if (pathname.startsWith('/api/admin/')) {
+      try {
+        await handleApi(req, res, pathname, urlObj);
+      } catch (err) {
+        console.error('[AdminServer Error]:', err);
+        if (!res.headersSent) {
+          sendJson(res, 500, { error: err?.message || 'Internal server error' });
+        }
+      }
+      return;
+    }
+
+    sendJson(res, 404, { error: 'Not found' });
+  });
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  const server = createAdminServer();
+  server.listen(PORT, HOST, () => {
+    console.log(`\n🛡️  Dukaan Boss Admin Server (Localhost Only)`);
+    console.log(`   URL:      http://${HOST}:${PORT}`);
+    console.log(`   Supabase: ${supabaseAdmin ? 'Connected (service_role)' : 'Setup required (SUPABASE_SERVICE_KEY missing in .env)'}`);
+    console.log(`   Firebase: ${firebaseMessaging ? `Ready (${firebaseProjectId})` : `Not ready (${firebaseInitError})`}\n`);
+  });
+}

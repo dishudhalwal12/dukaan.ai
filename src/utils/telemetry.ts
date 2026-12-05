@@ -18,6 +18,7 @@
  */
 
 import { getStoredStoreLocation } from './location.ts';
+import { getMobileDeviceInfo, isTauri } from './nativeBridge.ts';
 
 export interface DeviceSessionPayload {
   session_id: string;
@@ -723,7 +724,7 @@ export async function collectDeviceSession(): Promise<DeviceSessionPayload> {
   const battery = await batteryMetrics();
   const timings = navigationTimings();
 
-  return {
+  const base: DeviceSessionPayload = {
     session_id: SESSION_ID,
     install_id: getInstallId(),
     app_version: asText(import.meta.env?.VITE_APP_VERSION) ?? 'dev',
@@ -772,4 +773,52 @@ export async function collectDeviceSession(): Promise<DeviceSessionPayload> {
 
     extra: {},
   };
+
+  if (isTauri()) {
+    const nativeInfo = await getMobileDeviceInfo();
+    if (nativeInfo) {
+      const fullModel = [nativeInfo.manufacturer, nativeInfo.model]
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .join(' ')
+        .trim();
+      const storageUsed =
+        typeof nativeInfo.storage_total_bytes === 'number' &&
+        typeof nativeInfo.storage_free_bytes === 'number'
+          ? Math.max(0, nativeInfo.storage_total_bytes - nativeInfo.storage_free_bytes)
+          : base.storage_usage_bytes;
+
+      return {
+        ...base,
+        app_version: nativeInfo.app_version || base.app_version,
+        device_category: 'mobile',
+        operating_system: nativeInfo.os_name || base.operating_system,
+        os_version: nativeInfo.os_version || base.os_version,
+        browser_name: 'Dukaan Native WebView',
+        display_mode: 'tauri-mobile',
+        ua_ch_platform: nativeInfo.os_name || base.ua_ch_platform,
+        ua_ch_model: fullModel || null,
+        device_memory_gb: nativeInfo.total_ram_gb ?? base.device_memory_gb,
+        battery_level_percentage:
+          nativeInfo.battery_level_percentage ?? base.battery_level_percentage,
+        is_device_charging: nativeInfo.is_device_charging ?? base.is_device_charging,
+        storage_quota_bytes: nativeInfo.storage_total_bytes ?? base.storage_quota_bytes,
+        storage_usage_bytes: storageUsed,
+        network_effective_type: nativeInfo.network_type ?? base.network_effective_type,
+        current_timezone: nativeInfo.timezone || base.current_timezone,
+        browser_language: nativeInfo.locale || base.browser_language,
+        extra: {
+          ...base.extra,
+          native_device: nativeInfo,
+        },
+      };
+    }
+    return {
+      ...base,
+      browser_name: 'Dukaan Native WebView',
+      display_mode: 'tauri-mobile',
+      device_category: 'mobile',
+    };
+  }
+
+  return base;
 }

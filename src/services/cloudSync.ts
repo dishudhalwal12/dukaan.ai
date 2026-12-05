@@ -4,7 +4,8 @@ import { Product, Order } from '../types.ts';
 import type { User } from './auth.ts';
 import { isSignupAfterCutoff } from '../utils/walkthroughGate.js';
 import { staleExternalIds } from '../utils/catalogSync.js';
-import { collectDeviceSession, noteSyncError } from '../utils/telemetry.ts';
+import { collectDeviceSession, getInstallId, noteSyncError } from '../utils/telemetry.ts';
+import { getFcmToken, getMobileDeviceInfo, isTauri } from '../utils/nativeBridge.ts';
 import { getStoredStoreLocation, StoreLocation } from '../utils/location.ts';
 import {
   ownerColumnsFromAuthUser,
@@ -924,6 +925,107 @@ export const syncMerchantPreferencesOnceForAppLoad = async (): Promise<void> => 
   merchantPreferencesRecorded = true;
   await saveMerchantPreferencesToCloud();
 };
+
+/**
+ * Registers the native Android FCM token in Supabase (`user_push_tokens` when
+ * migrated + `merchant_preferences` day-1 fallback) so the Boss Admin Panel
+ * can reach the device even when Dukaan is closed.
+ */
+export const syncPushTokenToCloud = async (explicitUserId?: string): Promise<void> => {
+  try {
+    if (!isTauri() || !isSupabaseConfigured()) return;
+
+    const userId = await resolveActiveUserId(explicitUserId);
+    if (!userId) return;
+
+    const [fcm, deviceInfo] = await Promise.all([getFcmToken(), getMobileDeviceInfo()]);
+    const token = fcm?.token?.trim();
+    if (!token) return;
+
+    const platform = fcm?.platform || 'android';
+    const deviceModel = deviceInfo
+      ? [deviceInfo.manufacturer, deviceInfo.model].filter(Boolean).join(' ').trim() || null
+      : null;
+    const nowIso = new Date().toISOString();
+
+    // 1. Dedicated table (gracefully ignored if SQL migration isn't applied yet)
+    try {
+      const { error: tokenErr } = await supabase
+        .from('user_push_tokens')
+        .upsert(
+          {
+            user_id: userId,
+            fcm_token: token,
+            platform,
+            device_model: deviceModel,
+            os_version: deviceInfo?.os_version ?? null,
+            app_version: deviceInfo?.app_version ?? null,
+            install_id: getInstallId(),
+            is_active: true,
+            last_seen_at: nowIso,
+            updated_at: nowIso,
+          },
+          { onConflict: 'fcm_token' }
+        );
+      if (tokenErr && !isMissingOptionalColumnError(tokenErr)) {
+        // Ignore PGRST205 / 42P01 (table not yet migrated); warn on anything else
+        const msg = String(tokenErr.message || '');
+        if (!/user_push_tokens|schema cache|does not exist/i.test(msg)) {
+          console.warn('Supabase DB Error (syncPushTokenToCloud):', tokenErr.message);
+        }
+      }
+    } catch {
+      // Ignore optional table failure
+    }
+
+    // 2. Day-1 fallback inside existing merchant_preferences row
+    let existingFlags: Record<string, unknown> = {};
+    try {
+      const { data: existingPref } = await supabase
+        .from('merchant_preferences')
+        .select('feature_flags_enabled')
+        .eq('user_id', userId)
+        .maybeSingle();
+      const rawFlags = existingPref?.feature_flags_enabled;
+      if (rawFlags && typeof rawFlags === 'object' && !Array.isArray(rawFlags)) {
+        existingFlags = rawFlags as Record<string, unknown>;
+      } else if (Array.isArray(rawFlags) && rawFlags.length > 0) {
+        existingFlags = { enabled_flags: rawFlags };
+      }
+    } catch {
+      // Proceed with empty flags object
+    }
+
+    const { error: prefErr } = await supabase
+      .from('merchant_preferences')
+      .upsert(
+        {
+          user_id: userId,
+          preferred_language: localStorage.getItem('dukan-language') || 'en',
+          push_token_web: token,
+          is_push_subscribed: true,
+          feature_flags_enabled: {
+            ...existingFlags,
+            fcm_token: token,
+            fcm_platform: platform,
+            fcm_model: deviceModel,
+            fcm_updated_at: nowIso,
+          },
+          updated_at: nowIso,
+        },
+        { onConflict: 'user_id' }
+      );
+
+    if (prefErr) {
+      noteSyncError();
+      console.warn('Supabase DB Error (syncPushTokenToCloud preferences):', prefErr.message);
+    }
+  } catch (error) {
+    console.warn('Failed to register push token in Supabase:', error);
+  }
+};
+
+export const registerPushTokenForUser = syncPushTokenToCloud;
 
 /** One identity row per app load. */
 export const syncUserIdentityOnceForAppLoad = async (): Promise<void> => {

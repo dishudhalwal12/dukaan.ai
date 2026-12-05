@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-get-mobile-device-info"
+description = "Enables the get_mobile_device_info command without any pre-configured scope."
+commands.allow = ["get_mobile_device_info"]
+
+[[permission]]
+identifier = "deny-get-mobile-device-info"
+description = "Denies the get_mobile_device_info command without any pre-configured scope."
+commands.deny = ["get_mobile_device_info"]

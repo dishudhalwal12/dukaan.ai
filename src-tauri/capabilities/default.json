@@ -16,6 +16,7 @@
         { "url": "googlegmail://*" }
       ]
     },
-    "deep-link:default"
+    "deep-link:default",
+    "dukaan-native:default"
   ]
 }

@@ -28,7 +28,7 @@ if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
   exit 1
 fi
 
-APK_DEST="$HOME/Downloads/DukaanAI-arm64.apk"
+APK_DEST="$HOME/Downloads/Dukaan-arm64.apk"
 cp -f "$APK_SRC" "$APK_DEST"
 
 BYTES=$(stat -f "%z" "$APK_DEST")

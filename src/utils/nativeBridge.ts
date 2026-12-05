@@ -11,6 +11,7 @@ export const isTauri = (): boolean =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 const ORDER_CHANNEL_ID = 'dukan-orders';
+const ALERTS_CHANNEL_ID = 'dukaan_alerts';
 
 let channelReady = false;
 
@@ -23,9 +24,33 @@ export interface OrderNotificationPayload {
   totalAmount?: number;
 }
 
+export interface FcmTokenResult {
+  token: string | null;
+  platform: string;
+}
+
+export interface MobileDeviceInfo {
+  manufacturer: string | null;
+  model: string | null;
+  brand: string | null;
+  device: string | null;
+  os_name: string;
+  os_version: string | null;
+  sdk_int: number | null;
+  app_version: string | null;
+  battery_level_percentage: number | null;
+  is_device_charging: boolean | null;
+  total_ram_gb: number | null;
+  storage_total_bytes: number | null;
+  storage_free_bytes: number | null;
+  network_type: string | null;
+  locale: string | null;
+  timezone: string | null;
+}
+
 /**
  * Requests OS notification permission and ensures the Android high-importance
- * order alert channel exists. Safe no-op on Web/Vercel.
+ * order alert channels exist. Safe no-op on Web/Vercel.
  */
 export async function initNativeNotifications(): Promise<void> {
   if (!isTauri()) return;
@@ -38,18 +63,31 @@ export async function initNativeNotifications(): Promise<void> {
     }
     if (granted && !channelReady) {
       channelReady = true;
-      try {
-        await notif.createChannel({
+      for (const ch of [
+        {
           id: ORDER_CHANNEL_ID,
           name: 'New Orders',
           description: 'Incoming WhatsApp and AI customer orders',
-          importance: notif.Importance.High,
-          visibility: notif.Visibility.Public,
-          vibration: true,
-          lights: true,
-        });
-      } catch {
-        // createChannel is Android-only; iOS/desktop ignore it cleanly.
+        },
+        {
+          id: ALERTS_CHANNEL_ID,
+          name: 'Dukaan Alerts',
+          description: 'Orders and announcements from Dukaan',
+        },
+      ]) {
+        try {
+          await notif.createChannel({
+            id: ch.id,
+            name: ch.name,
+            description: ch.description,
+            importance: notif.Importance.High,
+            visibility: notif.Visibility.Public,
+            vibration: true,
+            lights: true,
+          });
+        } catch {
+          // createChannel is Android-only; iOS/desktop ignore it cleanly.
+        }
       }
     }
   } catch (err) {
@@ -111,6 +149,36 @@ export async function notifyNewOrder(order: OrderNotificationPayload): Promise<v
     });
   } catch (err) {
     console.warn('[NativeBridge] notifyNewOrder failed:', err);
+  }
+}
+
+/**
+ * Reads the device's Firebase Cloud Messaging (FCM) token on Android.
+ * Safe no-op returning null on Web, iOS, or desktop.
+ */
+export async function getFcmToken(): Promise<FcmTokenResult | null> {
+  if (!isTauri()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<FcmTokenResult>('plugin:dukaan-native|get_fcm_token');
+  } catch (err) {
+    console.warn('[NativeBridge] getFcmToken failed:', err);
+    return null;
+  }
+}
+
+/**
+ * Reads real native mobile hardware, OS, battery, RAM, storage, and network signals.
+ * Safe no-op returning null on Web.
+ */
+export async function getMobileDeviceInfo(): Promise<MobileDeviceInfo | null> {
+  if (!isTauri()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<MobileDeviceInfo>('plugin:dukaan-native|get_mobile_device_info');
+  } catch (err) {
+    console.warn('[NativeBridge] getMobileDeviceInfo failed:', err);
+    return null;
   }
 }
 
