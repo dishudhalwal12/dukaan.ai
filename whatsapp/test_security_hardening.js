@@ -8,6 +8,9 @@ import {
 import {
   createAdminServer,
   ADMIN_SESSION_TOKEN,
+  isLoopbackAddress,
+  isPrivateDockerBridgeAddress,
+  isAllowedClientSocket,
 } from '../scripts/admin-server.mjs';
 
 function testOrderOwnershipAuthorization() {
@@ -188,6 +191,29 @@ async function testAdminServerHardening() {
       },
     });
     assert.equal(okHealth.status, 200);
+
+    // 7. Healthcheck /api/admin/ping -> 200 with valid Host, 403 with spoofed Host
+    const okPing = await rawHttpRequest({
+      port,
+      path: '/api/admin/ping',
+      headers: { Host: `127.0.0.1:${port}` },
+    });
+    assert.equal(okPing.status, 200);
+    assert.equal(JSON.parse(okPing.text).ok, true);
+
+    const badPing = await rawHttpRequest({
+      port,
+      path: '/api/admin/ping',
+      headers: { Host: 'evil.example:5055' },
+    });
+    assert.equal(badPing.status, 403);
+
+    // 8. Docker bridge socket check stays disabled outside ADMIN_IN_DOCKER=1
+    assert.equal(isLoopbackAddress('172.18.0.1'), false);
+    assert.equal(isPrivateDockerBridgeAddress('172.18.0.1'), true);
+    assert.equal(isPrivateDockerBridgeAddress('8.8.8.8'), false);
+    assert.equal(isAllowedClientSocket('172.18.0.1', false), false);
+    assert.equal(isAllowedClientSocket('172.18.0.1', true), true);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

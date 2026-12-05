@@ -1,0 +1,57 @@
+services:
+  dukaan:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: dukaan-stack
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      ADMIN_IN_DOCKER: "1"
+      PORT: "5001"
+      AUTH_DIR: ./auth_info
+      FIREBASE_SERVICE_ACCOUNT_PATH: /app/.secrets/firebase-admin.json
+    ports:
+      - "${DUKAAN_BOT_BIND:-0.0.0.0}:5001:5001"
+      - "127.0.0.1:5055:5055"
+    volumes:
+      - ./whatsapp/auth_info:/app/whatsapp/auth_info
+      - ./whatsapp/store:/app/whatsapp/store
+      - ./.secrets:/app/.secrets:ro
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Optional auto-HTTPS reverse proxy for Oracle Cloud VPS (--profile prod)
+  # Exposes ONLY :80/:443 -> dukaan:5001. Port 5055 stays locked to 127.0.0.1.
+  caddy:
+    image: caddy:2-alpine
+    container_name: dukaan-caddy
+    profiles: ["prod"]
+    restart: unless-stopped
+    depends_on:
+      dukaan:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DUKAAN_DOMAIN: "${DUKAAN_DOMAIN:-localhost}"
+    volumes:
+      - ./deploy/oracle/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  caddy_data:
+  caddy_config:

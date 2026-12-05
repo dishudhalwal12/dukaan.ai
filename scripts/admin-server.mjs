@@ -21,6 +21,8 @@ import { getMessaging } from 'firebase-admin/messaging';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const HOST = '127.0.0.1';
 const PORT = 5055;
+const ADMIN_IN_DOCKER = process.env.ADMIN_IN_DOCKER === '1';
+const BIND_HOST = ADMIN_IN_DOCKER ? '0.0.0.0' : HOST;
 const DASHBOARD_HTML_PATH = join(ROOT, 'scripts', 'admin-dashboard.html');
 const LOCAL_PUSH_LOG_PATH = join(ROOT, '.work', 'admin-push-history.json');
 const WHATSAPP_QR_CACHE_PATH = join(ROOT, '.work', 'whatsapp-qr.png');
@@ -116,6 +118,30 @@ const ALLOWED_ORIGINS = new Set([
 
 export function isLoopbackAddress(addr) {
   return LOOPBACK_ADDRS.has(String(addr || '').trim());
+}
+
+/**
+ * Inside Docker (`ADMIN_IN_DOCKER=1`), port 5055 is published strictly on the host
+ * as `127.0.0.1:5055:5055`, and the Docker bridge rewrites peer IP to a private
+ * RFC1918 container-gateway address (e.g. `172.17.0.1` or `::ffff:172.18.0.1`).
+ */
+export function isPrivateDockerBridgeAddress(addr) {
+  const cleaned = String(addr || '').trim().replace(/^::ffff:/i, '');
+  const parts = cleaned.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  const [a, b] = parts;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+export function isAllowedClientSocket(addr, inDocker = ADMIN_IN_DOCKER) {
+  if (isLoopbackAddress(addr)) return true;
+  if (inDocker && isPrivateDockerBridgeAddress(addr)) return true;
+  return false;
 }
 
 export function isAllowedAdminHost(hostHeader, port = PORT) {
@@ -945,8 +971,8 @@ export function createAdminServer() {
   return http.createServer(async (req, res) => {
     const localPort = req.socket?.localPort || PORT;
 
-    // Security invariant: refuse any non-loopback socket.
-    if (!isLoopbackAddress(req.socket?.remoteAddress)) {
+    // Security invariant: refuse any non-loopback socket (or private Docker bridge when published 127.0.0.1-only).
+    if (!isAllowedClientSocket(req.socket?.remoteAddress)) {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ error: 'Forbidden: localhost only' }));
       return;
@@ -973,6 +999,10 @@ export function createAdminServer() {
 
     const urlObj = new URL(req.url || '/', `http://${HOST}:${localPort}`);
     const pathname = urlObj.pathname;
+
+    if (pathname === '/api/admin/ping' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, service: 'dukaan-admin' });
+    }
 
     if (pathname === '/' && req.method === 'GET') {
       const rawHtml = readFileSync(DASHBOARD_HTML_PATH, 'utf8');
@@ -1018,9 +1048,9 @@ export function createAdminServer() {
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   const server = createAdminServer();
-  server.listen(PORT, HOST, () => {
+  server.listen(PORT, BIND_HOST, () => {
     console.log(`\n🛡️  Dukaan Boss Admin Server (Localhost Only)`);
-    console.log(`   URL:      http://${HOST}:${PORT}`);
+    console.log(`   URL:      http://${HOST}:${PORT}${ADMIN_IN_DOCKER ? ' (Docker 0.0.0.0 -> host 127.0.0.1 only)' : ''}`);
     console.log(`   Supabase: ${supabaseAdmin ? 'Connected (service_role)' : 'Setup required (SUPABASE_SERVICE_KEY missing in .env)'}`);
     console.log(`   Firebase: ${firebaseMessaging ? `Ready (${firebaseProjectId})` : `Not ready (${firebaseInitError})`}\n`);
   });

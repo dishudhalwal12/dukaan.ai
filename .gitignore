@@ -49,6 +49,7 @@ scripts/local-ai/__pycache__/
 
 # WhatsApp engine runtime state (orders, chats, message log — contains customer PII)
 whatsapp/store/
+whatsapp/auth_info/
 
 # Vercel CLI project link (machine-specific ids)
 .vercel

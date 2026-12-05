@@ -1,5 +1,5 @@
 import assert from 'assert';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -34,9 +34,18 @@ const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 
 // ── 2. nothing secret or built is tracked ────────────────────────────────────
 {
-  const tracked = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' }).split('\n').filter(Boolean);
-  const bad = tracked.filter((f) => f.startsWith('dist/') || f === '.env' || f.endsWith('/.env') || f.startsWith('whatsapp/auth_info/'));
-  assert.deepStrictEqual(bad, [], `these must not be tracked: ${bad.join(', ')}`);
+  if (existsSync(join(root, '.git'))) {
+    const tracked = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' }).split('\n').filter(Boolean);
+    const bad = tracked.filter((f) => f.startsWith('dist/') || f === '.env' || f.endsWith('/.env') || f.startsWith('whatsapp/auth_info/'));
+    assert.deepStrictEqual(bad, [], `these must not be tracked: ${bad.join(', ')}`);
+  } else {
+    // Non-git build context (e.g., Docker test-gate stage where .git is excluded):
+    // verify .dockerignore / packaging did not bundle runtime secrets or session state.
+    const leaks = ['.env', 'whatsapp/.env', '.secrets', 'whatsapp/auth_info', 'whatsapp/store'].filter((p) =>
+      existsSync(join(root, p))
+    );
+    assert.deepStrictEqual(leaks, [], `clean build context must not contain runtime secrets/state: ${leaks.join(', ')}`);
+  }
   ok('no build output, no .env and no WhatsApp session credentials are tracked');
 }
 
