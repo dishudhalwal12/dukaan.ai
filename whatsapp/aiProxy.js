@@ -131,6 +131,79 @@ export function resolveOpenCodeConfig(env = {}) {
   return { apiKey, baseUrl, model: normalizedModel, rawModel };
 }
 
+export const MAX_AI_PROXY_TOKENS = 2048;
+export const MAX_AI_PROXY_MESSAGES = 40;
+export const MAX_AI_PROXY_BODY_BYTES = 4 * 1024 * 1024;
+const ALLOWED_ROLES = new Set(['system', 'user', 'assistant']);
+
+/**
+ * Strictly allowlists and bounds caller-supplied AI proxy payload fields.
+ * Prevents callers from injecting arbitrary upstream parameters, keys, or unbounded token limits.
+ */
+export function sanitizeAiProxyBody(rawBody) {
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return { ok: false, error: 'invalid_ai_payload' };
+  }
+  const messages = rawBody.messages;
+  if (!Array.isArray(messages) || messages.length === 0 || messages.length > MAX_AI_PROXY_MESSAGES) {
+    return { ok: false, error: 'invalid_messages_count' };
+  }
+
+  let approxBytes = 0;
+  const cleanMessages = [];
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object' || !ALLOWED_ROLES.has(msg.role)) {
+      return { ok: false, error: 'invalid_message_role' };
+    }
+    if (typeof msg.content === 'string') {
+      approxBytes += msg.content.length;
+      cleanMessages.push({ role: msg.role, content: msg.content });
+    } else if (Array.isArray(msg.content) && msg.content.length > 0 && msg.content.length <= 10) {
+      const parts = [];
+      for (const part of msg.content) {
+        if (!part || typeof part !== 'object') return { ok: false, error: 'invalid_content_part' };
+        if (part.type === 'text' && typeof part.text === 'string') {
+          approxBytes += part.text.length;
+          parts.push({ type: 'text', text: part.text });
+        } else if (part.type === 'image_url' && typeof part.image_url?.url === 'string') {
+          approxBytes += part.image_url.url.length;
+          parts.push({ type: 'image_url', image_url: { url: part.image_url.url } });
+        } else {
+          return { ok: false, error: 'unsupported_content_part' };
+        }
+      }
+      cleanMessages.push({ role: msg.role, content: parts });
+    } else {
+      return { ok: false, error: 'invalid_message_content' };
+    }
+    if (approxBytes > MAX_AI_PROXY_BODY_BYTES) {
+      return { ok: false, error: 'ai_payload_too_large' };
+    }
+  }
+
+  const out = { messages: cleanMessages };
+  if (typeof rawBody.stream === 'boolean') out.stream = rawBody.stream;
+  if (typeof rawBody.temperature === 'number' && Number.isFinite(rawBody.temperature)) {
+    out.temperature = Math.min(2, Math.max(0, rawBody.temperature));
+  }
+  if (typeof rawBody.top_p === 'number' && Number.isFinite(rawBody.top_p)) {
+    out.top_p = Math.min(1, Math.max(0, rawBody.top_p));
+  }
+  if (typeof rawBody.max_tokens === 'number' && Number.isFinite(rawBody.max_tokens)) {
+    out.max_tokens = Math.min(MAX_AI_PROXY_TOKENS, Math.max(1, Math.floor(rawBody.max_tokens)));
+  }
+  if (
+    rawBody.response_format &&
+    typeof rawBody.response_format === 'object' &&
+    !Array.isArray(rawBody.response_format) &&
+    typeof rawBody.response_format.type === 'string'
+  ) {
+    out.response_format = { type: rawBody.response_format.type };
+  }
+
+  return { ok: true, body: out };
+}
+
 /** Builds an OpenAI-compatible request targeting OpenCode Go (/chat/completions). */
 export function buildOpenCodeRequest({
   body = {},
@@ -142,11 +215,15 @@ export function buildOpenCodeRequest({
 } = {}) {
   const { api_key: _dropApiKey, model: _dropModel, models: _dropModels, provider: _dropProvider, ...safe } = body || {};
   const cleanBase = String(baseUrl || OPENCODE_GO_BASE_URL).trim().replace(/\/+$/, '');
+  const requestedTokens = Number(safe.max_tokens);
+  const boundedTokens = Number.isFinite(requestedTokens) && requestedTokens > 0
+    ? Math.min(MAX_AI_PROXY_TOKENS, Math.floor(requestedTokens))
+    : 1800;
   const payload = {
     ...safe,
     model: model || DEFAULT_OPENCODE_MODEL,
     reasoning_effort: safe.reasoning_effort || reasoningEffort,
-    max_tokens: Math.max(Number(safe.max_tokens) || 0, 1800),
+    max_tokens: boundedTokens,
   };
 
   return {

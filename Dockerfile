@@ -30,7 +30,7 @@ COPY mcp-app ./mcp-app
 COPY api ./api
 COPY deploy ./deploy
 COPY supabase ./supabase
-COPY index.html vite.config.ts tsconfig.json vercel.json README.md metadata.json .env.example ./
+COPY index.html vite.config.ts tailwind.config.js postcss.config.js tsconfig.json vercel.json README.md metadata.json .env.example ./
 
 RUN npx tsc --noEmit \
  && npm test \

@@ -192,7 +192,7 @@ class DukaanFirebaseMessagingService : FirebaseMessagingService() {
                 conn = (URL(raw).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 4000
                     readTimeout = 6000
-                    instanceFollowRedirects = true
+                    instanceFollowRedirects = false
                     doInput = true
                 }
                 conn.connect()

@@ -10,6 +10,8 @@ import {
   OPENROUTER_ENDPOINT,
   DEFAULT_UPSTREAM_MODEL,
   resolveModelConfig,
+  sanitizeAiProxyBody,
+  MAX_AI_PROXY_TOKENS,
 } from './aiProxy.js';
 import { searchInCatalog } from './dukanCatalog.js';
 
@@ -172,6 +174,30 @@ const base = {
   );
   assert.strictEqual(typoHits.length, 1, 'typo "Magiie" fuzzy-matches Maggi');
   ok('OpenCode Go routing, session header, vision routing, and typo matching verified');
+}
+
+// ── AI proxy request body sanitizer ──────────────────────────────────────────
+{
+  const badRole = sanitizeAiProxyBody({ messages: [{ role: 'tool', content: 'x' }] });
+  assert.strictEqual(badRole.ok, false, 'disallowed message role must be rejected');
+
+  const clean = sanitizeAiProxyBody({
+    messages: [{ role: 'user', content: 'hello' }],
+    model: 'attacker/model',
+    api_key: 'sk-attacker',
+    tools: [{ type: 'function' }],
+    max_tokens: 999999,
+    temperature: 7,
+    stream: true,
+  });
+  assert.strictEqual(clean.ok, true);
+  assert.strictEqual(clean.body.model, undefined);
+  assert.strictEqual(clean.body.api_key, undefined);
+  assert.strictEqual(clean.body.tools, undefined);
+  assert.strictEqual(clean.body.max_tokens, MAX_AI_PROXY_TOKENS);
+  assert.strictEqual(clean.body.temperature, 2);
+  assert.strictEqual(clean.body.stream, true);
+  ok('AI proxy sanitizer strips arbitrary fields and bounds tokens/temperature');
 }
 
 console.log('\n========================================');

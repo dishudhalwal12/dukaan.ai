@@ -59,9 +59,11 @@ ok('GET /api/dukan/orders needs a login');
 assert.strictEqual(P('POST', '/api/dukan/orders/abc123/accept'), 'auth');
 ok('accepting an order needs a login');
 
-assert.strictEqual(P('GET', '/api/qr'), 'auth');
-assert.strictEqual(P('POST', '/api/logout'), 'auth');
-ok('WhatsApp linking routes need a login but stay usable by the shopkeeper POS');
+assert.strictEqual(P('GET', '/api/qr'), 'operator');
+assert.strictEqual(P('POST', '/api/refresh-qr'), 'operator');
+assert.strictEqual(P('POST', '/api/pairing-code'), 'operator');
+assert.strictEqual(P('POST', '/api/logout'), 'operator');
+ok('WhatsApp linking and session-control routes are operator-only');
 
 assert.strictEqual(P('POST', '/api/send'), 'operator');
 assert.strictEqual(P('GET', '/api/chats'), 'operator');

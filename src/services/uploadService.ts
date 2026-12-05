@@ -3,7 +3,7 @@ import Papa from 'papaparse';
 import { Order, OrderItem, OrderStatus } from '../types.ts';
 import { ruleBasedWhatsAppParser } from '../utils/parsers.ts';
 import { generateRandomPhoneNumber } from '../utils/phone.ts';
-import { withGeminiFailover } from '../utils/geminiClient.ts';
+import { callOpenRouter } from '../utils/openrouterClient.ts';
 import { sanitizeCsvField } from '../utils/sanitize.ts';
 import { normalizeQuantity } from '../utils/stock.ts';
 
@@ -52,22 +52,12 @@ const callGeminiWithTimeout = async (prompt: string, timeoutMs: number = 15000):
   const systemInstruction = `You are a data extraction assistant. Extract shopping receipt items from the provided text.
 Return ONLY a valid JSON array of objects. No markdown. Each object must have "name" (string), "quantity" (number), and "price" (string).`;
 
-  const timeoutPromise = new Promise<never>((_, reject) =>
-    setTimeout(() => reject(new Error('AI API timeout')), timeoutMs)
-  );
-
-  const fetchPromise = withGeminiFailover((client) =>
-    client.models.generateContent({
-      contents: prompt,
-      config: {
-        systemInstruction,
-        responseMimeType: "application/json"
-      }
-    })
-  );
-
-  const response = await Promise.race([fetchPromise, timeoutPromise]);
-  const text = (response as any).text.trim();
+  const response = await callOpenRouter({
+    contents: prompt,
+    config: { systemInstruction, responseMimeType: 'application/json' },
+    timeoutMs,
+  });
+  const text = response.text.trim();
   
   const parsed = JSON.parse(text);
   if (!Array.isArray(parsed)) throw new Error('Not an array');
@@ -92,30 +82,20 @@ Return ONLY a valid JSON array of objects. Do not include markdown or \`\`\`json
 Each object in the array must have ONLY these three keys:
 "name" (string name of product), "quantity" (numeric quantity), and "price" (string price).`;
 
-    const fetchPromise = withGeminiFailover((client) =>
-      client.models.generateContent({
-        contents: [
-          {
-            inlineData: {
-              data: base64Data,
-              mimeType: mimeType
-            }
+    const response = await callOpenRouter({
+      contents: [
+        {
+          inlineData: {
+            data: base64Data,
+            mimeType,
           },
-          "Extract structured JSON items from this receipt."
-        ],
-        config: {
-          systemInstruction,
-          responseMimeType: "application/json"
-        }
-      })
-    );
-  
-    const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('AI Vision API timeout')), timeoutMs)
-    );
-  
-    const response = await Promise.race([fetchPromise, timeoutPromise]);
-    const text = (response as any).text.trim();
+        },
+        'Extract structured JSON items from this receipt.',
+      ],
+      config: { systemInstruction, responseMimeType: 'application/json' },
+      timeoutMs,
+    });
+    const text = response.text.trim();
     
     // Parse the JSON strictly
     const parsed = JSON.parse(text);
@@ -224,22 +204,12 @@ Return EXACTLY a JSON array of order objects.
 Each order object MUST have "id", "customer" (object), "items" (array), "total" (number), "paymentMethod" (string), "status" (string), "timestamp" (string).
 Each item within "items" MUST have "productId", "name" (string), "quantity" (number), "price" (string). Ensure order IDs and structures are perfectly preserved.`;
 
-            const timeoutPromise = new Promise<never>((_, rej) =>
-              setTimeout(() => rej(new Error('AI API timeout')), 15000)
-            );
-
-            const fetchPromise = withGeminiFailover((client) =>
-              client.models.generateContent({
-                contents: `Normalize these orders: ${rawJsonString}`,
-                config: {
-                  systemInstruction,
-                  responseMimeType: "application/json"
-                }
-              })
-            );
-
-            const response = await Promise.race([fetchPromise, timeoutPromise]);
-            const text = (response as any).text.trim();
+            const response = await callOpenRouter({
+              contents: `Normalize these orders: ${rawJsonString}`,
+              config: { systemInstruction, responseMimeType: 'application/json' },
+              timeoutMs: 15000,
+            });
+            const text = response.text.trim();
             const normalizedOrders = JSON.parse(text);
 
             if (Array.isArray(normalizedOrders) && normalizedOrders.length > 0) {

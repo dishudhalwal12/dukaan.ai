@@ -13,37 +13,30 @@ import { store } from './store.js';
 import { dukanCatalog } from './dukanCatalog.js';
 import { dukanOrders, selectOrders, ordersQueryFor } from './dukanOrders.js';
 import { dukanBot, resolvePhoneNumber, resetAllContext } from './dukanBot.js';
-import { notifyCustomer, resolveCustomerWhatsappJid } from './orderNotifications.js';
 import { sendNewOrderPush } from './pushNotifications.js';
-import {
-  createCloudStatusBridge,
-  sendCustomerStatusOnce,
-} from './statusBridge.js';
+import { createCloudStatusBridge } from './statusBridge.js';
 import {
   registryStatus,
   mirrorOrder,
   fetchRecentOrdersForBridge,
-  fetchCloudOrderByExternalId,
-  updateCloudOrderStatusService,
 } from './dukanCloud.js';
 import { installPosRoutes } from './posStatic.js';
 import { createApiAuth } from './apiAuth.js';
 import { corsOptionsFor, parseOrigins, FIRST_PARTY_ORIGINS } from './corsPolicy.js';
 import {
   buildAiCandidateRequests,
-  buildOpenCodeRequest,
-  buildUpstreamRequest,
   resolveModelConfig,
-  resolveOpenCodeConfig,
+  sanitizeAiProxyBody,
 } from './aiProxy.js';
 import { resolveLocation } from './locationFetcher.js';
 import { transcribeAudioMessage } from './audioTranscriber.js';
 import {
   securityHeadersMiddleware,
-  isOrderMutationAuthorized,
-  validateWebhookUrl,
+  resolveAndValidateWebhookUrl,
   createRateLimiter,
 } from './security.js';
+import { registerDukanOrderRoutes } from './routes/dukanOrders.js';
+import { registerWhatsappOpsRoutes } from './routes/whatsappOps.js';
 
 // Load Baileys from cloned directory
 import {
@@ -64,6 +57,7 @@ const __dirname = path.dirname(__filename);
 // beside this file, so every key the bot or the frontend needs lives in a single
 // place a human can edit. Existing environment variables WIN over .env (dotenv's
 // default) — see the note in dukanBot.js.
+const ROOT_ENV_PATH = path.resolve(__dirname, '..', '.env');
 dotenv.config({ path: path.resolve(__dirname, '..', '.env') });
 
 const app = express();
@@ -73,9 +67,6 @@ const AUTH_DIR = path.resolve(__dirname, process.env.AUTH_DIR || './auth_info');
 const DIST_DIR = path.resolve(__dirname, '..', 'dist');
 let n8nWebhookUrl = process.env.N8N_WEBHOOK_URL || '';
 
-// Only the origins this app is actually served from may call the API; a
-// wildcard let any website read a shopkeeper's orders. The first-party domains
-// are always present so a stale panel env cannot take the POS offline.
 app.use(securityHeadersMiddleware);
 const corsOrigins = [...new Set([...FIRST_PARTY_ORIGINS, ...parseOrigins(process.env.CORS_ORIGINS)])];
 app.use(cors(corsOptionsFor({ allowedOrigins: corsOrigins })));
@@ -88,8 +79,6 @@ app.use('/api', apiRateLimiter);
 app.use('/api/ai', aiRateLimiter);
 app.use('/api/dukan/ai-test', aiRateLimiter);
 
-// This API sits on a public tunnel, so every /api route passes the policy in
-// apiAuth.js before a handler can run. See that file for the route table.
 const apiAuth = createApiAuth({
   supabaseUrl: process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '',
   supabaseKey:
@@ -105,13 +94,6 @@ const apiAuth = createApiAuth({
   ),
 });
 app.use('/api', apiAuth.run);
-
-// The legacy Baileys/n8n ops console can re-pair the WhatsApp session, so it is
-// NOT served by default. Set ENABLE_OPS_CONSOLE=1 to bring it back; the POS owns
-// `/` and its own settings screen already handles linking.
-if (process.env.ENABLE_OPS_CONSOLE === '1') {
-  app.use('/ops', express.static(path.join(__dirname, 'public')));
-}
 
 // Erase all previous chatbot memory & carts on server start/restart
 resetAllContext();
@@ -302,12 +284,28 @@ function enqueueCustomerTurn(key, fn) {
   return next;
 }
 
-// Helper to push Server-Sent Events to all connected browser clients
+// Helper to push Server-Sent Events to authorized connected browser clients
+function canReceiveSseEvent(client, data) {
+  if (client.isOperator) return true;
+  if (!data || !data.type) return false;
+  if (data.type === 'qr' || data.type === 'config' || data.type === 'webhook_log' || data.type === 'new_message') {
+    return false;
+  }
+  if ((data.type === 'dukan_new_order' || data.type === 'dukan_order_updated') && data.order) {
+    return Boolean(data.order.userId && client.userId && String(data.order.userId) === String(client.userId));
+  }
+  if (data.type === 'dukan_catalog_updated' && data.userId) {
+    return Boolean(client.userId && String(data.userId) === String(client.userId));
+  }
+  return true;
+}
+
 function broadcastSSE(data) {
   const payload = `data: ${JSON.stringify(data)}\n\n`;
   for (const client of sseClients) {
+    if (!canReceiveSseEvent(client, data)) continue;
     try {
-      client.write(payload);
+      client.res.write(payload);
     } catch (e) {
       sseClients.delete(client);
     }
@@ -386,6 +384,11 @@ export function extractMessageText(rawMessage) {
 // Forward incoming message to n8n webhook
 async function forwardToN8n(messageData) {
   if (!n8nWebhookUrl) return;
+  const check = await resolveAndValidateWebhookUrl(n8nWebhookUrl);
+  if (!check.valid || !check.url) {
+    console.warn(`[Webhook -> n8n] Blocked unsafe webhook URL: ${check.error || 'invalid'}`);
+    return;
+  }
 
   const logEntry = {
     id: Date.now().toString(),
@@ -400,7 +403,7 @@ async function forwardToN8n(messageData) {
   };
 
   try {
-    const response = await fetch(n8nWebhookUrl, {
+    const response = await fetch(check.url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -410,6 +413,7 @@ async function forwardToN8n(messageData) {
         event: 'message.received',
         ...messageData,
       }),
+      redirect: 'error',
     });
 
     logEntry.status = response.ok ? 'success' : 'failed';
@@ -756,11 +760,19 @@ function aiConfig() {
 }
 
 app.post('/api/ai/chat/completions', async (req, res) => {
-  const sessionId =
-    req.get('x-opencode-session') ||
-    (req.auth?.userId ? `pos-${req.auth.userId}` : 'dukaan-pos-proxy');
+  const sanitized = sanitizeAiProxyBody(req.body);
+  if (!sanitized.ok) {
+    return res.status(400).json({ error: sanitized.error });
+  }
+  const hasServerAiKey = Boolean(
+    process.env.OPENCODE_API_KEY || process.env.OPENROUTER_API_KEY || process.env.GROQ_API_KEY
+  );
+  if (!hasServerAiKey) {
+    return res.status(503).json({ error: 'ai_not_configured' });
+  }
+  const sessionId = req.auth?.userId ? `pos-${req.auth.userId}` : 'dukaan-pos-proxy';
   const candidates = buildAiCandidateRequests({
-    body: req.body,
+    body: sanitized.body,
     env: process.env,
     referer: `${req.protocol}://${req.get('host')}`,
     title: 'Dukaan.AI',
@@ -780,7 +792,7 @@ app.post('/api/ai/chat/completions', async (req, res) => {
       const upstream = await fetch(candidate.url, candidate.init);
       const contentType = upstream.headers.get('content-type') || 'application/json';
 
-      if (req.body && req.body.stream && upstream.ok && upstream.body) {
+      if (sanitized.body.stream && upstream.ok && upstream.body) {
         res.status(upstream.status);
         res.setHeader('Content-Type', contentType);
         res.setHeader('Cache-Control', 'no-cache');
@@ -834,712 +846,32 @@ app.post('/api/ai/chat/completions', async (req, res) => {
   }
 });
 
-// Current QR Code
-app.get('/api/qr', (req, res) => {
-  res.json({
-    status: connectionStatus,
-    qr: currentQRDataUrl,
-    raw: currentQR,
-  });
+registerWhatsappOpsRoutes(app, {
+  rootEnvPath: ROOT_ENV_PATH,
+  authDir: AUTH_DIR,
+  getSock: () => sock,
+  getStatus: () => connectionStatus,
+  getQr: () => ({ dataUrl: currentQRDataUrl, raw: currentQR }),
+  getUserInfo: () => userInfo,
+  getWebhookUrl: () => n8nWebhookUrl,
+  setWebhookUrl: (url) => { n8nWebhookUrl = url; },
+  getWebhookLogs: () => webhookLogs,
+  clearSessionState: () => {
+    connectionStatus = 'disconnected';
+    userInfo = null;
+    currentQR = null;
+    currentQRDataUrl = null;
+  },
+  restartPairing: restartWhatsAppPairing,
+  initWhatsApp,
+  formatJid,
+  broadcastSSE,
 });
 
-// Refresh QR Code manually
-app.post('/api/refresh-qr', async (req, res) => {
-  try {
-    if (sock && connectionStatus !== 'connected') {
-      try {
-        sock.end();
-      } catch (e) {}
-    }
-    // Clean partial credentials if not fully registered
-    try {
-      if (fs.existsSync(AUTH_DIR)) {
-        const credsPath = path.join(AUTH_DIR, 'creds.json');
-        if (fs.existsSync(credsPath)) {
-          const credsData = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
-          if (!credsData.registered) {
-            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-          }
-        }
-      }
-    } catch (e) {}
-
-    initWhatsApp();
-    res.json({ success: true, message: 'Refreshing QR code...' });
-  } catch (err) {
-    console.error('[Baileys] Failed to refresh QR:', err?.message || err);
-    res.status(500).json({ error: 'Failed to refresh QR code' });
-  }
-});
-
-// Request 8-digit Pairing Code for linking via Phone Number
-app.post('/api/pairing-code', async (req, res) => {
-  const { phoneNumber } = req.body;
-  if (!phoneNumber) {
-    return res.status(400).json({ error: 'Missing phoneNumber' });
-  }
-
-  const cleanNumber = phoneNumber.toString().replace(/\D/g, '');
-  if (!sock) {
-    return res.status(500).json({ error: 'WhatsApp socket not initialized yet' });
-  }
-
-  try {
-    const code = await sock.requestPairingCode(cleanNumber);
-    console.log(`[Baileys] Pairing code for ${cleanNumber}: ${code}`);
-    res.json({ success: true, code });
-  } catch (err) {
-    console.error('[Baileys] Failed to generate pairing code:', err);
-    res.status(500).json({ error: 'Failed to request pairing code' });
-  }
-});
-
-// Send Message (Ideal for n8n HTTP Request node!)
-app.post('/api/send', async (req, res) => {
-  const { to, message } = req.body;
-
-  if (!to || !message) {
-    return res.status(400).json({
-      error: 'Missing required fields',
-      required: { to: 'Phone number (e.g. 919876543210)', message: 'Text message string' },
-    });
-  }
-
-  if (connectionStatus !== 'connected' || !sock) {
-    return res.status(503).json({
-      error: 'WhatsApp is not connected. Scan QR code or pair device first.',
-      status: connectionStatus,
-    });
-  }
-
-  const jid = formatJid(to);
-  if (!jid) {
-    return res.status(400).json({ error: 'Invalid phone number / JID format' });
-  }
-
-  try {
-    const result = await sock.sendMessage(jid, { text: message.toString() });
-
-    const messageRecord = {
-      id: result.key.id,
-      remoteJid: jid,
-      from: jid.replace(/@.*$/, ''),
-      fromMe: true,
-      pushName: userInfo?.name || 'Me',
-      text: message.toString(),
-      timestamp: Date.now(),
-      isGroup: jid.endsWith('@g.us'),
-      status: 'SENT',
-    };
-
-    store.addMessage(messageRecord);
-    broadcastSSE({ type: 'new_message', message: messageRecord });
-
-    console.log(`[API Send] Message sent to ${jid}: "${message.slice(0, 30)}${message.length > 30 ? '...' : ''}"`);
-
-    res.json({
-      success: true,
-      messageId: result.key.id,
-      to: jid,
-      timestamp: messageRecord.timestamp,
-    });
-  } catch (err) {
-    console.error(`[API Send] Failed to send message to ${jid}:`, err);
-    res.status(500).json({ error: 'Failed to send message' });
-  }
-});
-
-// Chats List
-app.get('/api/chats', (req, res) => {
-  res.json({ chats: store.getChats() });
-});
-
-// Messages in a Chat
-app.get('/api/chats/:jid/messages', (req, res) => {
-  const jid = req.params.jid;
-  store.markChatRead(jid);
-  res.json({ messages: store.getMessages(jid) });
-});
-
-// Mark Chat as Read
-app.post('/api/chats/:jid/read', (req, res) => {
-  store.markChatRead(req.params.jid);
-  res.json({ success: true });
-});
-
-// Configure n8n Webhook URL
-app.get('/api/webhook', (req, res) => {
-  res.json({ webhookUrl: n8nWebhookUrl });
-});
-
-app.post('/api/webhook', (req, res) => {
-  const { webhookUrl } = req.body || {};
-  const check = validateWebhookUrl(webhookUrl);
-  if (!check.valid) {
-    return res.status(400).json({ error: check.error });
-  }
-  n8nWebhookUrl = check.url;
-
-  // Update .env file
-  try {
-    const envPath = path.resolve(process.cwd(), '.env');
-    let envContent = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
-    if (envContent.includes('N8N_WEBHOOK_URL=')) {
-      envContent = envContent.replace(/N8N_WEBHOOK_URL=.*/g, `N8N_WEBHOOK_URL=${n8nWebhookUrl}`);
-    } else {
-      envContent += `\nN8N_WEBHOOK_URL=${n8nWebhookUrl}\n`;
-    }
-    fs.writeFileSync(envPath, envContent);
-  } catch (err) {
-    console.error('Failed to write .env:', err.message);
-  }
-
-  broadcastSSE({ type: 'config', n8nWebhookUrl });
-  res.json({ success: true, webhookUrl: n8nWebhookUrl });
-});
-
-// Test n8n Webhook
-app.post('/api/webhook/test', async (req, res) => {
-  if (!n8nWebhookUrl) {
-    return res.status(400).json({ error: 'No n8n Webhook URL configured' });
-  }
-  const check = validateWebhookUrl(n8nWebhookUrl);
-  if (!check.valid || !check.url) {
-    return res.status(400).json({ error: check.error || 'Invalid webhook URL' });
-  }
-
-  const testPayload = {
-    event: 'test.webhook',
-    from: '919876543210',
-    fromJid: '919876543210@s.whatsapp.net',
-    name: 'WhatsApp Test Contact',
-    text: 'Hello from WhatsApp Baileys! If you see this in n8n, your webhook is working perfectly.',
-    timestamp: new Date().toISOString(),
-    isTest: true,
-  };
-
-  try {
-    const startTime = Date.now();
-    const response = await fetch(n8nWebhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(testPayload),
-    });
-    const duration = Date.now() - startTime;
-
-    const logEntry = {
-      id: Date.now().toString(),
-      timestamp: new Date().toISOString(),
-      event: 'test.webhook',
-      from: 'Test Event',
-      name: 'n8n Connectivity Test',
-      text: testPayload.text,
-      status: response.ok ? 'success' : 'failed',
-      responseCode: response.status,
-      durationMs: duration,
-    };
-    webhookLogs.unshift(logEntry);
-    broadcastSSE({ type: 'webhook_log', log: logEntry });
-
-    res.json({
-      success: response.ok,
-      status: response.status,
-      statusText: response.statusText,
-      durationMs: duration,
-    });
-  } catch (err) {
-    console.error('[Webhook Test] Request failed:', err?.message || err);
-    res.status(500).json({
-      success: false,
-      error: 'Webhook test request failed',
-    });
-  }
-});
-
-// Webhook Logs
-app.get('/api/webhook/logs', (req, res) => {
-  res.json({ logs: webhookLogs });
-});
-
-// Logout & Clear Session
-app.post('/api/logout', async (req, res) => {
-  try {
-    if (sock) {
-      await sock.logout().catch(() => {});
-      sock.end();
-    }
-  } catch (e) {}
-
-  try {
-    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-  } catch (e) {}
-
-  connectionStatus = 'disconnected';
-  userInfo = null;
-  currentQR = null;
-  currentQRDataUrl = null;
-
-  broadcastSSE({ type: 'status', status: 'disconnected', reason: 'manual_logout' });
-  setTimeout(() => initWhatsApp(), 1500);
-
-  res.json({ success: true, message: 'Logged out. Initializing new QR code...' });
-});
-
-// ======================== DUKAN SHOPKEEPER & ORDER APIS ========================
-
-// Get AI Config
-app.get('/api/dukan/ai-config', (req, res) => {
-  const oc = resolveOpenCodeConfig(process.env);
-  const hasOpenCode = Boolean(oc.apiKey);
-  const hasGroq = Boolean(process.env.GROQ_API_KEY && process.env.GROQ_API_KEY.trim());
-  const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY && process.env.OPENROUTER_API_KEY.trim());
-  res.json({
-    hasApiKey: hasOpenCode || hasGroq || hasOpenRouter,
-    model: hasOpenCode
-      ? oc.model
-      : hasGroq
-        ? (process.env.GROQ_MODEL || 'qwen/qwen3.8-27b')
-        : (process.env.OPENROUTER_MODEL || 'openrouter/free'),
-    provider: hasOpenCode ? 'OpenCode Go' : hasGroq ? 'Groq' : 'OpenRouter',
-  });
-});
-
-// Update AI Config (Save OpenCode Go, Groq or OpenRouter Key & Model)
-app.post('/api/dukan/ai-config', (req, res) => {
-  const { apiKey, model, provider } = req.body;
-  const trimmedKey = typeof apiKey === 'string' ? apiKey.trim() : undefined;
-  const isOpenCode = provider === 'OpenCode Go' || (trimmedKey && trimmedKey.startsWith('oc_'));
-  const isGroq = !isOpenCode && (provider === 'Groq' || (trimmedKey && trimmedKey.startsWith('gsk_')));
-
-  if (isOpenCode) {
-    if (trimmedKey !== undefined) process.env.OPENCODE_API_KEY = trimmedKey;
-    if (model) process.env.OPENCODE_MODEL = model.trim();
-  } else if (isGroq) {
-    if (trimmedKey !== undefined) process.env.GROQ_API_KEY = trimmedKey;
-    if (model) process.env.GROQ_MODEL = model.trim();
-  } else {
-    if (trimmedKey !== undefined) process.env.OPENROUTER_API_KEY = trimmedKey;
-    if (model) process.env.OPENROUTER_MODEL = model.trim();
-  }
-
-  // Persist to .env
-  try {
-    const envPath = path.resolve(process.cwd(), '.env');
-    let envContent = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
-    const upsertEnv = (k, v) => {
-      if (envContent.includes(`${k}=`)) {
-        envContent = envContent.replace(new RegExp(`${k}=.*`, 'g'), `${k}=${v}`);
-      } else {
-        envContent += `\n${k}=${v}\n`;
-      }
-    };
-
-    if (isOpenCode) {
-      upsertEnv('OPENCODE_API_KEY', process.env.OPENCODE_API_KEY || '');
-      upsertEnv('OPENCODE_MODEL', process.env.OPENCODE_MODEL || 'deepseek-v4.1-flash');
-    } else if (isGroq) {
-      upsertEnv('GROQ_API_KEY', process.env.GROQ_API_KEY || '');
-      upsertEnv('GROQ_MODEL', process.env.GROQ_MODEL || 'qwen/qwen3.8-27b');
-    } else {
-      upsertEnv('OPENROUTER_API_KEY', process.env.OPENROUTER_API_KEY || '');
-      upsertEnv('OPENROUTER_MODEL', process.env.OPENROUTER_MODEL || 'openrouter/free');
-    }
-
-    fs.writeFileSync(envPath, envContent);
-  } catch (err) {
-    console.error('Failed to update .env:', err.message);
-  }
-
-  const oc = resolveOpenCodeConfig(process.env);
-  const hasOpenCode = Boolean(oc.apiKey);
-  const hasGroq = Boolean(process.env.GROQ_API_KEY && process.env.GROQ_API_KEY.trim());
-  res.json({
-    success: true,
-    hasApiKey: hasOpenCode || hasGroq || Boolean(process.env.OPENROUTER_API_KEY && process.env.OPENROUTER_API_KEY.trim()),
-    model: hasOpenCode ? oc.model : hasGroq ? (process.env.GROQ_MODEL || 'qwen/qwen3.8-27b') : (process.env.OPENROUTER_MODEL || 'openrouter/free'),
-    provider: hasOpenCode ? 'OpenCode Go' : hasGroq ? 'Groq' : 'OpenRouter'
-  });
-});
-
-// Test AI Connection (OpenCode Go primary, then Groq or OpenRouter)
-app.post('/api/dukan/ai-test', async (req, res) => {
-  const oc = resolveOpenCodeConfig(process.env);
-  const groqKey = (process.env.GROQ_API_KEY || '').trim();
-  const groqModel = (process.env.GROQ_MODEL || 'qwen/qwen3.8-27b').trim();
-  const openRouterKey = (process.env.OPENROUTER_API_KEY || '').trim();
-  const openRouterModel = (process.env.OPENROUTER_MODEL || 'openrouter/free').trim();
-
-  if (oc.apiKey) {
-    try {
-      const startTime = Date.now();
-      const { url, init } = buildOpenCodeRequest({
-        body: {
-          messages: [
-            { role: 'system', content: 'You are Bhaiya from Dukan shop. Reply cleanly in 1 warm sentence.' },
-            { role: 'user', content: 'Bhaiya, Maggi hai kya?' }
-          ],
-          temperature: 0.5,
-          max_tokens: 1000,
-        },
-        apiKey: oc.apiKey,
-        baseUrl: oc.baseUrl,
-        model: oc.model,
-        sessionId: 'dukaan-ai-connectivity-test',
-        reasoningEffort: 'low',
-      });
-      const response = await fetch(url, init);
-      const data = await response.json();
-      const durationMs = Date.now() - startTime;
-      if (!response.ok) {
-        return res.status(response.status).json({
-          success: false,
-          error: data.error?.message || `HTTP ${response.status}`,
-          durationMs,
-        });
-      }
-      const reply = data.choices?.[0]?.message?.content || 'No text returned';
-      return res.json({
-        success: true,
-        model: oc.model,
-        provider: 'OpenCode Go',
-        reply,
-        durationMs,
-      });
-    } catch (err) {
-      console.error('[AI Test OpenCode Go] Error:', err?.message || err);
-      return res.status(500).json({ success: false, error: 'AI connectivity test failed' });
-    }
-  }
-
-  if (groqKey) {
-    try {
-      const startTime = Date.now();
-      const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${groqKey}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          model: groqModel,
-          messages: [
-            { role: 'system', content: 'You are Bhaiya from Dukan shop. Reply in 1 warm sentence in Hinglish.' },
-            { role: 'user', content: 'Bhaiya, Maggi hai kya?' }
-          ],
-          temperature: 0.6,
-          max_completion_tokens: 100,
-          top_p: 0.95
-        })
-      });
-
-      const data = await response.json();
-      const durationMs = Date.now() - startTime;
-
-      if (!response.ok) {
-        return res.status(response.status).json({
-          success: false,
-          error: data.error?.message || `HTTP ${response.status}`,
-          durationMs
-        });
-      }
-
-      const reply = data.choices?.[0]?.message?.content || 'No text returned';
-      return res.json({
-        success: true,
-        model: groqModel,
-        provider: 'Groq',
-        reply,
-        durationMs
-      });
-    } catch (err) {
-      console.error('[AI Test Groq] Error:', err?.message || err);
-      return res.status(500).json({ success: false, error: 'AI connectivity test failed' });
-    }
-  }
-
-  if (!openRouterKey) {
-    return res.status(400).json({ success: false, error: 'No Groq or OpenRouter API key configured yet.' });
-  }
-
-  try {
-    const startTime = Date.now();
-    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${openRouterKey}`,
-        'HTTP-Referer': 'http://localhost:3000',
-        'X-Title': 'Dukan AI Assistant',
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        model: openRouterModel,
-        messages: [
-          { role: 'system', content: 'You are Bhaiya from Dukan shop. Reply in 1 warm sentence in Hinglish.' },
-          { role: 'user', content: 'Bhaiya, Maggi hai kya?' }
-        ],
-        max_tokens: 60
-      })
-    });
-
-    const data = await response.json();
-    const durationMs = Date.now() - startTime;
-
-    if (!response.ok) {
-      return res.status(response.status).json({
-        success: false,
-        error: data.error?.message || `HTTP ${response.status}`,
-        durationMs
-      });
-    }
-
-    const reply = data.choices?.[0]?.message?.content || 'No text returned';
-    res.json({
-      success: true,
-      model: openRouterModel,
-      provider: 'OpenRouter',
-      reply,
-      durationMs
-    });
-  } catch (err) {
-    console.error('[AI Test OpenRouter] Error:', err?.message || err);
-    res.status(500).json({ success: false, error: 'AI connectivity test failed' });
-  }
-});
-
-// Get Catalog
-app.get('/api/dukan/catalog', (req, res) => {
-  res.json({ catalog: dukanCatalog.getAll() });
-});
-
-// Bulk Sync Catalog from Shopkeeper POS
-app.post('/api/dukan/catalog/sync', (req, res) => {
-  const { products } = req.body;
-  if (!products || !Array.isArray(products)) {
-    return res.status(400).json({ error: 'Array of products is required' });
-  }
-  const updatedCatalog = dukanCatalog.syncFromStore(products);
-  broadcastSSE({ type: 'dukan_catalog_updated' });
-  console.log(`[Dukan Catalog] Synced ${updatedCatalog.length} products from store.`);
-  res.json({ success: true, count: updatedCatalog.length, catalog: updatedCatalog });
-});
-
-// Add Product to Catalog
-app.post('/api/dukan/catalog', (req, res) => {
-  const { name, category, price, unit, inStock } = req.body;
-  if (!name || !price) {
-    return res.status(400).json({ error: 'Name and price are required' });
-  }
-  const item = dukanCatalog.addProduct({ name, category, price, unit, inStock });
-  broadcastSSE({ type: 'dukan_catalog_updated' });
-  res.json({ success: true, product: item });
-});
-
-// Update Product
-app.put('/api/dukan/catalog/:id', (req, res) => {
-  const updated = dukanCatalog.updateProduct(req.params.id, req.body);
-  if (!updated) return res.status(404).json({ error: 'Product not found' });
-  broadcastSSE({ type: 'dukan_catalog_updated' });
-  res.json({ success: true, product: updated });
-});
-
-// Delete Product
-app.delete('/api/dukan/catalog/:id', (req, res) => {
-  const ok = dukanCatalog.deleteProduct(req.params.id);
-  broadcastSSE({ type: 'dukan_catalog_updated' });
-  res.json({ success: ok });
-});
-
-// Get Orders — scoped to the requesting account. `?scope=all` is the operator
-// console's explicit cross-shop view; an unowned/unidentified request gets [].
-app.get('/api/dukan/orders', (req, res) => {
-  res.json({ orders: selectOrders(ordersQueryFor(req)) });
-});
-
-// Get Dukan Stats
-app.get('/api/dukan/stats', (req, res) => {
-  const all = selectOrders(ordersQueryFor(req));
-  const pending = all.filter(o => o.status === 'PENDING').length;
-  const accepted = all.filter(o => o.status === 'ACCEPTED' || o.status === 'PREPARING' || o.status === 'OUT_FOR_DELIVERY').length;
-  const delivered = all.filter(o => o.status === 'DELIVERED').length;
-  const totalRevenue = all
-    .filter(o => o.status === 'DELIVERED' || o.status === 'ACCEPTED' || o.status === 'OUT_FOR_DELIVERY')
-    .reduce((sum, o) => sum + (o.totalAmount || 0), 0);
-
-  res.json({
-    totalOrders: all.length,
-    pending,
-    accepted,
-    delivered,
-    totalRevenue,
-    catalogItems: dukanCatalog.getAll().length
-  });
-});
-
-async function resolveOrderForMutation(orderId) {
-  const local = dukanOrders.getById(orderId);
-  if (local) return { source: 'local', order: local };
-
-  const cloudRow = await fetchCloudOrderByExternalId(orderId);
-  if (!cloudRow) return null;
-  const cust = cloudRow.customer && typeof cloudRow.customer === 'object' ? cloudRow.customer : {};
-  const phone = String(cloudRow.customer_phone || cust.whatsappNumber || '').replace(/\D/g, '');
-  return {
-    source: 'cloud',
-    order: {
-      id: String(cloudRow.external_id || orderId),
-      userId: cloudRow.user_id || null,
-      customerPhone: phone,
-      customerName: cloudRow.customer_name || cust.name || 'Customer',
-      customer: cust,
-      items: Array.isArray(cloudRow.items) ? cloudRow.items : [],
-      totalAmount: Number(cloudRow.total) || 0,
-      status: cloudRow.status,
-      notes: cloudRow.notes || '',
-    },
-  };
-}
-
-// Accept Order
-app.post('/api/dukan/orders/:id/accept', async (req, res) => {
-  const resolved = await resolveOrderForMutation(req.params.id);
-  if (!resolved) return res.status(404).json({ error: 'Order not found' });
-  const existing = resolved.order;
-  if (!isOrderMutationAuthorized(req, existing)) return res.status(403).json({ error: 'forbidden' });
-  if (dukanOrders.isFinalStatus(existing.status)) {
-    return res.status(409).json({ error: 'order_already_final', status: existing.status });
-  }
-  const order =
-    resolved.source === 'local'
-      ? dukanOrders.updateStatus(req.params.id, 'ACCEPTED')
-      : { ...existing, status: 'PREPARING', updatedAt: new Date().toISOString() };
-  if (!order) return res.status(404).json({ error: 'Order not found' });
-
-  // Notify customer on WhatsApp once (shared dedup with Supabase Status Bridge)
-  try {
-    await sendCustomerStatusOnce({ sock, order, kind: 'accepted', localOrders: dukanOrders });
-  } catch (e) {
-    console.error('Failed to notify customer of acceptance:', e.message);
-  }
-
-  if (resolved.source === 'local') {
-    await mirrorOrderQuietly(order);
-  } else {
-    await updateCloudOrderStatusService(order.id, 'PREPARING');
-  }
-  broadcastSSE({ type: 'dukan_order_updated', order });
-  console.log(`[Dukan] Order #${order.id} ACCEPTED by shopkeeper.`);
-  res.json({ success: true, order });
-});
-
-// Out for Delivery / At Doorstep
-app.post('/api/dukan/orders/:id/ready', async (req, res) => {
-  const resolved = await resolveOrderForMutation(req.params.id);
-  if (!resolved) return res.status(404).json({ error: 'Order not found' });
-  const existing = resolved.order;
-  if (!isOrderMutationAuthorized(req, existing)) return res.status(403).json({ error: 'forbidden' });
-  if (dukanOrders.isFinalStatus(existing.status)) {
-    return res.status(409).json({ error: 'order_already_final', status: existing.status });
-  }
-  const order =
-    resolved.source === 'local'
-      ? dukanOrders.updateStatus(req.params.id, 'OUT_FOR_DELIVERY')
-      : { ...existing, status: 'READY_FOR_PICKUP', updatedAt: new Date().toISOString() };
-  if (!order) return res.status(404).json({ error: 'Order not found' });
-
-  try {
-    const resNotify = await sendCustomerStatusOnce({ sock, order, kind: 'atPickup', localOrders: dukanOrders });
-    const targetJid = resolveCustomerWhatsappJid(order);
-    if (resNotify.sent && targetJid) {
-      console.log(`[Dukan] Sent doorstep notification for Order #${order.id} to ${targetJid}`);
-      dukanBot.closeConversation(targetJid);
-    }
-  } catch (e) {
-    console.error('Failed to notify customer of delivery partner at doorstep:', e.message);
-  }
-
-  if (resolved.source === 'local') {
-    await mirrorOrderQuietly(order);
-  } else {
-    await updateCloudOrderStatusService(order.id, 'READY_FOR_PICKUP');
-  }
-  broadcastSSE({ type: 'dukan_order_updated', order });
-  res.json({ success: true, order });
-});
-
-// Mark Delivered
-app.post('/api/dukan/orders/:id/delivered', async (req, res) => {
-  const resolved = await resolveOrderForMutation(req.params.id);
-  if (!resolved) return res.status(404).json({ error: 'Order not found' });
-  const existing = resolved.order;
-  if (!isOrderMutationAuthorized(req, existing)) return res.status(403).json({ error: 'forbidden' });
-  if (dukanOrders.isFinalStatus(existing.status)) {
-    return res.status(409).json({ error: 'order_already_final', status: existing.status });
-  }
-  const order =
-    resolved.source === 'local'
-      ? dukanOrders.updateStatus(req.params.id, 'DELIVERED')
-      : { ...existing, status: 'COMPLETED', updatedAt: new Date().toISOString() };
-  if (!order) return res.status(404).json({ error: 'Order not found' });
-
-  try {
-    const resNotify = await sendCustomerStatusOnce({ sock, order, kind: 'delivered', localOrders: dukanOrders });
-    const targetJid = resolveCustomerWhatsappJid(order);
-    if (resNotify.sent && targetJid) {
-      console.log(`[Dukan] Sent delivered notification for Order #${order.id} to ${targetJid}`);
-      dukanBot.closeConversation(targetJid);
-    }
-  } catch (e) {
-    console.error('Failed to notify customer of delivery completion:', e.message);
-  }
-
-  if (resolved.source === 'local') {
-    await mirrorOrderQuietly(order);
-  } else {
-    await updateCloudOrderStatusService(order.id, 'COMPLETED');
-  }
-  broadcastSSE({ type: 'dukan_order_updated', order });
-  res.json({ success: true, order });
-});
-
-// Reject Order
-app.post('/api/dukan/orders/:id/reject', async (req, res) => {
-  const resolved = await resolveOrderForMutation(req.params.id);
-  if (!resolved) return res.status(404).json({ error: 'Order not found' });
-  const existing = resolved.order;
-  if (!isOrderMutationAuthorized(req, existing)) return res.status(403).json({ error: 'forbidden' });
-  if (dukanOrders.isFinalStatus(existing.status)) {
-    return res.status(409).json({ error: 'order_already_final', status: existing.status });
-  }
-  const reason = req.body.reason || 'Item temporarily unavailable';
-  const order =
-    resolved.source === 'local'
-      ? dukanOrders.updateStatus(req.params.id, 'REJECTED', { rejectReason: reason })
-      : { ...existing, status: 'REJECTED', rejectReason: reason, updatedAt: new Date().toISOString() };
-  if (!order) return res.status(404).json({ error: 'Order not found' });
-
-  try {
-    const resNotify = await sendCustomerStatusOnce({
-      sock,
-      order,
-      kind: 'rejected',
-      extra: { reason },
-      localOrders: dukanOrders,
-    });
-    const targetJid = resolveCustomerWhatsappJid(order);
-    if (resNotify.sent && targetJid) {
-      dukanBot.closeConversation(targetJid);
-    }
-  } catch (e) {
-    console.error('Failed to notify customer of rejection:', e.message);
-  }
-
-  if (resolved.source === 'local') {
-    await mirrorOrderQuietly(order);
-  } else {
-    await updateCloudOrderStatusService(order.id, 'REJECTED', reason);
-  }
-  broadcastSSE({ type: 'dukan_order_updated', order });
-  res.json({ success: true, order });
+registerDukanOrderRoutes(app, {
+  getSock: () => sock,
+  broadcastSSE,
+  mirrorOrderQuietly,
 });
 
 // Server-Sent Events (SSE) for Real-Time Updates
@@ -1549,18 +881,21 @@ app.get('/events', apiAuth.run, (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
 
-  sseClients.add(res);
+  const client = {
+    res,
+    userId: req.auth?.userId || null,
+    isOperator: Boolean(req.auth?.isOperator),
+  };
+  sseClients.add(client);
 
-  // Send initial state immediately
+  // Only operators receive the shared QR code and webhook config on init.
   res.write(
     `data: ${JSON.stringify({
       type: 'init',
       status: connectionStatus,
-      // Authenticated stream, so the linked account may be named here. The
-      // public /api/status deliberately carries none of this.
       user: userInfo ? { name: userInfo.name, phone: userInfo.phone } : null,
-      qr: currentQRDataUrl,
-      n8nWebhookUrl,
+      qr: client.isOperator ? currentQRDataUrl : null,
+      n8nWebhookUrl: client.isOperator ? n8nWebhookUrl : '',
     })}\n\n`
   );
 
@@ -1575,7 +910,7 @@ app.get('/events', apiAuth.run, (req, res) => {
 
   req.on('close', () => {
     clearInterval(heartbeat);
-    sseClients.delete(res);
+    sseClients.delete(client);
   });
 });
 

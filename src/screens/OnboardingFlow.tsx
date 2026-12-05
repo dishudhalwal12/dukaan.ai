@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
-import { withGeminiFailover } from '../utils/geminiClient.ts';
+import { callOpenRouter } from '../utils/openrouterClient.ts';
 import { saveBusinessProfileToCloud } from '../services/cloudSync.ts';
 import { businessPresets } from '../data/businessPresets.ts';
 import { sanitizeForPrompt } from '../utils/sanitize.ts';
@@ -330,14 +330,11 @@ Return ONLY this JSON, with no markdown and no explanation:
 {"questions":[{"type":"select","title":"string","options":["string"],"intent":"english_snake_case","subtext":"string","multiSelect":false}]}`;
 
         const response = await Promise.race([
-          withGeminiFailover((client) =>
-            client.models.generateContent({
-              contents: prompt,
-              config: {
-                responseMimeType: 'application/json',
-              },
-            })
-          ),
+          callOpenRouter({
+            contents: prompt,
+            config: { responseMimeType: 'application/json' },
+            timeoutMs: 10000,
+          }),
           new Promise<never>((_, reject) => {
             timeoutId = setTimeout(() => reject(new Error('questionnaire-timeout')), 10000);
           }),
@@ -480,20 +477,13 @@ Return format:
   ]
 }`;
 
-      const response = await withGeminiFailover((client) =>
-        client.models.generateContent({
-          contents: prompt,
-          config: { responseMimeType: 'application/json' },
-        })
-      );
+      const response = await callOpenRouter({
+        contents: prompt,
+        config: { responseMimeType: 'application/json' },
+      });
 
       if (response.text) {
-        let cleanText = response.text.trim();
-        if (cleanText.startsWith('```json')) cleanText = cleanText.substring(7);
-        if (cleanText.startsWith('```')) cleanText = cleanText.substring(3);
-        if (cleanText.endsWith('```')) cleanText = cleanText.substring(0, cleanText.length - 3);
-
-        const data = JSON.parse(cleanText);
+        const data = JSON.parse(response.text.trim());
 
         if (data && Array.isArray(data.catalog)) {
           // ── Schema validation: reject grocery-contaminated items ──────────

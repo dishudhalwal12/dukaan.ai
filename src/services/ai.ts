@@ -1,6 +1,6 @@
 
 import { Product, Insight } from '../types.ts';
-import { withGeminiStreamFailover } from '../utils/geminiClient.ts';
+import { streamOpenRouter } from '../utils/openrouterClient.ts';
 import { languageInstruction, languageName } from '../utils/languageName.ts';
 
 // Callers that do not supply a translator still need human text, not raw keys.
@@ -151,14 +151,10 @@ INSIGHT RULES:
   let yieldedCount = 0;
 
   try {
-    const responseStream = await withGeminiStreamFailover((client) =>
-      client.models.generateContentStream({
-        contents: `INVENTORY\n${inventoryLines}\n\nWrite the five JSON objects now, starting with "{".`,
-        config: {
-          systemInstruction
-        },
-      })
-    );
+    const responseStream = streamOpenRouter({
+      contents: `INVENTORY\n${inventoryLines}\n\nWrite the five JSON objects now, starting with "{".`,
+      config: { systemInstruction },
+    });
 
     let buffer = '';
 

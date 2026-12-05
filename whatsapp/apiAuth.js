@@ -26,6 +26,10 @@ const PUBLIC_EXACT = new Set(['/api/status']);
 // these, because the WhatsApp link and the chat history are shared across every
 // shop on this bot.
 const OPERATOR_EXACT = new Set([
+  '/api/qr',
+  '/api/refresh-qr',
+  '/api/pairing-code',
+  '/api/logout',
   '/api/send',
   '/api/dukan/ai-config',
   '/api/dukan/ai-test',

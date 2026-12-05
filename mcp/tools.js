@@ -389,7 +389,7 @@ export function registerTools(server, { repo, config, deps }) {
     {
       title: 'Get shop details',
       description: 'Get one shop by its shop_id: name, delivery radius, catalog size, and whether it is accepting orders.',
-      inputSchema: z.object({ shop_id: z.string().min(1) }),
+      inputSchema: z.object({ shop_id: z.string().trim().min(1).max(64) }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     },
     async ({ shop_id }) => {
@@ -419,7 +419,7 @@ export function registerTools(server, { repo, config, deps }) {
       description:
         'Search the items a shop actually stocks. Returns authoritative prices and whether each item is in stock. Use the returned product_id in quote_order; never invent a product id or a price.',
       inputSchema: z.object({
-        shop_id: z.string().min(1),
+        shop_id: z.string().trim().min(1).max(64),
         query: z.string().max(80).optional(),
         limit: z.number().int().min(1).max(50).optional(),
       }),
@@ -901,10 +901,10 @@ export function registerTools(server, { repo, config, deps }) {
       description:
         'Price-lock a draft order for 10 minutes. This does NOT place an order. It validates stock, computes the total from the shop catalog, and returns a quote_id. After this, show the items, total, and full delivery address to the customer and ask for explicit confirmation before calling place_order.',
       inputSchema: z.object({
-        shop_id: z.string().min(1),
+        shop_id: z.string().trim().min(1).max(64),
         address_id: z.string().uuid(),
         items: z
-          .array(z.object({ product_id: z.string().min(1), quantity: z.number().int().min(1).max(20) }))
+          .array(z.object({ product_id: z.string().trim().min(1).max(64), quantity: z.number().int().min(1).max(20) }))
           .min(1)
           .max(30),
         payment_method: z.enum(['COD']).optional(),
@@ -1082,7 +1082,7 @@ export function registerTools(server, { repo, config, deps }) {
     {
       title: 'Get one order',
       description: 'Read the current status of an MCP order placed by this customer.',
-      inputSchema: z.object({ order_id: z.string().min(3) }),
+      inputSchema: z.object({ order_id: z.string().trim().min(3).max(64) }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
     async ({ order_id }) => {
@@ -1171,7 +1171,7 @@ ${lines.join('\n')}\nTotal: ${view.total_display}\nDeliver to: ${view.address}\n
     {
       title: 'Cancel an order',
       description: 'Cancel an order that the shop has not accepted yet. Once the shop accepts, the customer must call the shop.',
-      inputSchema: z.object({ order_id: z.string().min(3) }),
+      inputSchema: z.object({ order_id: z.string().trim().min(3).max(64) }),
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false, idempotentHint: true },
     },
     async ({ order_id }) => {

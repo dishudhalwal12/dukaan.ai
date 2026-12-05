@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import {
   isOrderMutationAuthorized,
   validateWebhookUrl,
+  resolveAndValidateWebhookUrl,
+  hasControlChars,
   createRateLimiter,
 } from './security.js';
 import {
@@ -219,8 +224,62 @@ async function testAdminServerHardening() {
   }
 }
 
+async function testDnsRebindingAndEnvControlGuards() {
+  assert.equal(hasControlChars('deepseek-v4.1-flash'), false);
+  assert.equal(hasControlChars('model\nOPERATOR_USER_IDS=evil'), true);
+  assert.equal(hasControlChars('key\0'), true);
+
+  const rebindBlocked = await resolveAndValidateWebhookUrl(
+    'https://rebind.example/hook',
+    async () => [{ address: '127.0.0.1', family: 4 }]
+  );
+  assert.equal(rebindBlocked.valid, false, 'DNS resolution to loopback must be rejected');
+
+  const metaBlocked = await resolveAndValidateWebhookUrl(
+    'https://meta.example/hook',
+    async () => [{ address: '169.254.169.254', family: 4 }]
+  );
+  assert.equal(metaBlocked.valid, false, 'DNS resolution to link-local metadata IP must be rejected');
+
+  const emptyDns = await resolveAndValidateWebhookUrl('https://nx.example/hook', async () => []);
+  assert.equal(emptyDns.valid, false, 'Empty DNS result must fail closed');
+
+  const publicOk = await resolveAndValidateWebhookUrl(
+    'https://n8n.example.com/webhook',
+    async () => [{ address: '93.184.216.34', family: 4 }]
+  );
+  assert.equal(publicOk.valid, true);
+}
+
+async function testCatalogOwnershipIsolation() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dukan-cat-sec-'));
+  process.env.DUKAN_CATALOG_FILE = path.join(tmpDir, 'catalog.json');
+  const { dukanCatalog } = await import('./dukanCatalog.js');
+  try {
+    const itemA = dukanCatalog.addProduct({ name: 'Shop A Milk', price: 30 }, 'shop-a');
+    assert.equal(dukanCatalog.getForOwner('shop-b').some((p) => p.id === itemA.id), false);
+    assert.equal(dukanCatalog.getForOwner('shop-a').some((p) => p.id === itemA.id), true);
+
+    const updB = dukanCatalog.updateProduct(itemA.id, { price: 1 }, { userId: 'shop-b', isOperator: false });
+    assert.equal(updB?.forbidden, true, 'tenant B must not overwrite tenant A catalog item');
+
+    const delB = dukanCatalog.deleteProduct(itemA.id, { userId: 'shop-b', isOperator: false });
+    assert.equal(delB?.forbidden, true, 'tenant B must not delete tenant A catalog item');
+
+    const updA = dukanCatalog.updateProduct(itemA.id, { price: 32 }, { userId: 'shop-a', isOperator: false });
+    assert.equal(updA?.price, 32);
+
+    const delOp = dukanCatalog.deleteProduct(itemA.id, { userId: 'op-1', isOperator: true });
+    assert.equal(delOp?.deleted, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 testOrderOwnershipAuthorization();
 testWebhookUrlValidation();
 testRateLimiter();
+await testDnsRebindingAndEnvControlGuards();
+await testCatalogOwnershipIsolation();
 await testAdminServerHardening();
 console.log('test_security_hardening: ALL PASSED');

@@ -1,3 +1,4 @@
+import dns from 'node:dns/promises';
 import net from 'node:net';
 
 /**
@@ -46,12 +47,17 @@ function isPrivateOrLoopbackIp(ip) {
   return false;
 }
 
+/** Returns true if a string contains CR, LF, or NUL control characters. */
+export function hasControlChars(raw) {
+  return /[\r\n\0]/.test(String(raw == null ? '' : raw));
+}
+
 /**
  * Validates and normalizes outbound webhook URLs against SSRF and header injection.
  */
 export function validateWebhookUrl(rawUrl) {
   const raw = String(rawUrl == null ? '' : rawUrl);
-  if (/[\r\n\0]/.test(raw)) {
+  if (hasControlChars(raw)) {
     return { valid: false, error: 'Webhook URL must not contain newline or control characters' };
   }
   const trimmed = raw.trim();
@@ -78,7 +84,41 @@ export function validateWebhookUrl(rawUrl) {
   ) {
     return { valid: false, error: 'Webhook URL cannot target localhost or private network addresses' };
   }
-  return { valid: true, url: parsed.toString() };
+  return { valid: true, url: parsed.toString(), host };
+}
+
+/**
+ * Resolves DNS A/AAAA records for a webhook URL and rejects private/loopback targets
+ * to defeat DNS rebinding and indirect internal IP targeting.
+ */
+export async function resolveAndValidateWebhookUrl(
+  rawUrl,
+  lookupFn = (host) => dns.lookup(host, { all: true })
+) {
+  const baseCheck = validateWebhookUrl(rawUrl);
+  if (!baseCheck.valid || !baseCheck.url) {
+    return baseCheck;
+  }
+  const host = baseCheck.host;
+  if (net.isIP(host)) {
+    return { valid: true, url: baseCheck.url };
+  }
+  try {
+    const records = await lookupFn(host);
+    const list = Array.isArray(records) ? records : [];
+    if (list.length === 0) {
+      return { valid: false, error: 'Webhook hostname did not resolve' };
+    }
+    for (const rec of list) {
+      const addr = typeof rec === 'string' ? rec : rec?.address;
+      if (!addr || isPrivateOrLoopbackIp(addr)) {
+        return { valid: false, error: 'Webhook URL resolved to a private or loopback network address' };
+      }
+    }
+    return { valid: true, url: baseCheck.url };
+  } catch {
+    return { valid: false, error: 'Webhook hostname resolution failed' };
+  }
 }
 
 /**

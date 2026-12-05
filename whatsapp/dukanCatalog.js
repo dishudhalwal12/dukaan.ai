@@ -260,9 +260,22 @@ export function resolveCatalogItem(products, rawName) {
   return { status: 'ok', product: matches[0] };
 }
 
+function canManageCatalogItem(item, { userId = null, isOperator = false } = {}) {
+  if (!item) return false;
+  if (isOperator) return true;
+  if (!userId) return false;
+  return Boolean(item.userId) && String(item.userId) === String(userId);
+}
+
 export const dukanCatalog = {
   getAll() {
     return catalog;
+  },
+
+  getForOwner(userId, { isOperator = false } = {}) {
+    if (isOperator) return catalog;
+    if (!userId) return [];
+    return catalog.filter(p => String(p.userId || '') === String(userId));
   },
 
   getInStock() {
@@ -277,11 +290,12 @@ export const dukanCatalog = {
     return searchInCatalog(catalog, query);
   },
 
-  addProduct(item) {
+  addProduct(item, ownerId = null) {
     const rawName = String(item.name || '').trim();
     const resolvedName = KNOWN_NAME_MAP[rawName] || rawName;
     const newProduct = {
       id: 'p' + Date.now(),
+      userId: ownerId || null,
       name: resolvedName,
       category: item.category || 'General',
       price: Number(item.price) || 0,
@@ -294,20 +308,23 @@ export const dukanCatalog = {
     return newProduct;
   },
 
-  updateProduct(id, updates) {
+  updateProduct(id, updates, auth = null) {
     const index = catalog.findIndex(p => p.id === id);
     if (index === -1) return null;
-    catalog[index] = { ...catalog[index], ...updates };
+    if (auth && !canManageCatalogItem(catalog[index], auth)) return { forbidden: true };
+    const { userId: _dropOwner, id: _dropId, ...safeUpdates } = updates || {};
+    catalog[index] = { ...catalog[index], ...safeUpdates };
     saveCatalog();
     return catalog[index];
   },
 
-  deleteProduct(id) {
+  deleteProduct(id, auth = null) {
     const index = catalog.findIndex(p => p.id === id);
-    if (index === -1) return false;
+    if (index === -1) return auth ? { found: false } : false;
+    if (auth && !canManageCatalogItem(catalog[index], auth)) return { found: true, forbidden: true };
     catalog.splice(index, 1);
     saveCatalog();
-    return true;
+    return auth ? { found: true, deleted: true } : true;
   },
 
   reload() {
@@ -319,8 +336,10 @@ export const dukanCatalog = {
     return catalog;
   },
 
-  syncFromStore(products) {
-    if (!Array.isArray(products) || products.length === 0) return catalog;
+  syncFromStore(products, ownerId = null) {
+    if (!Array.isArray(products) || products.length === 0) {
+      return ownerId ? catalog.filter(item => String(item.userId || '') === String(ownerId)) : catalog;
+    }
     for (const p of products) {
       let priceNum = 0;
       if (typeof p.price === 'number') {
@@ -336,7 +355,10 @@ export const dukanCatalog = {
         aliases.push(rawName.toLowerCase());
       }
 
-      const existingIdx = catalog.findIndex(item => item.id === p.id || item.name.toLowerCase() === resolvedName.toLowerCase());
+      const existingIdx = catalog.findIndex(item =>
+        (ownerId ? String(item.userId || '') === String(ownerId) : !item.userId) &&
+        (item.id === p.id || item.name.toLowerCase() === resolvedName.toLowerCase())
+      );
       if (existingIdx !== -1) {
         if (priceNum > 0) catalog[existingIdx].price = priceNum;
         if (typeof p.stock === 'number') catalog[existingIdx].inStock = p.stock > 0;
@@ -344,6 +366,7 @@ export const dukanCatalog = {
       } else {
         catalog.push({
           id: String(p.id || 'p' + Date.now()),
+          userId: ownerId || null,
           name: resolvedName,
           category: p.category || 'General',
           price: priceNum,
@@ -354,6 +377,6 @@ export const dukanCatalog = {
       }
     }
     saveCatalog();
-    return catalog;
+    return ownerId ? catalog.filter(item => String(item.userId || '') === String(ownerId)) : catalog;
   }
 };
