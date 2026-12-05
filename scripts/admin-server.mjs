@@ -17,6 +17,17 @@ import { fileURLToPath } from 'node:url';
 import { createClient } from '@supabase/supabase-js';
 import { initializeApp, cert, getApps } from 'firebase-admin/app';
 import { getMessaging } from 'firebase-admin/messaging';
+import {
+  buildAdminFcmPayload,
+  hasPersonalizationTokens,
+  normalizeHexColor,
+  normalizePushTab,
+  renderPersonalizedText,
+  resolveSoundConfig,
+  resolveTemplateVariables,
+  sanitizePushActions,
+  validatePushMediaUpload,
+} from './admin-push-helpers.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const HOST = '127.0.0.1';
@@ -184,12 +195,12 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, maxBytes = 3 * 1024 * 1024) {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
-    if (total > 2 * 1024 * 1024) throw new Error('Payload too large');
+    if (total > maxBytes) throw new Error('Payload too large');
     chunks.push(chunk);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
@@ -436,7 +447,7 @@ async function buildMergedUsers() {
       active_days: Number(v.active_days ?? 0),
       device_count: Number(v.device_count ?? 0),
       latest_session: session,
-      city: session.ip_derived_city || session.geo_city || v.geo_city || null,
+      city: session.ip_derived_city || session.geo_city || v.geo_city || prof.city || null,
       region: session.ip_derived_region_state || session.geo_region || v.geo_region || null,
       country: session.ip_derived_country || session.geo_country || v.geo_country || null,
       device_model: session.ua_ch_model || session.extra?.native_device?.model || null,
@@ -580,6 +591,57 @@ async function handleApi(req, res, pathname, urlObj) {
     const localLogs = readLocalPushLogs();
     return sendJson(res, 200, {
       logs: dbLogs.length > 0 ? dbLogs : localLogs,
+    });
+  }
+
+  if (pathname === '/api/admin/push/upload-media' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readJsonBody(req, 3 * 1024 * 1024);
+    } catch (err) {
+      return sendJson(res, 413, { error: err?.message || 'Payload too large' });
+    }
+    const validation = validatePushMediaUpload(body);
+    if (!validation.ok) {
+      return sendJson(res, validation.status || 400, { error: validation.error });
+    }
+    if (!supabaseAdmin) {
+      return sendJson(res, 503, { error: 'SUPABASE_SERVICE_KEY is required to host push media.' });
+    }
+
+    const bucketName = 'push-media';
+    const { data: bucketInfo, error: bucketCheckErr } = await supabaseAdmin.storage.getBucket(bucketName);
+    if (bucketCheckErr || !bucketInfo) {
+      const { error: createErr } = await supabaseAdmin.storage.createBucket(bucketName, {
+        public: true,
+        fileSizeLimit: 1024 * 1024,
+        allowedMimeTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
+      });
+      if (createErr && !/already exists/i.test(String(createErr.message || ''))) {
+        return sendJson(res, 500, { error: `Failed to initialize push-media bucket: ${createErr.message}` });
+      }
+    }
+
+    const objectPath = `posters/${Date.now()}-${randomBytes(4).toString('hex')}.${validation.ext}`;
+    const { error: uploadErr } = await supabaseAdmin.storage
+      .from(bucketName)
+      .upload(objectPath, validation.buffer, {
+        contentType: validation.mimeType,
+        upsert: false,
+        cacheControl: '3600',
+      });
+    if (uploadErr) {
+      return sendJson(res, 500, { error: `Upload failed: ${uploadErr.message}` });
+    }
+
+    const { data: pub } = supabaseAdmin.storage.from(bucketName).getPublicUrl(objectPath);
+    return sendJson(res, 200, {
+      ok: true,
+      url: pub?.publicUrl || '',
+      isGif: validation.isGif,
+      sizeBytes: validation.sizeBytes,
+      mimeType: validation.mimeType,
+      path: objectPath,
     });
   }
 
@@ -784,23 +846,14 @@ async function handleApi(req, res, pathname, urlObj) {
     const title = String(body.title || '').trim();
     const messageBody = String(body.body || '').trim();
     const target = String(body.target || 'all');
-    const soundStyleRaw = String(body.soundStyle || 'order').trim().toLowerCase();
-    const soundStyle = ['order', 'deal', 'default'].includes(soundStyleRaw) ? soundStyleRaw : 'order';
-    const channelId =
-      soundStyle === 'deal'
-        ? 'dukaan_deals_v3'
-        : soundStyle === 'default'
-          ? 'dukaan_general_v3'
-          : 'dukaan_orders_v3';
-    const androidSound =
-      soundStyle === 'deal'
-        ? 'dukaan_deal_alert'
-        : soundStyle === 'default'
-          ? 'default'
-          : 'dukaan_order_chime';
-
-    const rawColor = String(body.color || '#E6E6FA').trim();
-    const accentColor = /^#[0-9a-fA-F]{6}$/.test(rawColor) ? rawColor.toUpperCase() : '#E6E6FA';
+    const soundCfg = resolveSoundConfig(body.soundStyle);
+    const accentColor = normalizeHexColor(body.color, '#F59E0B');
+    const subText = String(body.subText || '').trim().slice(0, 32);
+    const targetTab = normalizePushTab(body.targetTab || body.tab || 'orders', 'orders');
+    const actions = sanitizePushActions(body.actions, targetTab);
+    const deliveryMode =
+      String(body.deliveryMode || 'rich').trim().toLowerCase() === 'max_wake' ? 'max_wake' : 'rich';
+    const explicitIsGif = Boolean(body.isGif);
 
     const rawImageUrl = String(body.imageUrl || '').trim();
     let imageUrl = '';
@@ -841,7 +894,7 @@ async function handleApi(req, res, pathname, urlObj) {
       for (const t of u.push_tokens) {
         if (t.token && !seenTokens.has(t.token)) {
           seenTokens.add(t.token);
-          tokenEntries.push({ token: t.token, userId: u.user_id, storeName: u.store_name });
+          tokenEntries.push({ token: t.token, userId: u.user_id, storeName: u.store_name, user: u });
         }
       }
     }
@@ -860,63 +913,100 @@ async function handleApi(req, res, pathname, urlObj) {
     let failedCount = 0;
     const details = [];
     const staleTokens = [];
+    const isPersonalized = hasPersonalizationTokens(title) || hasPersonalizationTokens(messageBody);
+    const baseOpts = {
+      deliveryMode,
+      soundStyle: soundCfg.soundStyle,
+      color: accentColor,
+      subText,
+      imageUrl,
+      isGif: explicitIsGif,
+      targetTab,
+      actions,
+      extraData: body.data && typeof body.data === 'object' ? body.data : null,
+    };
 
-    for (let i = 0; i < tokenEntries.length; i += 500) {
-      const chunk = tokenEntries.slice(i, i + 500);
-      const response = await firebaseMessaging.sendEachForMulticast({
-        tokens: chunk.map((c) => c.token),
-        notification: {
-          title,
-          body: messageBody,
-          ...(imageUrl ? { imageUrl } : {}),
-        },
-        android: {
-          priority: 'high',
-          notification: {
-            channelId,
-            icon: 'ic_stat_dukaan',
-            color: accentColor,
-            sound: androidSound,
-            defaultVibrateTimings: true,
-            visibility: 'public',
-            notificationPriority: 'PRIORITY_MAX',
-            ...(imageUrl ? { imageUrl } : {}),
-          },
-        },
-        data: {
-          type: 'admin_push',
-          title,
-          body: messageBody,
-          channelId,
-          soundStyle,
-          color: accentColor,
-          ...(imageUrl ? { imageUrl } : {}),
-          ...(body.data && typeof body.data === 'object' ? body.data : {}),
-        },
-      });
+    if (isPersonalized) {
+      for (let i = 0; i < tokenEntries.length; i += 20) {
+        const batch = tokenEntries.slice(i, i + 20);
+        const results = await Promise.allSettled(
+          batch.map((entry) => {
+            const vars = resolveTemplateVariables(entry.user);
+            const personalTitle = renderPersonalizedText(title, vars);
+            const personalBody = renderPersonalizedText(messageBody, vars);
+            const payload = buildAdminFcmPayload({
+              ...baseOpts,
+              token: entry.token,
+              title: personalTitle,
+              body: personalBody,
+            });
+            return firebaseMessaging.send(payload);
+          })
+        );
 
-      response.responses.forEach((resp, idx) => {
-        const entry = chunk[idx];
-        if (resp.success) {
-          sentCount += 1;
-          details.push({ userId: entry.userId, storeName: entry.storeName, ok: true, messageId: resp.messageId });
-        } else {
-          failedCount += 1;
-          const code = resp.error?.code || 'unknown';
-          if (
-            code === 'messaging/registration-token-not-registered' ||
-            code === 'messaging/invalid-registration-token'
-          ) {
-            staleTokens.push(entry.token);
+        results.forEach((resItem, idx) => {
+          const entry = batch[idx];
+          if (resItem.status === 'fulfilled') {
+            sentCount += 1;
+            details.push({
+              userId: entry.userId,
+              storeName: entry.storeName,
+              ok: true,
+              messageId: resItem.value,
+            });
+          } else {
+            failedCount += 1;
+            const err = resItem.reason;
+            const code = err?.code || 'unknown';
+            if (
+              code === 'messaging/registration-token-not-registered' ||
+              code === 'messaging/invalid-registration-token'
+            ) {
+              staleTokens.push(entry.token);
+            }
+            details.push({
+              userId: entry.userId,
+              storeName: entry.storeName,
+              ok: false,
+              error: err?.message || code,
+            });
           }
-          details.push({
-            userId: entry.userId,
-            storeName: entry.storeName,
-            ok: false,
-            error: resp.error?.message || code,
-          });
-        }
-      });
+        });
+      }
+    } else {
+      for (let i = 0; i < tokenEntries.length; i += 500) {
+        const chunk = tokenEntries.slice(i, i + 500);
+        const multicastPayload = buildAdminFcmPayload({
+          ...baseOpts,
+          tokens: chunk.map((c) => c.token),
+          title,
+          body: messageBody,
+        });
+        const response = await firebaseMessaging.sendEachForMulticast(multicastPayload);
+
+        response.responses.forEach((resp, idx) => {
+          const entry = chunk[idx];
+          if (resp.success) {
+            sentCount += 1;
+            details.push({ userId: entry.userId, storeName: entry.storeName, ok: true, messageId: resp.messageId });
+          } else {
+            failedCount += 1;
+            const code = resp.error?.code || 'unknown';
+            if (
+              code === 'messaging/registration-token-not-registered' ||
+              code === 'messaging/invalid-registration-token'
+            ) {
+              staleTokens.push(entry.token);
+            }
+            details.push({
+              userId: entry.userId,
+              storeName: entry.storeName,
+              ok: false,
+              error: resp.error?.message || code,
+            });
+          }
+        });
+      }
     }
 
     if (staleTokens.length > 0) {
@@ -934,6 +1024,11 @@ async function handleApi(req, res, pathname, urlObj) {
       id: `local-${Date.now()}`,
       title,
       body: messageBody,
+      sub_text: subText || null,
+      delivery_mode: deliveryMode,
+      personalized: isPersonalized,
+      target_tab: targetTab,
+      image_url: imageUrl || null,
       target_scope: target === 'language' ? `language:${body.language}` : target,
       target_count: tokenEntries.length,
       success_count: sentCount,
@@ -959,6 +1054,8 @@ async function handleApi(req, res, pathname, urlObj) {
       targeted: tokenEntries.length,
       sent: sentCount,
       failed: failedCount,
+      personalized: isPersonalized,
+      deliveryMode,
       cleanedInvalidTokens: staleTokens.length,
       details,
     });

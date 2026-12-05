@@ -169,34 +169,69 @@
     .shop-actions { display: flex; align-items: center; gap: 8px; }
 
     /* Push studio */
-    .split-grid { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 18px; }
-    @media (max-width: 900px) { .split-grid { grid-template-columns: 1fr; } }
+    .split-grid { display: grid; grid-template-columns: 1.22fr 0.78fr; gap: 18px; align-items: start; }
+    @media (max-width: 960px) { .split-grid { grid-template-columns: 1fr; } }
     .field { margin-bottom: 14px; }
-    .field label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+    .field label { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
     .input, .select, .textarea {
       width: 100%; background: #09090b; border: 1px solid var(--border);
       color: var(--text); border-radius: 12px; padding: 10px 12px; font-size: 13px; outline: none;
     }
-    .textarea { min-height: 92px; resize: vertical; }
+    .textarea { min-height: 84px; resize: vertical; }
     .input:focus, .select:focus, .textarea:focus { border-color: rgba(255, 255, 255, 0.35); }
+    .var-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+    .var-chip {
+      padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      background: rgba(230, 230, 250, 0.08); border: 1px solid rgba(230, 230, 250, 0.22);
+      color: var(--lavender); cursor: pointer;
+    }
+    .var-chip:hover { background: rgba(230, 230, 250, 0.16); }
+    .studio-subcard {
+      background: #0b0b0e; border: 1px solid var(--border);
+      border-radius: 14px; padding: 12px; margin-bottom: 14px;
+    }
+    .drop-zone {
+      border: 1.5px dashed var(--border-strong); border-radius: 12px;
+      padding: 16px; text-align: center; cursor: pointer; background: #09090b;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .drop-zone:hover, .drop-zone.drag { border-color: var(--lavender); background: rgba(230, 230, 250, 0.05); }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 560px) { .grid-2 { grid-template-columns: 1fr; } }
 
-    /* Android Lock Screen Preview */
+    /* Dual Android Lock Screen Preview */
     .phone-preview {
       background: linear-gradient(180deg, #16161b 0%, #09090b 100%);
       border: 1px solid var(--border-strong);
-      border-radius: 26px; padding: 20px 16px;
+      border-radius: 26px; padding: 18px 15px;
     }
-    .phone-time { text-align: center; font-size: 36px; font-weight: 700; letter-spacing: -0.03em; margin: 12px 0 4px; }
-    .phone-date { text-align: center; font-size: 12px; color: var(--muted); margin-bottom: 22px; }
+    .phone-time { text-align: center; font-size: 32px; font-weight: 700; letter-spacing: -0.03em; margin: 8px 0 2px; }
+    .phone-date { text-align: center; font-size: 11px; color: var(--muted); margin-bottom: 16px; }
+    .preview-label { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--soft); margin: 10px 0 6px; }
     .notif-card {
-      background: rgba(34, 34, 40, 0.96);
+      background: rgba(34, 34, 42, 0.96);
       border: 1px solid rgba(255, 255, 255, 0.12);
-      border-radius: 16px; padding: 14px;
+      border-radius: 16px; padding: 12px 14px;
     }
-    .notif-head { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); margin-bottom: 6px; }
-    .notif-app-dot { width: 16px; height: 16px; border-radius: 5px; background: var(--lavender); color: #000; font-weight: 800; font-size: 10px; display: grid; place-items: center; }
-    .notif-title { font-size: 14px; font-weight: 700; margin-bottom: 3px; }
-    .notif-body { font-size: 13px; color: #d1d5db; line-height: 1.4; }
+    .notif-card.collapsed { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .notif-head { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--muted); margin-bottom: 5px; flex-wrap: wrap; }
+    .notif-app-dot { width: 16px; height: 16px; border-radius: 5px; background: #F59E0B; color: #000; font-weight: 800; font-size: 10px; display: grid; place-items: center; flex-shrink: 0; }
+    .notif-title { font-size: 14px; font-weight: 700; margin-bottom: 3px; color: #fff; }
+    .notif-body { font-size: 12.5px; color: #d1d5db; line-height: 1.42; white-space: pre-line; }
+    .notif-thumb { width: 42px; height: 42px; border-radius: 9px; object-fit: cover; flex-shrink: 0; border: 1px solid rgba(255,255,255,0.14); }
+    .notif-actions-row {
+      display: flex; gap: 10px; margin-top: 10px; padding-top: 9px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .notif-action-btn {
+      font-size: 12px; font-weight: 700; padding: 4px 8px; border-radius: 8px;
+      background: rgba(255, 255, 255, 0.06);
+    }
+    .poster-canvas-wrap {
+      border-radius: 12px; overflow: hidden; border: 1px solid var(--border-strong);
+      background: #050507; margin-top: 10px;
+    }
+    .poster-canvas-wrap canvas { width: 100%; height: auto; display: block; }
 
     /* Slide-over */
     .backdrop {
@@ -320,15 +355,18 @@
     <section id="tab-push" style="display:none;">
       <div class="split-grid">
         <div class="card">
-          <h3 style="margin:0 0 4px;">Send Notification to Shop Owners</h3>
-          <p style="margin:0 0 16px;font-size:13px;color:var(--muted);">Reaches phones even when the screen is off or the app is closed.</p>
+          <h3 style="margin:0 0 4px;">Dukaan Push Studio</h3>
+          <p style="margin:0 0 16px;font-size:13px;color:var(--muted);">Craft personalized, rich lock-screen cards with auto-generated posters or animated GIFs.</p>
 
           <div class="field">
-            <label>1. Quick Templates</label>
+            <label>1. 1-Click High-CTR Presets</label>
             <div class="filter-row">
-              <button class="filter-pill" type="button" onclick="applyPreset('Festival Deal 🎉', 'Special festival offer! Turn on AI Orders today to double your neighbourhood WhatsApp &amp; chat orders.')">Festival Deal</button>
-              <button class="filter-pill" type="button" onclick="applyPreset('New Dukaan Feature ✨', 'Update ready: faster WhatsApp bill scanning and instant voice/photo orders are now live.')">New Feature</button>
-              <button class="filter-pill" type="button" onclick="applyPreset('Orders Waiting 🛎️', 'Check your Dukaan app — keep your catalog updated so nearby customers can order today.')">Order Reminder</button>
+              <button class="filter-pill" type="button" onclick="applyStudioPreset('curiosity')">👀 Curiosity Hook</button>
+              <button class="filter-pill" type="button" onclick="applyStudioPreset('rush')">⚡ Weekend Rush</button>
+              <button class="filter-pill" type="button" onclick="applyStudioPreset('feature')">🚀 Feature Drop</button>
+              <button class="filter-pill" type="button" onclick="applyStudioPreset('vip')">🎁 VIP Partner</button>
+              <button class="filter-pill" type="button" onclick="applyStudioPreset('stock')">📦 Stock Reminder</button>
+              <button class="filter-pill" type="button" onclick="applyStudioPreset('blank')">✏️ Custom Blank</button>
             </div>
           </div>
 
@@ -362,55 +400,196 @@
           </div>
 
           <div class="field">
-            <label>3. Title</label>
-            <input id="pushTitle" class="input" type="text" placeholder="e.g. Weekend Mega Offer" oninput="updatePreview()" />
-          </div>
-          <div class="field">
-            <label>Message</label>
-            <textarea id="pushBody" class="textarea" placeholder="Write a short friendly message for shopkeepers…" oninput="updatePreview()"></textarea>
-          </div>
-          <div class="field">
-            <label>4. Sound Style</label>
-            <select id="pushSoundStyle" class="select" onchange="updatePreview()">
-              <option value="order">Order Chime (Loud &amp; Crisp)</option>
-              <option value="deal">Deal Alert (Warm Promo Chime)</option>
-              <option value="default">System Default Notification Sound</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>5. Accent Color</label>
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <button type="button" class="filter-pill color-swatch active" data-color="#E6E6FA" onclick="setPushColor('#E6E6FA', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#E6E6FA;"></span>Lavender</button>
-              <button type="button" class="filter-pill color-swatch" data-color="#22C55E" onclick="setPushColor('#22C55E', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#22C55E;"></span>Emerald</button>
-              <button type="button" class="filter-pill color-swatch" data-color="#F59E0B" onclick="setPushColor('#F59E0B', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#F59E0B;"></span>Amber</button>
-              <button type="button" class="filter-pill color-swatch" data-color="#3B82F6" onclick="setPushColor('#3B82F6', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#3B82F6;"></span>Blue</button>
-              <button type="button" class="filter-pill color-swatch" data-color="#EF4444" onclick="setPushColor('#EF4444', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#EF4444;"></span>Coral</button>
-              <input id="pushColorInput" type="color" value="#E6E6FA" oninput="setPushColor(this.value)" style="width:38px;height:32px;border-radius:8px;border:1px solid var(--border);background:transparent;cursor:pointer;" title="Custom accent color" />
+            <label>3. Title <span id="pushPersonalizedBadge" style="font-size:11px;color:var(--green);font-weight:500;"></span></label>
+            <input id="pushTitle" class="input" type="text" placeholder="e.g. {{owner_name}}, something changed in your store today 👀" oninput="onPushTextChange()" />
+            <div class="var-chips">
+              <button type="button" class="var-chip" onclick="insertToken('pushTitle', '{{owner_name}}', onPushTextChange)">+ Owner Name</button>
+              <button type="button" class="var-chip" onclick="insertToken('pushTitle', '{{shop_name}}', onPushTextChange)">+ Shop Name</button>
+              <button type="button" class="var-chip" onclick="insertToken('pushTitle', '{{city}}', onPushTextChange)">+ City</button>
             </div>
           </div>
+
           <div class="field">
-            <label>6. Banner Image URL (Optional, https://)</label>
-            <input id="pushImageUrl" class="input" type="url" placeholder="https://example.com/offer-banner.jpg" oninput="updatePreview()" />
+            <label>Message Body</label>
+            <textarea id="pushBody" class="textarea" placeholder="Write crisp multi-line copy with optional {{owner_name}}, {{shop_name}}, {{city}}…" oninput="onPushTextChange()"></textarea>
+            <div class="var-chips">
+              <button type="button" class="var-chip" onclick="insertToken('pushBody', '{{owner_name}}', onPushTextChange)">+ Owner Name</button>
+              <button type="button" class="var-chip" onclick="insertToken('pushBody', '{{shop_name}}', onPushTextChange)">+ Shop Name</button>
+              <button type="button" class="var-chip" onclick="insertToken('pushBody', '{{city}}', onPushTextChange)">+ City</button>
+            </div>
           </div>
 
-          <button id="sendPushBtn" class="btn primary" style="width:100%;" onclick="sendBroadcastPush()">Send Notification Now</button>
+          <div class="studio-subcard">
+            <div class="field" style="margin-bottom:10px;">
+              <label>4. Banner Mode</label>
+              <div class="filter-row">
+                <button type="button" class="filter-pill banner-mode-btn active" data-bmode="poster" onclick="setBannerMode('poster')">🎨 Auto Poster Card</button>
+                <button type="button" class="filter-pill banner-mode-btn" data-bmode="upload" onclick="setBannerMode('upload')">🖼️ Upload Photo / GIF</button>
+                <button type="button" class="filter-pill banner-mode-btn" data-bmode="none" onclick="setBannerMode('none')">📝 No Banner (Clean Text)</button>
+              </div>
+            </div>
+
+            <div id="bannerPosterPanel">
+              <div class="field" style="margin-bottom:10px;">
+                <label>Poster Theme</label>
+                <div class="filter-row">
+                  <button type="button" class="filter-pill poster-theme-btn active" data-ptheme="obsidian_gold" onclick="setPosterTheme('obsidian_gold', this)">Obsidian Gold</button>
+                  <button type="button" class="filter-pill poster-theme-btn" data-ptheme="emerald_cash" onclick="setPosterTheme('emerald_cash', this)">Emerald Cash</button>
+                  <button type="button" class="filter-pill poster-theme-btn" data-ptheme="festive_crimson" onclick="setPosterTheme('festive_crimson', this)">Festive Crimson</button>
+                  <button type="button" class="filter-pill poster-theme-btn" data-ptheme="electric_indigo" onclick="setPosterTheme('electric_indigo', this)">Electric Indigo</button>
+                </div>
+              </div>
+              <div class="grid-2">
+                <div class="field" style="margin-bottom:8px;">
+                  <label>Top Pill Badge</label>
+                  <input id="posterBadgeInput" class="input" type="text" value="EXCLUSIVE" maxlength="24" oninput="renderStudioPoster()" />
+                </div>
+                <div class="field" style="margin-bottom:8px;">
+                  <label>Highlight Stat / Offer Chip</label>
+                  <input id="posterChipInput" class="input" type="text" value="0% FEE" maxlength="20" oninput="renderStudioPoster()" />
+                </div>
+              </div>
+              <div class="field" style="margin-bottom:8px;">
+                <label>Poster Headline (leave blank to sync Title)</label>
+                <input id="posterHeadlineInput" class="input" type="text" placeholder="Optional bold poster headline…" oninput="renderStudioPoster()" />
+              </div>
+              <div class="poster-canvas-wrap">
+                <canvas id="posterCanvas" width="1024" height="512"></canvas>
+              </div>
+            </div>
+
+            <div id="bannerUploadPanel" style="display:none;">
+              <div id="pushDropZone" class="drop-zone" onclick="document.getElementById('pushMediaFile').click()" ondragover="event.preventDefault();this.classList.add('drag');" ondragleave="this.classList.remove('drag');" ondrop="handlePushFileDrop(event)">
+                <div style="font-size:13px;font-weight:700;">Drop PNG, JPG, WebP (&le; 1 MB) or GIF (&le; 500 KB)</div>
+                <div style="font-size:11px;color:var(--muted);margin-top:4px;">Or click to pick a file from your Mac</div>
+                <input id="pushMediaFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif" style="display:none;" onchange="handlePushFileInput(this.files[0])" />
+              </div>
+              <div id="pushUploadStatus" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
+              <div class="field" style="margin-top:10px;margin-bottom:0;">
+                <label>Or Paste Direct https:// Image / GIF URL</label>
+                <input id="pushImageUrl" class="input" type="url" placeholder="https://example.com/offer-banner.jpg" oninput="updatePreview()" />
+              </div>
+            </div>
+          </div>
+
+          <div class="studio-subcard">
+            <div class="grid-2">
+              <div class="field">
+                <label>5. Open Screen on Tap</label>
+                <select id="pushTargetTab" class="select" onchange="updatePreview()">
+                  <option value="orders">Orders</option>
+                  <option value="dashboard">Dashboard</option>
+                  <option value="catalog">Catalog</option>
+                  <option value="sales">Sales</option>
+                  <option value="insights">Insights</option>
+                  <option value="settings">Settings</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Sub-text Badge</label>
+                <input id="pushSubText" class="input" type="text" placeholder="e.g. VIP Update, Flash Alert, Tip" maxlength="32" value="VIP Update" oninput="updatePreview()" />
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <label>Action Button 1 (Primary CTA)</label>
+                <div style="display:flex;gap:6px;">
+                  <input id="pushAct1Label" class="input" type="text" placeholder="e.g. Open Now" value="Check Orders" maxlength="28" oninput="updatePreview()" />
+                  <select id="pushAct1Tab" class="select" style="max-width:128px;" onchange="updatePreview()">
+                    <option value="orders">Orders</option>
+                    <option value="dashboard">Dashboard</option>
+                    <option value="catalog">Catalog</option>
+                    <option value="sales">Sales</option>
+                    <option value="insights">Insights</option>
+                    <option value="settings">Settings</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field">
+                <label>Action Button 2 (Optional)</label>
+                <div style="display:flex;gap:6px;">
+                  <input id="pushAct2Label" class="input" type="text" placeholder="e.g. Later" value="View Insights" maxlength="28" oninput="updatePreview()" />
+                  <select id="pushAct2Tab" class="select" style="max-width:128px;" onchange="updatePreview()">
+                    <option value="dismiss">Dismiss</option>
+                    <option value="orders">Orders</option>
+                    <option value="dashboard">Dashboard</option>
+                    <option value="catalog">Catalog</option>
+                    <option value="sales">Sales</option>
+                    <option value="insights" selected>Insights</option>
+                    <option value="settings">Settings</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <label>6. Sound Style</label>
+                <select id="pushSoundStyle" class="select" onchange="updatePreview()">
+                  <option value="order">Order Chime (Loud &amp; Crisp)</option>
+                  <option value="deal">Deal Alert (Warm Promo Chime)</option>
+                  <option value="vip">VIP Sparkle (Bright Chime)</option>
+                  <option value="default">Default (System Sound)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Delivery Mode</label>
+                <select id="pushDeliveryMode" class="select" onchange="updatePreview()">
+                  <option value="rich">Rich Interactive (Default)</option>
+                  <option value="max_wake">Max Wake (Battery-Saver / MIUI Safe)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field" style="margin-bottom:0;">
+              <label>Accent Color</label>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="filter-pill color-swatch active" data-color="#F59E0B" onclick="setPushColor('#F59E0B', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#F59E0B;"></span>Gold</button>
+                <button type="button" class="filter-pill color-swatch" data-color="#10B981" onclick="setPushColor('#10B981', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#10B981;"></span>Emerald</button>
+                <button type="button" class="filter-pill color-swatch" data-color="#EF4444" onclick="setPushColor('#EF4444', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#EF4444;"></span>Crimson</button>
+                <button type="button" class="filter-pill color-swatch" data-color="#6366F1" onclick="setPushColor('#6366F1', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#6366F1;"></span>Indigo</button>
+                <button type="button" class="filter-pill color-swatch" data-color="#000000" onclick="setPushColor('#000000', this)" style="display:inline-flex;align-items:center;gap:6px;"><span style="width:12px;height:12px;border-radius:50%;background:#000000;border:1px solid #555;"></span>Obsidian</button>
+                <input id="pushColorInput" type="color" value="#F59E0B" oninput="setPushColor(this.value)" style="width:38px;height:32px;border-radius:8px;border:1px solid var(--border);background:transparent;cursor:pointer;" title="Custom accent color" />
+              </div>
+            </div>
+          </div>
+
+          <button id="sendPushBtn" class="btn primary" style="width:100%;" onclick="sendBroadcastPush()">Send Rich Notification Now</button>
           <div id="pushResultBox" style="margin-top:12px;font-size:13px;color:var(--muted);"></div>
         </div>
 
         <div style="display:flex;flex-direction:column;gap:16px;">
           <div class="phone-preview">
-            <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:var(--soft);text-align:center;">Android Lock-Screen Preview</div>
+            <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:var(--soft);text-align:center;">Dual Live Android Preview</div>
             <div class="phone-time">12:45</div>
             <div class="phone-date">Saturday, Dec 5</div>
-            <div class="notif-card" id="previewNotifCard" style="border-left:3px solid #E6E6FA;">
+
+            <div class="preview-label">Collapsed Lock Screen</div>
+            <div class="notif-card collapsed" id="previewCollapsedCard" style="border-left:3px solid #F59E0B;">
+              <div style="min-width:0;flex:1;">
+                <div class="notif-head">
+                  <span class="notif-app-dot" id="previewCollapsedDot">D</span>
+                  <span id="previewCollapsedMeta">Dukaan · VIP Update · now</span>
+                </div>
+                <div class="notif-title" id="previewCollapsedTitle" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Your notification title</div>
+                <div class="notif-body" id="previewCollapsedBody" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Collapsed preview text</div>
+              </div>
+              <img id="previewCollapsedThumb" class="notif-thumb" alt="Thumb" style="display:none;" />
+            </div>
+
+            <div class="preview-label">Expanded Rich Card</div>
+            <div class="notif-card" id="previewNotifCard" style="border-left:3px solid #F59E0B;">
               <div class="notif-head">
-                <span class="notif-app-dot" id="previewAppDot" style="background:#E6E6FA;color:#000;">D</span>
-                <span id="previewMetaLabel" style="color:#E6E6FA;">Dukaan · now · Order Chime</span>
+                <span class="notif-app-dot" id="previewAppDot" style="background:#F59E0B;color:#000;">D</span>
+                <span id="previewMetaLabel" style="color:#F59E0B;">Dukaan · VIP Update · Order Chime</span>
               </div>
               <div class="notif-title" id="previewTitle">Your notification title</div>
               <div class="notif-body" id="previewBody">Your message preview will appear right here as the shopkeeper sees it.</div>
-              <img id="previewHeroImg" alt="Banner preview" style="display:none;width:100%;max-height:140px;object-fit:cover;border-radius:10px;margin-top:10px;border:1px solid rgba(255,255,255,0.12);" />
+              <img id="previewHeroImg" alt="Banner preview" style="display:none;width:100%;max-height:240px;object-fit:contain;background:#050507;border-radius:10px;margin-top:10px;border:1px solid rgba(255,255,255,0.12);" />
+              <div id="previewActionsRow" class="notif-actions-row"></div>
             </div>
+            <div id="previewSampleNote" style="font-size:11px;color:var(--soft);margin-top:10px;text-align:center;"></div>
           </div>
 
           <div class="card">
@@ -600,6 +779,7 @@
           .join('');
 
         renderShops();
+        onPushTextChange();
       } catch (err) {
         banner.style.display = 'flex';
         banner.className = 'banner red';
@@ -752,15 +932,93 @@
           </div>
         `;
       } else if (state.drawerTab === 'push') {
+        const uSummary = state.users.find((u) => u.user_id === state.selectedUserId) || {};
         body.innerHTML = `
-          <div class="card" style="margin-bottom:14px;">
-            <div style="font-size:13px;color:var(--muted);">Registered Phones: <strong style="color:#fff;">${(d.pushTokens || []).length}</strong></div>
+          <div class="card" style="margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+            <div style="font-size:13px;color:var(--muted);">Registered Phones: <strong style="color:#fff;">${(d.pushTokens || []).length}</strong> · Shop: <strong style="color:#fff;">${esc(uSummary.store_name || 'your store')}</strong></div>
+            <button type="button" class="btn sm" onclick="openFullStudioForShop()">Open in Full Push Studio</button>
           </div>
-          <div class="field"><label>Notification Title</label><input id="uPushTitle" class="input" placeholder="e.g. Quick reminder from Dukaan" /></div>
-          <div class="field"><label>Message</label><textarea id="uPushBody" class="textarea" placeholder="Write a message directly to this shop owner…"></textarea></div>
-          <button class="btn primary" style="width:100%;" onclick="sendSinglePush()">Send Push to This Phone</button>
+          <div class="field">
+            <label>1-Click Presets</label>
+            <div class="filter-row">
+              <button class="filter-pill" type="button" onclick="applySinglePreset('curiosity')">👀 Curiosity</button>
+              <button class="filter-pill" type="button" onclick="applySinglePreset('rush')">⚡ Evening Rush</button>
+              <button class="filter-pill" type="button" onclick="applySinglePreset('vip')">🎁 VIP Reward</button>
+              <button class="filter-pill" type="button" onclick="applySinglePreset('stock')">📦 Stock Alert</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Title</label>
+            <input id="uPushTitle" class="input" placeholder="e.g. {{owner_name}}, quick update for {{shop_name}} 👀" oninput="updateSinglePushPreview()" />
+            <div class="var-chips">
+              <button type="button" class="var-chip" onclick="insertToken('uPushTitle', '{{owner_name}}', updateSinglePushPreview)">+ Owner Name</button>
+              <button type="button" class="var-chip" onclick="insertToken('uPushTitle', '{{shop_name}}', updateSinglePushPreview)">+ Shop Name</button>
+              <button type="button" class="var-chip" onclick="insertToken('uPushTitle', '{{city}}', updateSinglePushPreview)">+ City</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Message</label>
+            <textarea id="uPushBody" class="textarea" placeholder="Write a rich personal message…" oninput="updateSinglePushPreview()"></textarea>
+            <div class="var-chips">
+              <button type="button" class="var-chip" onclick="insertToken('uPushBody', '{{owner_name}}', updateSinglePushPreview)">+ Owner Name</button>
+              <button type="button" class="var-chip" onclick="insertToken('uPushBody', '{{shop_name}}', updateSinglePushPreview)">+ Shop Name</button>
+              <button type="button" class="var-chip" onclick="insertToken('uPushBody', '{{city}}', updateSinglePushPreview)">+ City</button>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label>Open Screen on Tap</label>
+              <select id="uPushTargetTab" class="select" onchange="updateSinglePushPreview()">
+                <option value="orders">Orders</option>
+                <option value="dashboard">Dashboard</option>
+                <option value="catalog">Catalog</option>
+                <option value="sales">Sales</option>
+                <option value="insights">Insights</option>
+                <option value="settings">Settings</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Sound &amp; Delivery</label>
+              <select id="uPushSoundStyle" class="select">
+                <option value="order">Order Chime</option>
+                <option value="deal">Deal Alert</option>
+                <option value="vip">VIP Sparkle</option>
+                <option value="default">Default Sound</option>
+              </select>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label>Action Button 1</label>
+              <input id="uPushAct1Label" class="input" value="Open Now" maxlength="28" oninput="updateSinglePushPreview()" />
+            </div>
+            <div class="field">
+              <label>Sub-text &amp; Delivery Mode</label>
+              <select id="uPushDeliveryMode" class="select">
+                <option value="rich">Rich Interactive (Default)</option>
+                <option value="max_wake">Max Wake (Battery-Saver)</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label>Banner Image / GIF (Optional Upload or URL)</label>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input id="uPushImageUrl" class="input" type="url" placeholder="https://… or upload photo/GIF" oninput="updateSinglePushPreview()" />
+              <button type="button" class="btn sm" onclick="document.getElementById('uPushMediaFile').click()">Upload</button>
+              <input id="uPushMediaFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif" style="display:none;" onchange="handleSingleFileUpload(this.files[0])" />
+            </div>
+          </div>
+          <div id="uPushLivePreview" class="notif-card" style="border-left:3px solid #F59E0B;margin-bottom:14px;">
+            <div class="notif-head"><span class="notif-app-dot">D</span><span id="uPushPrevMeta">Dukaan · Direct Push · now</span></div>
+            <div class="notif-title" id="uPushPrevTitle">Preview title</div>
+            <div class="notif-body" id="uPushPrevBody">Live personalized preview for this shop will appear here.</div>
+            <img id="uPushPrevImg" alt="" style="display:none;width:100%;max-height:120px;object-fit:cover;border-radius:10px;margin-top:8px;" />
+            <div class="notif-actions-row"><span class="notif-action-btn" id="uPushPrevAct" style="color:#F59E0B;">Open Now</span></div>
+          </div>
+          <button id="uSendPushBtn" class="btn primary" style="width:100%;" onclick="sendSinglePush()">Send Rich Push to This Phone</button>
           <div id="uPushStatus" style="margin-top:12px;font-size:13px;color:var(--muted);"></div>
         `;
+        updateSinglePushPreview();
       } else if (state.drawerTab === 'orders') {
         const orders = d.orders || [];
         if (orders.length === 0) {
@@ -878,25 +1136,139 @@
       showToast('Product updated');
     }
 
-    async function sendSinglePush() {
-      const title = document.getElementById('uPushTitle').value.trim();
-      const body = document.getElementById('uPushBody').value.trim();
-      const statusEl = document.getElementById('uPushStatus');
-      if (!title || !body) { showToast('Enter title and message'); return; }
-      statusEl.textContent = 'Sending…';
-      try {
-        const res = await api('/api/admin/push/send', {
-          method: 'POST',
-          body: JSON.stringify({ target: 'user', userId: state.selectedUserId, title, body }),
-        });
-        statusEl.innerHTML = `<span class="pill green">Sent: ${res.data.sent} / Targeted: ${res.data.targeted}</span>`;
-        showToast(`Delivered to ${res.data.sent} phone(s)`);
-      } catch (err) {
-        statusEl.innerHTML = `<span class="pill red">${esc(err.message)}</span>`;
-      }
+    const PUSH_PRESETS = {
+      curiosity: {
+        title: '{{owner_name}}, something changed in your store today 👀',
+        body: 'Check your new store insights and pending customer updates inside {{shop_name}}.',
+        badge: 'VIP UPDATE',
+        chip: 'LIVE NOW',
+        subText: 'VIP Update',
+        theme: 'obsidian_gold',
+        color: '#F59E0B',
+        sound: 'vip',
+        tab: 'insights',
+        act1Label: 'View Insights',
+        act1Tab: 'insights',
+        act2Label: 'Later',
+        act2Tab: 'dismiss',
+      },
+      rush: {
+        title: '{{shop_name}} — ready for the evening rush? ⚡',
+        body: 'Customers in {{city}} are browsing nearby stores right now. Keep your orders screen open!',
+        badge: 'WEEKEND RUSH',
+        chip: '2X ORDERS',
+        subText: 'Flash Alert',
+        theme: 'festive_crimson',
+        color: '#EF4444',
+        sound: 'order',
+        tab: 'orders',
+        act1Label: 'Check Orders',
+        act1Tab: 'orders',
+        act2Label: 'Update Stock',
+        act2Tab: 'catalog',
+      },
+      feature: {
+        title: 'Customers in {{city}} can now order in 10 seconds 🚀',
+        body: 'Turn on AI Orders in {{shop_name}} so neighbourhood WhatsApp buyers get instant replies.',
+        badge: 'NEW FEATURE',
+        chip: '10s ORDER',
+        subText: 'Feature Drop',
+        theme: 'electric_indigo',
+        color: '#6366F1',
+        sound: 'deal',
+        tab: 'dashboard',
+        act1Label: 'Open Now',
+        act1Tab: 'dashboard',
+        act2Label: 'Settings',
+        act2Tab: 'settings',
+      },
+      vip: {
+        title: 'Special surprise unlocked for {{shop_name}} 🎁',
+        body: 'Exclusive 0% fee partner boost is active for {{owner_name}}. Check today’s numbers!',
+        badge: 'EXCLUSIVE',
+        chip: '0% FEE',
+        subText: 'VIP Reward',
+        theme: 'emerald_cash',
+        color: '#10B981',
+        sound: 'vip',
+        tab: 'sales',
+        act1Label: 'View Sales',
+        act1Tab: 'sales',
+        act2Label: 'Open Orders',
+        act2Tab: 'orders',
+      },
+      stock: {
+        title: "Don't miss tonight's top-selling items 📦",
+        body: 'Restock fast movers in {{shop_name}} before evening orders peak in {{city}}.',
+        badge: 'STOCK ALERT',
+        chip: 'TOP SELLERS',
+        subText: 'Tip',
+        theme: 'obsidian_gold',
+        color: '#F59E0B',
+        sound: 'order',
+        tab: 'catalog',
+        act1Label: 'Update Stock',
+        act1Tab: 'catalog',
+        act2Label: 'Later',
+        act2Tab: 'dismiss',
+      },
+      blank: {
+        title: '',
+        body: '',
+        badge: 'DUKAAN ALERT',
+        chip: 'NEW',
+        subText: 'Update',
+        theme: 'obsidian_gold',
+        color: '#F59E0B',
+        sound: 'order',
+        tab: 'orders',
+        act1Label: 'Open Now',
+        act1Tab: 'orders',
+        act2Label: '',
+        act2Tab: 'dismiss',
+      },
+    };
+
+    const POSTER_THEMES = {
+      obsidian_gold: { bg1: '#09090D', bg2: '#1F1606', accent: '#F59E0B', pillBg: 'rgba(245, 158, 11, 0.18)', pillBorder: 'rgba(245, 158, 11, 0.55)' },
+      emerald_cash: { bg1: '#051610', bg2: '#0B2E20', accent: '#10B981', pillBg: 'rgba(16, 185, 129, 0.18)', pillBorder: 'rgba(16, 185, 129, 0.55)' },
+      festive_crimson: { bg1: '#18060B', bg2: '#3B0A17', accent: '#EF4444', pillBg: 'rgba(239, 68, 68, 0.2)', pillBorder: 'rgba(239, 68, 68, 0.6)' },
+      electric_indigo: { bg1: '#0B0C24', bg2: '#1D205A', accent: '#6366F1', pillBg: 'rgba(99, 102, 241, 0.22)', pillBorder: 'rgba(99, 102, 241, 0.6)' },
+    };
+
+    let selectedPushColor = '#F59E0B';
+    let studioBannerMode = 'poster';
+    let studioPosterTheme = 'obsidian_gold';
+    let studioPosterDataUrl = '';
+    let studioUploadedMedia = null;
+
+    function getSampleVars(forUserId = null) {
+      const targetUser = (forUserId ? state.users.find((u) => u.user_id === forUserId) : null) || state.users[0] || {};
+      const owner = (targetUser.owner_first_name || (targetUser.owner_name && targetUser.owner_name !== 'Store Owner' ? targetUser.owner_name : '') || 'Dishu').trim();
+      const shop = (targetUser.store_name && targetUser.store_name !== 'Unconfigured Store' ? targetUser.store_name : 'Apna Kirana').trim();
+      const city = (targetUser.city || 'Jaipur').trim();
+      return { owner_name: owner, shop_name: shop, city };
     }
 
-    let selectedPushColor = '#E6E6FA';
+    function applyPreviewTokens(text, vars) {
+      return String(text || '')
+        .replace(/\{\{\s*owner_name\s*\}\}/gi, vars.owner_name)
+        .replace(/\{\{\s*shop_name\s*\}\}/gi, vars.shop_name)
+        .replace(/\{\{\s*city\s*\}\}/gi, vars.city);
+    }
+
+    function insertToken(inputId, token, onChangeFn) {
+      const el = document.getElementById(inputId);
+      if (!el) return;
+      const start = el.selectionStart ?? el.value.length;
+      const end = el.selectionEnd ?? el.value.length;
+      const v = el.value;
+      el.value = v.slice(0, start) + token + v.slice(end);
+      el.focus();
+      const nextPos = start + token.length;
+      el.setSelectionRange(nextPos, nextPos);
+      if (typeof onChangeFn === 'function') onChangeFn();
+    }
 
     function setPushColor(hex, btnEl) {
       if (/^#[0-9a-fA-F]{6}$/.test(String(hex || ''))) {
@@ -905,22 +1277,414 @@
         if (picker) picker.value = selectedPushColor;
       }
       document.querySelectorAll('.color-swatch').forEach((b) => {
-        b.classList.toggle('active', b === btnEl);
+        if (btnEl) {
+          b.classList.toggle('active', b === btnEl);
+        } else {
+          b.classList.toggle('active', (b.dataset.color || '').toUpperCase() === selectedPushColor);
+        }
       });
       updatePreview();
     }
 
-    function applyPreset(title, body) {
-      document.getElementById('pushTitle').value = title;
-      document.getElementById('pushBody').value = body;
+    function setBannerMode(mode) {
+      studioBannerMode = mode;
+      document.querySelectorAll('.banner-mode-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.bmode === mode);
+      });
+      const posterPanel = document.getElementById('bannerPosterPanel');
+      const uploadPanel = document.getElementById('bannerUploadPanel');
+      if (posterPanel) posterPanel.style.display = mode === 'poster' ? '' : 'none';
+      if (uploadPanel) uploadPanel.style.display = mode === 'upload' ? '' : 'none';
+      if (mode === 'poster') renderStudioPoster();
+      else updatePreview();
+    }
+
+    function setPosterTheme(themeKey, btnEl) {
+      if (POSTER_THEMES[themeKey]) studioPosterTheme = themeKey;
+      document.querySelectorAll('.poster-theme-btn').forEach((b) => {
+        b.classList.toggle('active', btnEl ? b === btnEl : b.dataset.ptheme === studioPosterTheme);
+      });
+      renderStudioPoster();
+    }
+
+    function drawRoundRect(ctx, x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.lineTo(x + w - r, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+      ctx.lineTo(x + w, y + h - r);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+      ctx.lineTo(x + r, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+      ctx.closePath();
+    }
+
+    function wrapCanvasLines(ctx, text, maxWidth, maxLines = 2) {
+      const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+      const lines = [];
+      let cur = '';
+      for (const word of words) {
+        const next = cur ? `${cur} ${word}` : word;
+        if (ctx.measureText(next).width <= maxWidth) {
+          cur = next;
+        } else {
+          if (cur) lines.push(cur);
+          cur = word;
+          if (lines.length >= maxLines) break;
+        }
+      }
+      if (cur && lines.length < maxLines) lines.push(cur);
+      return lines;
+    }
+
+    function renderStudioPoster() {
+      const canvas = document.getElementById('posterCanvas');
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      const W = canvas.width;
+      const H = canvas.height;
+      const theme = POSTER_THEMES[studioPosterTheme] || POSTER_THEMES.obsidian_gold;
+      const vars = getSampleVars();
+
+      // Background gradient
+      const grad = ctx.createLinearGradient(0, 0, W, H);
+      grad.addColorStop(0, theme.bg1);
+      grad.addColorStop(1, theme.bg2);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, W, H);
+
+      // Ambient glow orb
+      const rad = ctx.createRadialGradient(W * 0.82, H * 0.25, 20, W * 0.82, H * 0.25, 360);
+      rad.addColorStop(0, theme.pillBg);
+      rad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = rad;
+      ctx.fillRect(0, 0, W, H);
+
+      // Subtle architectural grid lines
+      ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+      ctx.lineWidth = 1;
+      for (let gx = 64; gx < W; gx += 96) {
+        ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, H); ctx.stroke();
+      }
+      for (let gy = 64; gy < H; gy += 96) {
+        ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke();
+      }
+
+      // Outer hairline border
+      ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+      ctx.lineWidth = 2;
+      drawRoundRect(ctx, 18, 18, W - 36, H - 36, 28);
+      ctx.stroke();
+
+      // Dukaan mark (top right)
+      ctx.fillStyle = theme.accent;
+      drawRoundRect(ctx, W - 124, 52, 68, 68, 18);
+      ctx.fill();
+      ctx.fillStyle = '#000000';
+      ctx.font = '800 38px Inter, -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('D', W - 90, 88);
+
+      // Top pill badge
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      const badgeText = (document.getElementById('posterBadgeInput')?.value || 'EXCLUSIVE').trim().toUpperCase() || 'EXCLUSIVE';
+      ctx.font = '700 22px Inter, -apple-system, sans-serif';
+      const badgeW = Math.min(460, ctx.measureText(badgeText).width + 44);
+      ctx.fillStyle = theme.pillBg;
+      drawRoundRect(ctx, 58, 56, badgeW, 44, 22);
+      ctx.fill();
+      ctx.strokeStyle = theme.pillBorder;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = theme.accent;
+      ctx.fillText(badgeText, 80, 86);
+
+      // Bold headline
+      const rawHeadline =
+        (document.getElementById('posterHeadlineInput')?.value || '').trim() ||
+        (document.getElementById('pushTitle')?.value || '').trim() ||
+        'Your Dukaan store update awaits';
+      const cleanHeadline = applyPreviewTokens(rawHeadline, vars);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '800 50px Inter, -apple-system, sans-serif';
+      const lines = wrapCanvasLines(ctx, cleanHeadline, W - 180, 2);
+      lines.forEach((line, i) => {
+        ctx.fillText(line, 58, 194 + i * 64);
+      });
+
+      // Subcaption
+      const bodySample = applyPreviewTokens((document.getElementById('pushBody')?.value || '').trim(), vars);
+      if (bodySample) {
+        ctx.fillStyle = 'rgba(229, 231, 235, 0.82)';
+        ctx.font = '500 26px Inter, -apple-system, sans-serif';
+        const subLine = wrapCanvasLines(ctx, bodySample, W - 260, 1)[0] || '';
+        ctx.fillText(subLine, 58, 338);
+      }
+
+      // Bottom brand + stat chip
+      ctx.fillStyle = 'rgba(255,255,255,0.65)';
+      ctx.font = '600 22px Inter, -apple-system, sans-serif';
+      ctx.fillText('DUKAAN.AI · PARTNER UPDATE', 58, H - 56);
+
+      const chipText = (document.getElementById('posterChipInput')?.value || '').trim().toUpperCase();
+      if (chipText) {
+        ctx.font = '800 24px Inter, -apple-system, sans-serif';
+        const chipW = Math.min(340, ctx.measureText(chipText).width + 48);
+        const chipX = W - 58 - chipW;
+        ctx.fillStyle = theme.accent;
+        drawRoundRect(ctx, chipX, H - 94, chipW, 50, 14);
+        ctx.fill();
+        ctx.fillStyle = '#000000';
+        ctx.textAlign = 'center';
+        ctx.fillText(chipText, chipX + chipW / 2, H - 61);
+        ctx.textAlign = 'left';
+      }
+
+      studioPosterDataUrl = exportOptimizedCanvasDataUrl(canvas);
       updatePreview();
     }
 
+    function exportOptimizedCanvasDataUrl(canvas) {
+      let dataUrl = canvas.toDataURL('image/png');
+      const approxBytes = Math.ceil((dataUrl.length * 3) / 4);
+      if (approxBytes > 240 * 1024) {
+        const webpUrl = canvas.toDataURL('image/webp', 0.88);
+        if (webpUrl.startsWith('data:image/webp')) dataUrl = webpUrl;
+      }
+      return dataUrl;
+    }
+
+    async function readAndUploadMediaFile(file, statusElId, targetUrlInputId) {
+      const statusEl = document.getElementById(statusElId);
+      if (!file) return null;
+      const isGif = file.type === 'image/gif' || /\.gif$/i.test(file.name);
+      const maxBytes = isGif ? 500 * 1024 : 1024 * 1024;
+      if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) {
+        const msg = 'Use PNG, JPG, WebP, or GIF only.';
+        if (statusEl) statusEl.innerHTML = `<span class="pill red">${msg}</span>`;
+        showToast(msg);
+        return null;
+      }
+      if (file.size > maxBytes) {
+        const msg = `${isGif ? 'GIF must be ≤ 500 KB' : 'Image must be ≤ 1 MB'} (${Math.round(file.size / 1024)} KB)`;
+        if (statusEl) statusEl.innerHTML = `<span class="pill red">${msg}</span>`;
+        showToast(msg);
+        return null;
+      }
+
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read file'));
+        reader.readAsDataURL(file);
+      });
+
+      if (statusEl) statusEl.textContent = `Uploading ${file.name} (${Math.round(file.size / 1024)} KB)…`;
+      try {
+        const res = await api('/api/admin/push/upload-media', {
+          method: 'POST',
+          body: JSON.stringify({ dataUrl, filename: file.name, mimeType: file.type }),
+        });
+        const uploadedUrl = res.data?.url || '';
+        const inputEl = document.getElementById(targetUrlInputId);
+        if (inputEl && uploadedUrl) inputEl.value = uploadedUrl;
+        if (statusEl) {
+          statusEl.innerHTML = `<span class="pill green">Uploaded ${isGif ? 'GIF' : 'Image'} · ${Math.round((res.data?.sizeBytes || file.size) / 1024)} KB</span>`;
+        }
+        return res.data;
+      } catch (err) {
+        if (statusEl) statusEl.innerHTML = `<span class="pill red">${esc(err.message)}</span>`;
+        showToast(err.message);
+        return null;
+      }
+    }
+
+    async function handlePushFileInput(file) {
+      const uploaded = await readAndUploadMediaFile(file, 'pushUploadStatus', 'pushImageUrl');
+      if (uploaded) {
+        studioUploadedMedia = uploaded;
+        updatePreview();
+      }
+    }
+
+    function handlePushFileDrop(evt) {
+      evt.preventDefault();
+      document.getElementById('pushDropZone')?.classList.remove('drag');
+      const file = evt.dataTransfer?.files?.[0];
+      if (file) void handlePushFileInput(file);
+    }
+
+    async function handleSingleFileUpload(file) {
+      const uploaded = await readAndUploadMediaFile(file, 'uPushStatus', 'uPushImageUrl');
+      if (uploaded) updateSinglePushPreview();
+    }
+
+    function applyStudioPreset(key) {
+      const p = PUSH_PRESETS[key] || PUSH_PRESETS.blank;
+      document.getElementById('pushTitle').value = p.title;
+      document.getElementById('pushBody').value = p.body;
+      if (document.getElementById('posterBadgeInput')) document.getElementById('posterBadgeInput').value = p.badge;
+      if (document.getElementById('posterChipInput')) document.getElementById('posterChipInput').value = p.chip;
+      if (document.getElementById('posterHeadlineInput')) document.getElementById('posterHeadlineInput').value = '';
+      if (document.getElementById('pushSubText')) document.getElementById('pushSubText').value = p.subText;
+      if (document.getElementById('pushSoundStyle')) document.getElementById('pushSoundStyle').value = p.sound;
+      if (document.getElementById('pushTargetTab')) document.getElementById('pushTargetTab').value = p.tab;
+      if (document.getElementById('pushAct1Label')) document.getElementById('pushAct1Label').value = p.act1Label;
+      if (document.getElementById('pushAct1Tab')) document.getElementById('pushAct1Tab').value = p.act1Tab;
+      if (document.getElementById('pushAct2Label')) document.getElementById('pushAct2Label').value = p.act2Label;
+      if (document.getElementById('pushAct2Tab')) document.getElementById('pushAct2Tab').value = p.act2Tab;
+      setPushColor(p.color);
+      setPosterTheme(p.theme);
+    }
+
+    function applySinglePreset(key) {
+      const p = PUSH_PRESETS[key] || PUSH_PRESETS.curiosity;
+      const t = document.getElementById('uPushTitle');
+      const b = document.getElementById('uPushBody');
+      const tab = document.getElementById('uPushTargetTab');
+      const sound = document.getElementById('uPushSoundStyle');
+      const act1 = document.getElementById('uPushAct1Label');
+      if (t) t.value = p.title;
+      if (b) b.value = p.body;
+      if (tab) tab.value = p.tab;
+      if (sound) sound.value = p.sound;
+      if (act1) act1.value = p.act1Label;
+      updateSinglePushPreview();
+    }
+
+    function openFullStudioForShop() {
+      const uid = state.selectedUserId;
+      closeDrawer();
+      switchTab('push');
+      const sel = document.getElementById('pushTarget');
+      if (sel) {
+        sel.value = 'custom';
+        onTargetChange();
+      }
+      const pick = document.getElementById('pushPickUsers');
+      if (pick && uid) {
+        Array.from(pick.options).forEach((o) => {
+          o.selected = o.value === uid;
+        });
+      }
+      updatePreview();
+    }
+
+    function onPushTextChange() {
+      if (studioBannerMode === 'poster') renderStudioPoster();
+      else updatePreview();
+    }
+
+    function updateSinglePushPreview() {
+      const vars = getSampleVars(state.selectedUserId);
+      const rawT = (document.getElementById('uPushTitle')?.value || '').trim();
+      const rawB = (document.getElementById('uPushBody')?.value || '').trim();
+      const imgUrl = (document.getElementById('uPushImageUrl')?.value || '').trim();
+      const act1 = (document.getElementById('uPushAct1Label')?.value || '').trim();
+      const tEl = document.getElementById('uPushPrevTitle');
+      const bEl = document.getElementById('uPushPrevBody');
+      const imgEl = document.getElementById('uPushPrevImg');
+      const actEl = document.getElementById('uPushPrevAct');
+      if (tEl) tEl.textContent = applyPreviewTokens(rawT, vars) || 'Preview title';
+      if (bEl) bEl.textContent = applyPreviewTokens(rawB, vars) || 'Live personalized preview for this shop will appear here.';
+      if (actEl) {
+        actEl.textContent = act1 || 'Open';
+        actEl.style.display = act1 ? '' : 'none';
+      }
+      if (imgEl) {
+        if (imgUrl && /^https:\/\//i.test(imgUrl)) {
+          imgEl.src = imgUrl;
+          imgEl.style.display = 'block';
+        } else {
+          imgEl.style.display = 'none';
+        }
+      }
+    }
+
+    async function sendSinglePush() {
+      const title = document.getElementById('uPushTitle').value.trim();
+      const body = document.getElementById('uPushBody').value.trim();
+      const targetTab = document.getElementById('uPushTargetTab')?.value || 'orders';
+      const soundStyle = document.getElementById('uPushSoundStyle')?.value || 'order';
+      const deliveryMode = document.getElementById('uPushDeliveryMode')?.value || 'rich';
+      const act1Label = (document.getElementById('uPushAct1Label')?.value || '').trim();
+      const imageUrl = (document.getElementById('uPushImageUrl')?.value || '').trim();
+      const statusEl = document.getElementById('uPushStatus');
+      if (!title || !body) { showToast('Enter title and message'); return; }
+
+      const actions = [];
+      if (act1Label) actions.push({ label: act1Label, action: 'open', tab: targetTab });
+
+      const btn = document.getElementById('uSendPushBtn');
+      if (btn) btn.disabled = true;
+      statusEl.textContent = 'Sending rich push…';
+      try {
+        const res = await api('/api/admin/push/send', {
+          method: 'POST',
+          body: JSON.stringify({
+            target: 'user',
+            userId: state.selectedUserId,
+            title,
+            body,
+            soundStyle,
+            deliveryMode,
+            targetTab,
+            actions,
+            color: '#F59E0B',
+            ...(imageUrl ? { imageUrl } : {}),
+          }),
+        });
+        statusEl.innerHTML = `<span class="pill green">Sent: ${res.data.sent} / Targeted: ${res.data.targeted}</span>`;
+        showToast(`Delivered to ${res.data.sent} phone(s)`);
+        loadPushHistory();
+      } catch (err) {
+        statusEl.innerHTML = `<span class="pill red">${esc(err.message)}</span>`;
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     function updatePreview() {
+      const vars = getSampleVars();
       const soundSelect = document.getElementById('pushSoundStyle');
-      const soundLabel = soundSelect?.value === 'deal' ? 'Deal Alert' : soundSelect?.value === 'default' ? 'System Sound' : 'Order Chime';
-      document.getElementById('previewTitle').textContent = document.getElementById('pushTitle').value.trim() || 'Your notification title';
-      document.getElementById('previewBody').textContent = document.getElementById('pushBody').value.trim() || 'Your message preview will appear right here as the shopkeeper sees it.';
+      const soundVal = soundSelect?.value || 'order';
+      const soundLabel =
+        soundVal === 'deal' ? 'Deal Alert' :
+        soundVal === 'vip' ? 'VIP Sparkle' :
+        soundVal === 'default' ? 'System Sound' : 'Order Chime';
+
+      const subText = (document.getElementById('pushSubText')?.value || '').trim();
+      const rawTitle = (document.getElementById('pushTitle')?.value || '').trim();
+      const rawBody = (document.getElementById('pushBody')?.value || '').trim();
+      const isPersonalized = /\{\{\s*(owner_name|shop_name|city)\s*\}\}/i.test(`${rawTitle} ${rawBody}`);
+
+      const badgeEl = document.getElementById('pushPersonalizedBadge');
+      if (badgeEl) {
+        badgeEl.textContent = isPersonalized ? 'Personalizing per shop automatically ✓' : '';
+      }
+
+      const renderedTitle = applyPreviewTokens(rawTitle, vars) || 'Your notification title';
+      const renderedBody = applyPreviewTokens(rawBody, vars) || 'Your message preview will appear right here as the shopkeeper sees it.';
+
+      // Collapsed preview
+      const colCard = document.getElementById('previewCollapsedCard');
+      const colDot = document.getElementById('previewCollapsedDot');
+      const colMeta = document.getElementById('previewCollapsedMeta');
+      const colTitle = document.getElementById('previewCollapsedTitle');
+      const colBody = document.getElementById('previewCollapsedBody');
+      if (colCard) colCard.style.borderLeft = `3px solid ${selectedPushColor}`;
+      if (colDot) colDot.style.background = selectedPushColor;
+      if (colMeta) colMeta.textContent = `Dukaan${subText ? ` · ${subText}` : ''} · now`;
+      if (colTitle) colTitle.textContent = renderedTitle;
+      if (colBody) colBody.textContent = renderedBody;
+
+      // Expanded preview
+      document.getElementById('previewTitle').textContent = renderedTitle;
+      document.getElementById('previewBody').textContent = renderedBody;
       const card = document.getElementById('previewNotifCard');
       const dot = document.getElementById('previewAppDot');
       const meta = document.getElementById('previewMetaLabel');
@@ -928,19 +1692,48 @@
       if (dot) dot.style.background = selectedPushColor;
       if (meta) {
         meta.style.color = selectedPushColor;
-        meta.textContent = `Dukaan · now · ${soundLabel}`;
+        meta.textContent = `Dukaan${subText ? ` · ${subText}` : ''} · ${soundLabel}`;
       }
-      const imgUrl = (document.getElementById('pushImageUrl')?.value || '').trim();
+
+      // Hero / thumbnail preview across Banner Modes
+      let previewImgSrc = '';
+      if (studioBannerMode === 'poster' && studioPosterDataUrl) {
+        previewImgSrc = studioPosterDataUrl;
+      } else if (studioBannerMode === 'upload') {
+        const u = (document.getElementById('pushImageUrl')?.value || '').trim();
+        if (u && /^https:\/\//i.test(u)) previewImgSrc = u;
+      }
       const imgEl = document.getElementById('previewHeroImg');
-      if (imgEl) {
-        if (imgUrl && /^https:\/\//i.test(imgUrl)) {
-          imgEl.src = imgUrl;
-          imgEl.style.display = 'block';
-          imgEl.onerror = () => { imgEl.style.display = 'none'; };
+      const thumbEl = document.getElementById('previewCollapsedThumb');
+      for (const el of [imgEl, thumbEl]) {
+        if (!el) continue;
+        if (previewImgSrc) {
+          el.src = previewImgSrc;
+          el.style.display = 'block';
+          el.onerror = () => { el.style.display = 'none'; };
         } else {
-          imgEl.style.display = 'none';
-          imgEl.removeAttribute('src');
+          el.style.display = 'none';
+          el.removeAttribute('src');
         }
+      }
+
+      // Action buttons preview
+      const actRow = document.getElementById('previewActionsRow');
+      if (actRow) {
+        const btns = [];
+        const a1 = (document.getElementById('pushAct1Label')?.value || '').trim();
+        const a2 = (document.getElementById('pushAct2Label')?.value || '').trim();
+        if (a1) btns.push(`<span class="notif-action-btn" style="color:${esc(selectedPushColor)};">${esc(a1)}</span>`);
+        if (a2) btns.push(`<span class="notif-action-btn" style="color:#d1d5db;">${esc(a2)}</span>`);
+        actRow.innerHTML = btns.join('');
+        actRow.style.display = btns.length ? 'flex' : 'none';
+      }
+
+      const sampleNote = document.getElementById('previewSampleNote');
+      if (sampleNote) {
+        sampleNote.textContent = isPersonalized
+          ? `Previewing with sample: ${vars.owner_name} · ${vars.shop_name} · ${vars.city}`
+          : `Tap opens: ${(document.getElementById('pushTargetTab')?.value || 'orders').toUpperCase()} screen`;
       }
     }
 
@@ -955,24 +1748,65 @@
       const title = document.getElementById('pushTitle').value.trim();
       const body = document.getElementById('pushBody').value.trim();
       const soundStyle = document.getElementById('pushSoundStyle')?.value || 'order';
-      const imageUrl = (document.getElementById('pushImageUrl')?.value || '').trim();
+      const deliveryMode = document.getElementById('pushDeliveryMode')?.value || 'rich';
+      const subText = (document.getElementById('pushSubText')?.value || '').trim();
+      const targetTab = document.getElementById('pushTargetTab')?.value || 'orders';
       const box = document.getElementById('pushResultBox');
       if (!title || !body) { showToast('Please enter a title and message'); return; }
 
-      const payload = { target, title, body, soundStyle, color: selectedPushColor };
-      if (imageUrl) payload.imageUrl = imageUrl;
-      if (target === 'language') payload.language = document.getElementById('pushLanguage').value;
-      if (target === 'custom') {
-        payload.target = 'all';
-        payload.userIds = Array.from(document.getElementById('pushPickUsers').selectedOptions).map((o) => o.value);
-      }
+      const actions = [];
+      const a1Label = (document.getElementById('pushAct1Label')?.value || '').trim();
+      const a1Tab = document.getElementById('pushAct1Tab')?.value || targetTab;
+      if (a1Label) actions.push({ label: a1Label, action: a1Tab === 'dismiss' ? 'dismiss' : 'open', tab: a1Tab });
+      const a2Label = (document.getElementById('pushAct2Label')?.value || '').trim();
+      const a2Tab = document.getElementById('pushAct2Tab')?.value || 'dismiss';
+      if (a2Label) actions.push({ label: a2Label, action: a2Tab === 'dismiss' ? 'dismiss' : 'open', tab: a2Tab });
 
       document.getElementById('sendPushBtn').disabled = true;
-      box.textContent = 'Sending push notifications…';
+
+      let finalImageUrl = '';
+      let isGif = false;
       try {
+        if (studioBannerMode === 'poster') {
+          const canvas = document.getElementById('posterCanvas');
+          if (canvas) {
+            box.textContent = 'Generating & hosting Auto Poster Card…';
+            renderStudioPoster();
+            const posterData = exportOptimizedCanvasDataUrl(canvas);
+            const upRes = await api('/api/admin/push/upload-media', {
+              method: 'POST',
+              body: JSON.stringify({ dataUrl: posterData, filename: 'dukaan-poster.png' }),
+            });
+            finalImageUrl = upRes.data?.url || '';
+          }
+        } else if (studioBannerMode === 'upload') {
+          finalImageUrl = (document.getElementById('pushImageUrl')?.value || '').trim();
+          isGif = Boolean(studioUploadedMedia?.isGif || /\.gif(?:[?#]|$)/i.test(finalImageUrl));
+        }
+
+        const payload = {
+          target,
+          title,
+          body,
+          soundStyle,
+          deliveryMode,
+          subText,
+          targetTab,
+          actions,
+          color: selectedPushColor,
+        };
+        if (finalImageUrl) payload.imageUrl = finalImageUrl;
+        if (isGif) payload.isGif = true;
+        if (target === 'language') payload.language = document.getElementById('pushLanguage').value;
+        if (target === 'custom') {
+          payload.target = 'all';
+          payload.userIds = Array.from(document.getElementById('pushPickUsers').selectedOptions).map((o) => o.value);
+        }
+
+        box.textContent = 'Delivering push notifications…';
         const res = await api('/api/admin/push/send', { method: 'POST', body: JSON.stringify(payload) });
         const d = res.data;
-        box.innerHTML = `<span class="pill green">Targeted ${d.targeted} · Delivered ${d.sent} · Failed ${d.failed}</span> ${d.message ? esc(d.message) : ''}`;
+        box.innerHTML = `<span class="pill green">Targeted ${d.targeted} · Delivered ${d.sent} · Failed ${d.failed}${d.personalized ? ' · Personalized' : ''}</span> ${d.message ? esc(d.message) : ''}`;
         showToast(`Sent to ${d.sent} phone(s)`);
         loadPushHistory();
       } catch (err) {
@@ -1110,6 +1944,7 @@
     }
 
     refreshAll();
+    applyStudioPreset('curiosity');
   </script>
 </body>
 </html>

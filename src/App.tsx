@@ -287,12 +287,27 @@ const AppContent: React.FC = () => {
     });
 
     const unlistenNotifTap = registerNotificationTapListener(({ tab, orderId }) => {
-      if (tab === 'orders' || orderId) {
-        setShowPrivacy(false);
-        setShowNotifPrompt(false);
-        setSettingsSubScreen(null);
+      const normalizedTab = String(tab || '').trim().toLowerCase();
+      setShowPrivacy(false);
+      setShowNotifPrompt(false);
+      setSettingsSubScreen(null);
+
+      if (normalizedTab === 'orders' || (!normalizedTab && orderId)) {
         setActiveScreen(Screen.ORDERS);
         if (orderId) setFocusedOrderId(orderId);
+      } else if (normalizedTab === 'dashboard') {
+        setActiveScreen(Screen.DASHBOARD);
+      } else if (normalizedTab === 'catalog') {
+        setActiveScreen(Screen.CATALOG);
+      } else if (normalizedTab === 'sales') {
+        setActiveScreen(Screen.SALES);
+      } else if (normalizedTab === 'settings') {
+        setActiveScreen(Screen.SETTINGS);
+      } else if (normalizedTab === 'insights') {
+        setActiveScreen(Screen.DASHBOARD);
+        window.setTimeout(() => {
+          document.querySelector('[data-tour="dashboard-insights"]')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 160);
       }
     });
 

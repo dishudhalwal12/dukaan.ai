@@ -135,6 +135,16 @@ class MainActivity : TauriActivity() {
   private fun handleNotificationIntent(incoming: Intent?) {
     if (incoming == null) return
     val extras = incoming.extras ?: return
+    val dismissId = extras.getInt("dismissNotificationId", 0)
+    if (dismissId > 0) {
+      try {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+        nm?.cancel(dismissId)
+      } catch (_: Throwable) {
+      }
+      incoming.removeExtra("dismissNotificationId")
+    }
+
     val rawType = extras.getString("type") ?: ""
     val rawOrderId = extras.getString("orderId") ?: extras.getString("order_id") ?: ""
     var rawTab = extras.getString("tab") ?: ""
@@ -145,7 +155,7 @@ class MainActivity : TauriActivity() {
 
     if (rawTab.isBlank() && rawOrderId.isBlank()) return
 
-    val cleanTab = rawTab.trim()
+    val cleanTab = rawTab.trim().lowercase()
     val cleanOrderId = rawOrderId.trim()
     DukaanNativePlugin.setPendingNotificationNav(cleanTab, cleanOrderId)
 
