@@ -19,8 +19,8 @@ const REST_TIMEOUT_MS = 8000;
 
 /** Supabase connection details, read from the environment on every call. */
 export function cloudConfig(env = process.env) {
-  const url = String(env.SUPABASE_URL || '').replace(/\/+$/, '');
-  const key = String(env.SUPABASE_SERVICE_KEY || env.SUPABASE_SERVICE_ROLE_KEY || '');
+  const url = String(env.SUPABASE_URL || env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const key = String(env.SUPABASE_SERVICE_KEY || env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SECRET_KEY || '').trim();
   return { url, key, configured: Boolean(url && key) };
 }
 
@@ -29,20 +29,26 @@ export function registryStatus(env = process.env) {
   return cloudConfig(env).configured ? 'configured' : 'unconfigured';
 }
 
+export function isNewSupabaseApiKey(key) {
+  return typeof key === 'string' && (key.startsWith('sb_secret_') || key.startsWith('sb_publishable_'));
+}
+
 async function restRequest(pathAndQuery, { method = 'GET', body, prefer, fetchImpl = globalThis.fetch, timeoutMs = REST_TIMEOUT_MS } = {}) {
   const { url, key } = cloudConfig();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
+    const headers = {
+      apikey: key,
+      // New Supabase secret/publishable keys (sb_secret_...) are not JWTs; Supabase rejects them as Bearer tokens.
+      ...(isNewSupabaseApiKey(key) ? {} : { Authorization: `Bearer ${key}` }),
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      ...(prefer ? { Prefer: prefer } : {}),
+    };
     const res = await fetchImpl(`${url}/rest/v1/${pathAndQuery}`, {
       method,
-      headers: {
-        apikey: key,
-        Authorization: `Bearer ${key}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        ...(prefer ? { Prefer: prefer } : {}),
-      },
+      headers,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       signal: ctrl.signal,
     });

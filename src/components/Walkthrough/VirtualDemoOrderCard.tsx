@@ -56,16 +56,27 @@ export const VirtualDemoOrderCard: React.FC<VirtualDemoOrderCardProps> = ({
     onAdvance('completed');
   }, [onAdvance, step]);
 
+  const getClientX = (e: React.TouchEvent | React.MouseEvent): number | null => {
+    if ('touches' in e) {
+      const point = e.touches[0] ?? e.changedTouches?.[0];
+      return point ? point.clientX : null;
+    }
+    return e.clientX;
+  };
+
   const handleTouchStart = (e: React.TouchEvent | React.MouseEvent) => {
     if (step !== 'new_order') return;
+    const x = getClientX(e);
+    if (x === null) return;
     setIsSwiping(true);
-    startXRef.current = 'touches' in e ? e.touches[0].clientX : e.clientX;
+    startXRef.current = x;
   };
 
   const handleTouchMove = (e: React.TouchEvent | React.MouseEvent) => {
     if (!isSwiping || !sliderRef.current) return;
-    const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX;
-    const maxSwipe = sliderRef.current.offsetWidth - 56;
+    const clientX = getClientX(e);
+    if (clientX === null) return;
+    const maxSwipe = Math.max(1, sliderRef.current.offsetWidth - 56);
     const delta = Math.max(0, Math.min(clientX - startXRef.current, maxSwipe));
     setSwipeOffset(delta);
 
@@ -82,6 +93,11 @@ export const VirtualDemoOrderCard: React.FC<VirtualDemoOrderCardProps> = ({
     } else {
       setSwipeOffset(0);
     }
+  };
+
+  const handleTouchCancel = () => {
+    setIsSwiping(false);
+    setSwipeOffset(0);
   };
 
   return (
@@ -135,11 +151,12 @@ export const VirtualDemoOrderCard: React.FC<VirtualDemoOrderCardProps> = ({
             <div className="pt-2 space-y-2.5">
               <div
                 ref={sliderRef}
-                className="relative w-full bg-[#2D2D2D] rounded-full h-14 flex items-center justify-center overflow-hidden select-none"
+                className="relative w-full bg-[#2D2D2D] rounded-full h-14 flex items-center justify-center overflow-hidden select-none touch-none"
                 onMouseMove={handleTouchMove}
                 onMouseUp={handleTouchEnd}
                 onTouchMove={handleTouchMove}
                 onTouchEnd={handleTouchEnd}
+                onTouchCancel={handleTouchCancel}
               >
                 <p
                   className="text-neutral-300 font-semibold z-10 pointer-events-none transition-opacity duration-200"

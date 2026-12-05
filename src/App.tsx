@@ -154,6 +154,8 @@ const AppContent: React.FC = () => {
     };
     document.addEventListener('visibilitychange', onResumeCheck);
 
+    const handledAuthCodes = new Set<string>();
+
     const unlistenDeepLink = registerDeepLinkListener(async (rawUrl) => {
       try {
         const parsed = new URL(rawUrl);
@@ -172,6 +174,8 @@ const AppContent: React.FC = () => {
         }
 
         if (code && isSupabaseConfigured()) {
+          if (handledAuthCodes.has(code)) return;
+          handledAuthCodes.add(code);
           markFreshSignIn();
           const { data, error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
           clearOAuthPending();

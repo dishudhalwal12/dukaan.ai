@@ -19,6 +19,7 @@ const OrdersHeader: React.FC = () => {
 const TimeAgo: React.FC<{ timestamp: string }> = ({ timestamp }) => {
   const formattedTime = useMemo(() => {
     const date = new Date(timestamp);
+    if (!timestamp || Number.isNaN(date.getTime())) return 'Just now';
     const now = new Date();
 
     const diffSeconds = Math.floor((now.getTime() - date.getTime()) / 1000);

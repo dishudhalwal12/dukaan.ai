@@ -70,6 +70,7 @@ export interface DeviceSessionPayload {
 
   // deep signals — cheap scalar reads, null when the browser cannot report them
   ua_ch_platform: string | null;
+  ua_ch_model?: string | null;
   gpu_renderer: string | null;
   storage_quota_bytes: number | null;
   storage_usage_bytes: number | null;

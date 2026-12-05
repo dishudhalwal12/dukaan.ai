@@ -49,18 +49,40 @@ function getEnv(fileEnv, key) {
 }
 
 const fileEnv = loadRootEnv();
-const SUPABASE_URL = getEnv(fileEnv, 'SUPABASE_URL') || getEnv(fileEnv, 'VITE_SUPABASE_URL');
+const SUPABASE_URL = (getEnv(fileEnv, 'SUPABASE_URL') || getEnv(fileEnv, 'VITE_SUPABASE_URL')).replace(/\/+$/, '');
 const SUPABASE_SERVICE_KEY =
-  getEnv(fileEnv, 'SUPABASE_SERVICE_KEY') || getEnv(fileEnv, 'SUPABASE_SERVICE_ROLE_KEY');
+  getEnv(fileEnv, 'SUPABASE_SERVICE_KEY') ||
+  getEnv(fileEnv, 'SUPABASE_SERVICE_ROLE_KEY') ||
+  getEnv(fileEnv, 'SUPABASE_SECRET_KEY');
 const OPENROUTER_API_KEY = getEnv(fileEnv, 'OPENROUTER_API_KEY');
 const FIREBASE_SA_RAW =
   getEnv(fileEnv, 'FIREBASE_SERVICE_ACCOUNT_PATH') || './.secrets/firebase-admin.json';
 const FIREBASE_SA_PATH = resolve(ROOT, FIREBASE_SA_RAW);
 
+function isNewSupabaseApiKey(key) {
+  return typeof key === 'string' && (key.startsWith('sb_secret_') || key.startsWith('sb_publishable_'));
+}
+
+function createSupabaseFetch(secretKey) {
+  if (!isNewSupabaseApiKey(secretKey)) return undefined;
+  return async (input, init = {}) => {
+    const headers = new Headers(init?.headers || {});
+    if (!headers.has('apikey')) headers.set('apikey', secretKey);
+    // Supabase rejects sb_secret_... tokens if passed in Authorization: Bearer
+    if (headers.get('Authorization') === `Bearer ${secretKey}`) {
+      headers.delete('Authorization');
+    }
+    return fetch(input, { ...init, headers });
+  };
+}
+
 const supabaseAdmin =
   SUPABASE_URL && SUPABASE_SERVICE_KEY
     ? createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY, {
         auth: { persistSession: false, autoRefreshToken: false },
+        global: createSupabaseFetch(SUPABASE_SERVICE_KEY)
+          ? { fetch: createSupabaseFetch(SUPABASE_SERVICE_KEY) }
+          : undefined,
       })
     : null;
 

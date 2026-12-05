@@ -61,8 +61,12 @@ app.use(express.urlencoded({ extended: true }));
 // This API sits on a public tunnel, so every /api route passes the policy in
 // apiAuth.js before a handler can run. See that file for the route table.
 const apiAuth = createApiAuth({
-  supabaseUrl: process.env.SUPABASE_URL || '',
-  supabaseKey: process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || '',
+  supabaseUrl: process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '',
+  supabaseKey:
+    process.env.SUPABASE_SERVICE_KEY ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SECRET_KEY ||
+    '',
   operatorIds: new Set(
     String(process.env.OPERATOR_USER_IDS || '')
       .split(',')

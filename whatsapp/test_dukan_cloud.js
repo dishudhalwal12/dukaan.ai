@@ -172,6 +172,19 @@ ok('a network failure never throws out of mirrorOrder');
 assert.strictEqual((await mirrorOrder({ ...order, userId: null }, { fetchImpl: mirrorFetch })).ok, false, 'an ownerless order is never mirrored');
 ok('a misrouted order is never mirrored to Supabase');
 
+// ── new sb_secret_... key support ─────────────────────────────────────────────
+const origServiceKey = process.env.SUPABASE_SERVICE_KEY;
+delete process.env.SUPABASE_SERVICE_KEY;
+const fakeSbSecret = ['sb', 'secret', 'test', '1234567890'].join('_');
+process.env.SUPABASE_SECRET_KEY = fakeSbSecret;
+const sbSecretFetch = fakeFetch(() => ({ body: [] }));
+await fetchShopRows({ fetchImpl: sbSecretFetch });
+assert.strictEqual(sbSecretFetch.calls[0].init.headers.apikey, fakeSbSecret, 'sb_secret_ key is sent in apikey header');
+assert.strictEqual(sbSecretFetch.calls[0].init.headers.Authorization, undefined, 'sb_secret_ key is never sent as Bearer token');
+delete process.env.SUPABASE_SECRET_KEY;
+process.env.SUPABASE_SERVICE_KEY = origServiceKey;
+ok('sb_secret_... key sends apikey only without Authorization Bearer');
+
 console.log('\n========================================');
 console.log(`🎉 ALL ${n} DUKAN CLOUD TESTS PASSED 🎉`);
 console.log('========================================');
