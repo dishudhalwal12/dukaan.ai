@@ -267,8 +267,8 @@ const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, onOpenPrivacy }) => {
   };
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-300">
-      <div className="bg-[#1A1A1A] w-full max-w-sm rounded-2xl shadow-xl overflow-hidden border border-neutral-800">
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 overflow-y-auto overscroll-contain animate-in fade-in duration-300 pb-[calc(1rem+var(--kb-height,0px))]">
+      <div className="bg-[#1A1A1A] w-full max-w-sm rounded-2xl shadow-xl border border-neutral-800 max-h-[90dvh] overflow-y-auto overscroll-contain">
         <div className="p-6 relative">
           <div className="text-center mb-5 mt-1">
             <h2 className="text-2xl font-bold text-white mb-1.5">Sync Your Store</h2>
@@ -395,17 +395,18 @@ const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, onOpenPrivacy }) => {
                   required
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
-                  className="w-full bg-black border border-neutral-700 rounded-xl px-4 py-2.5 text-white text-sm focus:outline-none focus:border-[#E6E6FA] transition-colors"
+                  className="w-full bg-black border border-neutral-700 rounded-xl px-4 py-2.5 text-white text-base focus:outline-none focus:border-[#E6E6FA] transition-colors"
                 />
               </div>
             )}
             <div>
               <input
                 type="email"
+                inputMode="email"
                 placeholder="Email address"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                className="w-full bg-black border border-neutral-700 rounded-xl px-4 py-2.5 text-white text-sm focus:outline-none focus:border-[#E6E6FA] transition-colors"
+                className="w-full bg-black border border-neutral-700 rounded-xl px-4 py-2.5 text-white text-base focus:outline-none focus:border-[#E6E6FA] transition-colors"
               />
             </div>
             <div>
@@ -414,7 +415,7 @@ const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, onOpenPrivacy }) => {
                 placeholder="Password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="w-full bg-black border border-neutral-700 rounded-xl px-4 py-2.5 text-white text-sm focus:outline-none focus:border-[#E6E6FA] transition-colors"
+                className="w-full bg-black border border-neutral-700 rounded-xl px-4 py-2.5 text-white text-base focus:outline-none focus:border-[#E6E6FA] transition-colors"
               />
             </div>
 

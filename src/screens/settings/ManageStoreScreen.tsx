@@ -124,7 +124,7 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     return (
         <div>
             <SettingsSubHeader title={t('manage_store_title')} onBack={onBack} onSave={handleSave} isSaving={isSaving} />
-            <div className="p-4 space-y-6">
+            <div className="p-4 pb-[calc(7rem+var(--kb-height,0px))] space-y-6">
                 <div className="flex flex-col items-center">
                     <button onClick={handleUploadBannerClick} className="relative w-full h-32 bg-[#1A1A1A] rounded-lg flex items-center justify-center overflow-hidden text-neutral-400 hover:bg-[#2D2D2D] transition-colors">
                         {storeBanner && !isProcessingImage && (
@@ -139,7 +139,7 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                         {isProcessingImage && (
                            <div className="w-10 h-10 border-4 border-white border-t-transparent rounded-full animate-spin"></div>
                         )}
-                         <div className="absolute bottom-2 right-2 h-8 w-8 bg-[#E6E6FA] rounded-full flex items-center justify-center text-black pointer-events-none">
+                         <div className="absolute bottom-2 right-2 h-11 w-11 bg-[#E6E6FA] rounded-full flex items-center justify-center text-black pointer-events-none">
                             <span className="material-symbols-outlined text-lg">edit</span>
                         </div>
                     </button>
@@ -200,6 +200,7 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                         <label className="block text-sm font-medium text-neutral-400 mb-1.5 px-1">{t('label_supplier_whatsapp')}</label>
                         <input 
                             type="tel"
+                            inputMode="tel"
                             value={supplierWhatsapp}
                             placeholder="+91 9876543210"
                             onChange={(e) => setSupplierWhatsapp(e.target.value)}

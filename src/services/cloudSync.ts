@@ -319,35 +319,46 @@ export const saveSupplierToCloud = async (
 /**
  * Safely fetches a business profile from Supabase database for the active user.
  */
-export const fetchBusinessProfileFromCloud = async (storeName?: string): Promise<any | null> => {
+export const fetchBusinessProfileStateFromCloud = async (
+  _storeName?: string
+): Promise<{ profile: any | null; failed: boolean }> => {
   try {
-    if (!isSupabaseConfigured()) return null;
+    if (!isSupabaseConfigured()) return { profile: null, failed: false };
 
     const userId = await resolveActiveUserId();
+    if (!userId) return { profile: null, failed: false };
 
-    if (userId) {
-      const { data, error } = await supabase
-        .from('business_profiles')
-        .select('profile_data, store_name, category, onboarding, preferred_language, store_lat, store_lng, store_location_accuracy_m, store_location_source, store_location_captured_at')
-        .eq('user_id', userId)
-        .maybeSingle();
+    const { data, error } = await supabase
+      .from('business_profiles')
+      .select('profile_data, store_name, category, onboarding, owner_first_name, owner_last_name, preferred_language, store_lat, store_lng, store_location_accuracy_m, store_location_source, store_location_captured_at')
+      .eq('user_id', userId)
+      .maybeSingle();
 
-      if (!error && data?.profile_data) {
-        if (data.preferred_language) {
-          localStorage.setItem('dukan-language', data.preferred_language);
-        }
-        // Merge the dynamic onboarding payload alongside the profile body so
-        // callers can restore the AI Q&A, not just the raw answers.
-        return {
-          ...data.profile_data,
-          category: data.category,
-          onboarding: data.onboarding,
-          // Exposed on the profile so callers that already have this round trip
-          // can adopt the account's language without a second query — and so a
-          // missing merchant_preferences row falls back to the profile column.
-          preferredLanguage: data.preferred_language ?? data.profile_data.preferredLanguage ?? null,
-          // Absent when the shop has not set a position yet; the catalog gate
-          // then asks for one on this device.
+    if (error) {
+      console.warn('Supabase error fetching business profile:', error.message);
+      return { profile: null, failed: true };
+    }
+
+    if (data && (data.profile_data || data.store_name || data.category || data.owner_first_name || data.onboarding)) {
+      const pd = (data.profile_data && typeof data.profile_data === 'object') ? data.profile_data : {};
+      const preferredLanguage = data.preferred_language ?? pd.preferredLanguage ?? null;
+      if (preferredLanguage) {
+        localStorage.setItem('dukan-language', preferredLanguage);
+      }
+      const fallbackOwner = [data.owner_first_name, data.owner_last_name].filter(Boolean).join(' ').trim() || undefined;
+      return {
+        failed: false,
+        profile: {
+          ...pd,
+          storeDetails: {
+            ...(pd.storeDetails || {}),
+            ...(data.store_name ? { storeName: data.store_name } : {}),
+            ...(data.category ? { category: data.category } : {}),
+          },
+          category: data.category ?? pd.category,
+          onboarding: data.onboarding ?? pd.onboarding,
+          ownerName: pd.ownerName || fallbackOwner,
+          preferredLanguage,
           storeLocation: typeof data.store_lat === 'number' && typeof data.store_lng === 'number'
             ? {
                 lat: data.store_lat,
@@ -357,18 +368,20 @@ export const fetchBusinessProfileFromCloud = async (storeName?: string): Promise
                 captured_at: data.store_location_captured_at ?? new Date().toISOString(),
               }
             : null,
-        };
-      }
+        },
+      };
     }
 
-    // No storeName/id fallback: `business_profiles.id` is no longer the
-    // slugified store name (that made two shops with the same name share one
-    // row), so a profile is only ever resolved by its owner.
-    return null;
+    return { profile: null, failed: false };
   } catch (error) {
     console.warn('Failed to fetch profile from Supabase cloud.', error);
-    return null;
+    return { profile: null, failed: true };
   }
+};
+
+export const fetchBusinessProfileFromCloud = async (storeName?: string): Promise<any | null> => {
+  const { profile } = await fetchBusinessProfileStateFromCloud(storeName);
+  return profile;
 };
 
 /**
@@ -1027,6 +1040,67 @@ export const syncPushTokenToCloud = async (explicitUserId?: string): Promise<voi
 
 export const registerPushTokenForUser = syncPushTokenToCloud;
 
+/**
+ * Deactivates this device's push registration before sign-out so a signed-out
+ * phone does not receive notifications for the previous account.
+ */
+export const deactivatePushTokenInCloud = async (explicitUserId?: string): Promise<void> => {
+  try {
+    if (!isSupabaseConfigured()) return;
+    const userId = await resolveActiveUserId(explicitUserId);
+    if (!userId) return;
+
+    const nowIso = new Date().toISOString();
+    let fcmToken: string | null = null;
+    if (isTauri()) {
+      const fcm = await getFcmToken().catch(() => null);
+      fcmToken = fcm?.token?.trim() || null;
+    }
+
+    try {
+      let query = supabase
+        .from('user_push_tokens')
+        .update({ is_active: false, updated_at: nowIso })
+        .eq('user_id', userId);
+      if (fcmToken) {
+        query = query.eq('fcm_token', fcmToken);
+      } else {
+        query = query.eq('install_id', getInstallId());
+      }
+      await query;
+    } catch {
+      // Optional table may not be migrated yet
+    }
+
+    try {
+      const { data: existingPref } = await supabase
+        .from('merchant_preferences')
+        .select('feature_flags_enabled')
+        .eq('user_id', userId)
+        .maybeSingle();
+      const rawFlags = existingPref?.feature_flags_enabled;
+      const flags = rawFlags && typeof rawFlags === 'object' ? { ...(rawFlags as Record<string, unknown>) } : {};
+      delete flags.fcm_token;
+
+      await supabase
+        .from('merchant_preferences')
+        .upsert(
+          {
+            user_id: userId,
+            is_push_subscribed: false,
+            feature_flags_enabled: flags,
+            updated_at: nowIso,
+          },
+          { onConflict: 'user_id' }
+        );
+    } catch {
+      // Non-fatal during sign-out
+    }
+  } catch (err) {
+    console.warn('Failed to deactivate push token on sign-out:', err);
+  }
+};
+
 /** One identity row per app load. */
 export const syncUserIdentityOnceForAppLoad = async (): Promise<void> => {
   if (userIdentityRecorded) return;
@@ -1045,32 +1119,30 @@ export const syncOnLogin = async (
   profile: any | null;
   products: Product[] | null;
   orders: Order[] | null;
-  /**
-   * The language saved against this account, if any. Returned from the same
-   * round trip as the rest of the restore so the caller can apply it BEFORE the
-   * boot-time preferences write, which would otherwise push this device's
-   * default English over the account's real choice.
-   */
   language: string | null;
+  profileFetchFailed?: boolean;
 }> => {
   try {
     if (!isSupabaseConfigured()) {
-      return { profile: null, products: null, orders: null, language: null };
+      return { profile: null, products: null, orders: null, language: null, profileFetchFailed: false };
     }
 
     const userId = await resolveActiveUserId(loggedInUser?.id);
     if (!userId) {
       console.warn('syncOnLogin: no active user ID');
-      return { profile: null, products: null, orders: null, language: null };
+      return { profile: null, products: null, orders: null, language: null, profileFetchFailed: true };
     }
 
     console.log('Synchronizing Supabase database for user UUID:', userId);
 
     // Fetch existing cloud data for this owner only
-    const cloudProfile = await fetchBusinessProfileFromCloud();
-    const cloudProducts = await fetchProductsFromCloud();
-    const cloudOrders = await fetchOrdersFromCloud();
-    const cloudPreferences = await fetchMerchantPreferencesFromCloud(userId);
+    const [{ profile: cloudProfile, failed: profileFetchFailed }, cloudProducts, cloudOrders, cloudPreferences] =
+      await Promise.all([
+        fetchBusinessProfileStateFromCloud(),
+        fetchProductsFromCloud(),
+        fetchOrdersFromCloud(),
+        fetchMerchantPreferencesFromCloud(userId),
+      ]);
     const language = cloudPreferences?.preferred_language ?? cloudProfile?.preferredLanguage ?? null;
 
     const hasCloudData = Boolean(
@@ -1087,6 +1159,17 @@ export const syncOnLogin = async (
         products: cloudProducts,
         orders: cloudOrders,
         language,
+        profileFetchFailed,
+      };
+    }
+
+    if (profileFetchFailed) {
+      return {
+        profile: null,
+        products: cloudProducts,
+        orders: cloudOrders,
+        language,
+        profileFetchFailed: true,
       };
     }
 

@@ -1,4 +1,19 @@
-/* Mobile safe-area top inset; resolves to 0px on desktop browsers. */
+/* Mobile safe-area & soft-keyboard viewport utilities; resolves to 0px on desktop. */
+:root {
+  --kb-height: 0px;
+}
+
 #root {
   padding-top: env(safe-area-inset-top);
+}
+
+body.keyboard-open footer {
+  display: none !important;
+}
+
+.mobile-sheet-kbd {
+  max-height: 85dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-bottom: calc(1.25rem + env(safe-area-inset-bottom) + var(--kb-height, 0px));
 }

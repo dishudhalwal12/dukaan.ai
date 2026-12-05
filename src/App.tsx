@@ -22,9 +22,10 @@ import EmailConfirmScreen from './components/EmailConfirmScreen.tsx';
 import { captureEmailConfirmParams, readEmailConfirmParams } from './utils/confirmLink.ts';
 import type { ConfirmParams } from './utils/confirmLink.ts';
 import { supabase, isSupabaseConfigured } from './supabase.ts';
-import { initNativeNotifications, notifyNewOrder, triggerHaptic, registerDeepLinkListener } from './utils/nativeBridge.ts';
+import { installMobileViewport } from './utils/mobileViewport.ts';
+import { initNativeNotifications, isTauri, notifyNewOrder, triggerHaptic, registerDeepLinkListener } from './utils/nativeBridge.ts';
 import { listenToAuthState, signOutUser, User, getAuthUrlError, isOAuthPending, clearOAuthPending, abandonPendingOAuth } from './services/auth.ts';
-import { syncOrdersToCloud, syncOnLogin, syncDeviceSessionOnceForAppLoad, syncMerchantPreferencesOnceForAppLoad, syncUserIdentityOnceForAppLoad, syncPushTokenToCloud, isNewSignupForWalkthrough, fetchOrdersFromCloud, updateOrderStatusInCloud } from './services/cloudSync.ts';
+import { syncOrdersToCloud, syncOnLogin, syncDeviceSessionOnceForAppLoad, syncMerchantPreferencesOnceForAppLoad, syncUserIdentityOnceForAppLoad, syncPushTokenToCloud, deactivatePushTokenInCloud, isNewSignupForWalkthrough, fetchOrdersFromCloud, updateOrderStatusInCloud } from './services/cloudSync.ts';
 import { hasStoreLocation, saveStoreLocation } from './utils/location.ts';
 import { getInstallId } from './utils/telemetry.ts';
 import { resolveTabsFromBusinessType, TabConfig } from './utils/tabResolver.ts';
@@ -134,6 +135,29 @@ const AppContent: React.FC = () => {
     }
   }, []);
 
+  // Opened from the consent line on the sign-in sheet, which renders over the
+  // modal rather than replacing the app.
+  const [showPrivacy, setShowPrivacy] = useState(false);
+  const showPrivacyRef = useRef(showPrivacy);
+  useEffect(() => {
+    showPrivacyRef.current = showPrivacy;
+  }, [showPrivacy]);
+
+  // Soft-keyboard inset tracking & Android hardware Back handling
+  useEffect(() => {
+    return installMobileViewport(() => {
+      if (showPrivacyRef.current) {
+        setShowPrivacy(false);
+        return true;
+      }
+      if (activeScreenRef.current !== Screen.DASHBOARD) {
+        setActiveScreen(Screen.DASHBOARD);
+        return true;
+      }
+      return false;
+    });
+  }, []);
+
   // Initialize native OS notifications and handle custom-scheme deep links (e.g. dukaan://auth/callback)
   useEffect(() => {
     void initNativeNotifications();
@@ -229,9 +253,6 @@ const AppContent: React.FC = () => {
   const walkthroughRef = useRef<WalkthroughTourHandle>(null);
   // One automatic eligibility check per page load, however many auth re-renders fire.
   const walkthroughGateRef = useRef<'idle' | 'checking' | 'started'>('idle');
-  // Opened from the consent line on the sign-in sheet, which renders over the
-  // modal rather than replacing the app.
-  const [showPrivacy, setShowPrivacy] = useState(false);
   const [currentUser, setCurrentUser] = useState<User | null>(() => {
     try {
       const cached = localStorage.getItem('dukan-auth-user');
@@ -396,7 +417,12 @@ const AppContent: React.FC = () => {
         // is only for stores that have never been set up. The fresh-sign-in
         // marker is one-shot, so a silent session restore stays silent.
         const freshSignIn = consumeFreshSignIn();
-        if (hasCompletedOnboarding(cloudData.profile)) {
+        const onboardingDone = hasCompletedOnboarding(cloudData.profile, {
+          productsCount: cloudData.products?.length ?? 0,
+          ordersCount: cloudData.orders?.length ?? 0,
+          profileFetchFailed: cloudData.profileFetchFailed,
+        });
+        if (onboardingDone) {
           localStorage.setItem(ONBOARDING_COMPLETE_KEY, 'true');
           setShowOnboarding(false);
           if (freshSignIn) {
@@ -740,6 +766,9 @@ const AppContent: React.FC = () => {
 
   // Real-time WhatsApp Baileys SSE listener + 2.5s robust polling fallback
   useEffect(() => {
+    const activeUserId = currentUser?.id;
+    if (!activeUserId) return;
+
     const unsubscribe = whatsappService.subscribeToEvents((event: WhatsAppEvent) => {
       if (event.type === 'dukan_new_order' && event.order) {
         const incomingOrder = normalizeIncomingOrder(event.order);
@@ -865,7 +894,7 @@ const AppContent: React.FC = () => {
       unsubscribe();
       clearInterval(pollInterval);
     };
-  }, [normalizeIncomingOrder]);
+  }, [normalizeIncomingOrder, currentUser?.id]);
 
   const handleDemoAdvance = useCallback((next: DemoOrderStep) => {
     setDemoStep(next);
@@ -895,7 +924,8 @@ const AppContent: React.FC = () => {
   }, []);
 
   const maybeStartWalkthrough = useCallback(async () => {
-    if (isWalkthroughCompleted()) return;
+    // Pause the guided tour inside the native mobile app while keeping Web intact.
+    if (isTauri() || isWalkthroughCompleted()) return;
     const eligible = await isNewSignupForWalkthrough();
     if (!eligible) return;
     walkthroughGateRef.current = 'started';
@@ -903,9 +933,9 @@ const AppContent: React.FC = () => {
     window.setTimeout(() => setIsWalkthroughActive(true), 500);
   }, []);
 
-  // The tour is compulsory for eligible accounts, so a reload mid-tour brings it
-  // back instead of letting it be skipped. Eligibility is still the DB cutoff.
+  // The tour is compulsory for eligible accounts on Web; paused inside Tauri mobile.
   useEffect(() => {
+    if (isTauri()) return;
     if (!currentUser) return;
     if (localStorage.getItem(ONBOARDING_COMPLETE_KEY) !== 'true') return;
     if (showOnboarding || isWalkthroughActive) return;
@@ -962,6 +992,8 @@ const AppContent: React.FC = () => {
   };
 
   const handleLogout = useCallback(async () => {
+    const leavingUserId = currentUserRef.current?.id;
+    await deactivatePushTokenInCloud(leavingUserId);
     await signOutUser();
     // The install id identifies this browser, not the account that just left, so
     // it has to outlive the logout — otherwise every logout looks like a brand
@@ -976,10 +1008,18 @@ const AppContent: React.FC = () => {
     clearLocalStore();
     localStorage.setItem('dukan-install-id', installId);
     try { localStorage.setItem(LANGUAGE_STORAGE_KEY, language); } catch { /* storage gone */ }
+    seenOrderIds.current.clear();
+    setOrders([]);
+    loadProducts([]);
+    setNewOrderForPopup(null);
+    setWelcomeBackName(null);
+    setShowOnboarding(false);
+    setSettingsSubScreen(null);
+    setActiveScreen(Screen.DASHBOARD);
     setCurrentUser(null);
     currentUserRef.current = null;
     setShowAuthModal(true);
-  }, []);
+  }, [loadProducts]);
 
   // A confirmation link owns the page it landed on: render the confirmation
   // screen instead of the app, so no "Sync Your Store" modal appears over it.
@@ -998,8 +1038,8 @@ const AppContent: React.FC = () => {
   }
 
   return (
-    <div className="min-h-screen bg-black flex justify-center">
-      <div className="w-full max-w-[460px] relative bg-black text-white shadow-[#ffffff1a] shadow-2xl flex flex-col min-h-screen" onClick={handleFirstInteraction}>
+    <div className="min-h-[100dvh] bg-black flex justify-center">
+      <div className="w-full max-w-[460px] relative bg-black text-white shadow-[#ffffff1a] shadow-2xl flex flex-col min-h-[100dvh]" onClick={handleFirstInteraction}>
         <>
           <main className="pb-[calc(4rem+env(safe-area-inset-bottom))] flex-1 overflow-y-auto hide-scrollbar">
             {renderScreen()}
@@ -1033,7 +1073,7 @@ const AppContent: React.FC = () => {
           ref={walkthroughRef}
           activeScreen={activeScreen}
           onNavigate={handleNavigation}
-          isTourActive={isWalkthroughActive && !showOnboarding && !showAuthModal && !newOrderForPopup && !welcomeBackName}
+          isTourActive={!isTauri() && isWalkthroughActive && !showOnboarding && !showAuthModal && !newOrderForPopup && !welcomeBackName}
           onTourEnd={() => {
             setIsWalkthroughActive(false);
             setSettingsSubScreen(null);

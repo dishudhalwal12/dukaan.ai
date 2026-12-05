@@ -4,6 +4,17 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
+API_BASE_VAL="$(grep -E '^VITE_API_BASE=' .env 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d '"' | tr -d "'" || true)"
+if [ -n "$API_BASE_VAL" ]; then
+  echo "==> Baked VITE_API_BASE: $API_BASE_VAL"
+  HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 4 "${API_BASE_VAL%/}/api/status" || echo "000")"
+  if [ "$HTTP_CODE" != "200" ]; then
+    echo "⚠️  WARNING: ${API_BASE_VAL%/}/api/status returned HTTP $HTTP_CODE (AI Insights & live bot features require an online backend tunnel)."
+  else
+    echo "✓  Backend tunnel reachable (HTTP 200)"
+  fi
+fi
+
 echo "==> 1/4 Building frontend bundle (npm run build)..."
 npm run build
 

@@ -202,8 +202,11 @@ INSIGHT RULES:
     // Only show the error card if no insights at all were successfully yielded
     if (yieldedCount === 0) {
       const errorString = JSON.stringify(error);
+      const isNetworkOffline = /failed to fetch|networkerror|load failed|aborted|offline|err_ngrok|404|502|503/i.test(detail);
       let title = translate('insights_error_title');
-      let description = `${translate('insights_error_description')} (${detail})`;
+      let description = isNetworkOffline
+        ? 'Store server is offline right now. Reconnect your bot tunnel and tap Retry.'
+        : `${translate('insights_error_description')} (${detail})`;
 
       if (errorString.includes('429') || errorString.includes('RESOURCE_EXHAUSTED')) {
         title = translate('insights_quota_title');

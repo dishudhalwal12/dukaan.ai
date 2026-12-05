@@ -3,6 +3,7 @@ import { Order } from '../types.ts';
 import { XIcon } from './Icons.tsx';
 import CelebrationEffect from './CelebrationEffect.tsx';
 import { buildUpiQrUrl, STORE_UPI_ID } from '../utils/upi.ts';
+import { useAndroidBackClose } from '../utils/mobileViewport.ts';
 
 interface UpiQrCodeModalProps {
   isOpen: boolean;
@@ -13,6 +14,7 @@ interface UpiQrCodeModalProps {
 
 const UpiQrCodeModal: React.FC<UpiQrCodeModalProps> = ({ isOpen, onClose, onDone, order }) => {
   const [isCelebrating, setIsCelebrating] = useState(false);
+  useAndroidBackClose(isOpen && !isCelebrating, onClose);
 
   const qrCodeUrl = useMemo(() => buildUpiQrUrl(order), [order]);
 
@@ -35,7 +37,7 @@ const UpiQrCodeModal: React.FC<UpiQrCodeModalProps> = ({ isOpen, onClose, onDone
         aria-hidden="true"
       />
       <div
-        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-50 transform transition-transform duration-300 ease-in-out ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
+        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-50 transform transition-transform duration-300 ease-in-out max-h-[90dvh] overflow-y-auto overscroll-contain pb-[calc(1.25rem+env(safe-area-inset-bottom))] ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="qr-modal-title"
@@ -45,7 +47,7 @@ const UpiQrCodeModal: React.FC<UpiQrCodeModalProps> = ({ isOpen, onClose, onDone
           <h3 id="qr-modal-title" className="text-lg font-bold text-white">
             {isCelebrating ? "Payment Successful!" : "Scan to Pay"}
           </h3>
-          <button onClick={onClose} className="text-neutral-400 hover:text-white" aria-label="Close" disabled={isCelebrating}>
+          <button onClick={onClose} className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center text-neutral-400 hover:text-white" aria-label="Close" disabled={isCelebrating}>
             <XIcon className="w-6 h-6" />
           </button>
         </div>

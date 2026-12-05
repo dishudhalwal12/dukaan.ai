@@ -5,6 +5,7 @@ import { XIcon, WhatsAppIcon } from './Icons.tsx';
 import { isTauri, openExternalUrl } from '../utils/nativeBridge.ts';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
 import { useSwipeToAccept } from '../hooks/useSwipeToAccept.ts';
+import { useAndroidBackClose } from '../utils/mobileViewport.ts';
 import UpiQrCodeModal from './UpiQrCodeModal.tsx';
 
 interface OrderDetailsModalProps {
@@ -17,6 +18,7 @@ interface OrderDetailsModalProps {
 const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, order, onUpdateStatus }) => {
   const [timeLeft, setTimeLeft] = useState(600); 
   const [showQrModal, setShowQrModal] = useState(false);
+  useAndroidBackClose(isOpen && !showQrModal, onClose);
   const timerIntervalRef = useRef<number | null>(null);
   const { t } = useLanguage();
 
@@ -179,7 +181,7 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
               <h3 id="order-details-title" className="text-lg font-bold text-white">
                 Order {order.id}
               </h3>
-              <button onClick={onClose} className="text-neutral-400 hover:text-white" aria-label="Close">
+              <button onClick={onClose} className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center text-neutral-400 hover:text-white" aria-label="Close">
                 <XIcon className="w-6 h-6" />
               </button>
             </div>

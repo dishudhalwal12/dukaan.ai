@@ -13,6 +13,7 @@ import { hasSupportWhatsApp, supportTelHref } from '../config/support.ts';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
 import { resolveProfileImage } from '../utils/profileImage.ts';
 import { isTauri, openExternalUrl } from '../utils/nativeBridge.ts';
+import { useAndroidBackClose } from '../utils/mobileViewport.ts';
 
 const SettingsHeader: React.FC = () => {
     const { t } = useLanguage();
@@ -78,6 +79,7 @@ const SettingsItem: React.FC<SettingsItemProps> = ({ icon, label, onClick, custo
 );
 
 const ContactSupportModal: React.FC<{ isOpen: boolean; onClose: () => void }> = ({ isOpen, onClose }) => {
+    useAndroidBackClose(isOpen, onClose);
     useEffect(() => {
         const mainElement = document.querySelector('main');
         if (isOpen) {
@@ -98,7 +100,7 @@ const ContactSupportModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
             aria-hidden="true"
           />
           <div
-            className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-40 transform transition-transform duration-300 ease-in-out ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
+            className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-40 transform transition-transform duration-300 ease-in-out pb-[calc(1.5rem+env(safe-area-inset-bottom))] ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
             role="dialog"
             aria-modal="true"
             aria-labelledby="contact-support-title"
@@ -106,7 +108,7 @@ const ContactSupportModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
           >
             <div className="flex justify-between items-center mb-6">
               <h3 id="contact-support-title" className="text-lg font-bold text-white">Contact Support</h3>
-              <button onClick={onClose} className="text-neutral-400 hover:text-white" aria-label="Close">
+              <button onClick={onClose} className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center text-neutral-400 hover:text-white" aria-label="Close">
                 <XIcon className="w-6 h-6" />
               </button>
             </div>
@@ -170,16 +172,18 @@ const MainSettings: React.FC<{
                   </div>
               </div>
 
-              <div>
-                  <h3 className="text-neutral-400 text-sm font-bold uppercase tracking-wider px-2 pb-2">{t('settings_walkthrough_section')}</h3>
-                  <div className="space-y-2">
-                      <SettingsItem 
-                        icon="explore" 
-                        label={t('settings_walkthrough')} 
-                        onClick={onStartWalkthrough} 
-                      />
-                  </div>
-              </div>
+              {!isTauri() && (
+                <div>
+                    <h3 className="text-neutral-400 text-sm font-bold uppercase tracking-wider px-2 pb-2">{t('settings_walkthrough_section')}</h3>
+                    <div className="space-y-2">
+                        <SettingsItem 
+                          icon="explore" 
+                          label={t('settings_walkthrough')} 
+                          onClick={onStartWalkthrough} 
+                        />
+                    </div>
+                </div>
+              )}
 
               <div>
                   <h3 className="text-neutral-400 text-sm font-bold uppercase tracking-wider px-2 pb-2">{t('settings_support')}</h3>
@@ -266,12 +270,13 @@ const SettingsScreen: React.FC<SettingsScreenProps> = ({
     }
   }, [initialSubScreen]);
 
-  const renderContent = () => {
-    const handleBack = () => {
-        setActiveSubScreen(null);
-        setProfileKey(k => k + 1); // Force re-mount of MainSettings to refresh profile info
-    };
+  const handleBack = () => {
+    setActiveSubScreen(null);
+    setProfileKey(k => k + 1); // Force re-mount of MainSettings to refresh profile info
+  };
+  useAndroidBackClose(Boolean(activeSubScreen), handleBack);
 
+  const renderContent = () => {
     switch(activeSubScreen) {
         case 'profile':
             return <EditProfileScreen onBack={handleBack} currentUser={currentUser} onOpenAuth={onOpenAuth} />;

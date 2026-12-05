@@ -154,16 +154,38 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ orders, onModalStateC
           </div>
           <div className="space-y-4">
             {error ? (
-                <InsightCard icon="error" title={t('generic_error')} description={error} />
+                <div className="space-y-3">
+                  <InsightCard icon="error" title={t('generic_error')} description={error} />
+                  <button
+                    type="button"
+                    onClick={refreshInsights}
+                    disabled={isLoadingInsights}
+                    className="w-full min-h-[44px] bg-[#1A1A1A] border border-neutral-700 text-[#E6E6FA] font-semibold text-sm rounded-xl hover:bg-[#252528] transition-colors flex items-center justify-center gap-2"
+                  >
+                    <span className="material-symbols-outlined text-lg">refresh</span>
+                    Retry Insights
+                  </button>
+                </div>
             ) : (
               <>
                 {insights.map((insight, index) => (
-                  <InsightCard
-                    key={index}
-                    icon={insight.icon}
-                    title={insight.title}
-                    description={insight.description}
-                  />
+                  <div key={index} className="space-y-2">
+                    <InsightCard
+                      icon={insight.icon}
+                      title={insight.title}
+                      description={insight.description}
+                    />
+                    {insight.icon === 'error' && !isLoadingInsights && (
+                      <button
+                        type="button"
+                        onClick={refreshInsights}
+                        className="w-full min-h-[44px] bg-[#1A1A1A] border border-neutral-700 text-[#E6E6FA] font-semibold text-sm rounded-xl hover:bg-[#252528] transition-colors flex items-center justify-center gap-2"
+                      >
+                        <span className="material-symbols-outlined text-lg">refresh</span>
+                        Retry Insights
+                      </button>
+                    )}
+                  </div>
                 ))}
                 {isLoadingInsights && Array.from({ length: Math.max(0, 5 - insights.length) }).map((_, index) => (
                   <InsightSkeleton key={`skel-${index}`} />

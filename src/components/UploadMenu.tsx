@@ -3,6 +3,7 @@ import { CameraIcon, DocumentIcon, WhatsAppIcon, XIcon } from './Icons.tsx';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
 import { processPhotoBill, processCsvFile, processWhatsAppMessage } from '../services/uploadService.ts';
 import { Order } from '../types.ts';
+import { useAndroidBackClose } from '../utils/mobileViewport.ts';
 
 interface UploadMenuProps {
   isOpen: boolean;
@@ -18,6 +19,12 @@ const UploadMenu: React.FC<UploadMenuProps> = ({ isOpen, onClose, onAddOrders })
   const csvInputRef = useRef<HTMLInputElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
   const { t } = useLanguage();
+  useAndroidBackClose(isOpen && !isProcessing, () => {
+    setShowWhatsAppInstructions(false);
+    setWaText('');
+    setErrorMsg('');
+    onClose();
+  });
 
   useEffect(() => {
     const mainElement = document.querySelector('main');
@@ -136,13 +143,13 @@ const UploadMenu: React.FC<UploadMenuProps> = ({ isOpen, onClose, onAddOrders })
         onClick={handleClose}
       />
       <div
-        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-40 transform transition-transform duration-300 ease-in-out ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
+        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-40 transform transition-transform duration-300 ease-in-out max-h-[85dvh] overflow-y-auto overscroll-contain pb-[calc(1.25rem+env(safe-area-inset-bottom)+var(--kb-height,0px))] ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
       >
         {!showWhatsAppInstructions ? (
           <>
             <div className="flex justify-between items-center mb-4">
               <h3 className="text-lg font-bold text-white">{t('upload_data')}</h3>
-              <button onClick={handleClose} className="text-neutral-400 hover:text-white">
+              <button onClick={handleClose} className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center text-neutral-400 hover:text-white" aria-label="Close">
                 <XIcon className="w-6 h-6" />
               </button>
             </div>
@@ -189,7 +196,7 @@ const UploadMenu: React.FC<UploadMenuProps> = ({ isOpen, onClose, onAddOrders })
             <p className="text-neutral-300 mb-4">{t('whatsapp_ready_desc') || 'Paste your WhatsApp order text below.'}</p>
             
             <textarea
-              className="w-full h-32 p-3 rounded-lg bg-[#2D2D2D] text-white border-none outline-none resize-none mb-3 placeholder-neutral-500"
+              className="w-full h-32 p-3 rounded-lg bg-[#2D2D2D] text-white text-base border-none outline-none resize-none mb-3 placeholder-neutral-500"
               placeholder="e.g. 1x Milk 50rs, 2x Bread 40rs"
               value={waText}
               onChange={(e) => setWaText(e.target.value)}

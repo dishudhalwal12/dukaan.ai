@@ -1,6 +1,7 @@
 import React from 'react';
 import { XIcon, WhatsAppIcon } from './Icons.tsx';
 import { openExternalUrl } from '../utils/nativeBridge.ts';
+import { useAndroidBackClose } from '../utils/mobileViewport.ts';
 
 interface UpstockMessageModalProps {
   isOpen: boolean;
@@ -10,6 +11,7 @@ interface UpstockMessageModalProps {
 }
 
 const UpstockMessageModal: React.FC<UpstockMessageModalProps> = ({ isOpen, onClose, message, whatsappUrl }) => {
+  useAndroidBackClose(isOpen, onClose);
   
   const handleCopy = () => {
     navigator.clipboard.writeText(message).then(() => {
@@ -34,7 +36,7 @@ const UpstockMessageModal: React.FC<UpstockMessageModalProps> = ({ isOpen, onClo
         aria-hidden="true"
       />
       <div
-        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-50 transform transition-transform duration-300 ease-in-out ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
+        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-50 transform transition-transform duration-300 ease-in-out max-h-[85dvh] overflow-y-auto overscroll-contain pb-[calc(1.25rem+env(safe-area-inset-bottom))] ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="upstock-message-modal-title"
@@ -43,7 +45,7 @@ const UpstockMessageModal: React.FC<UpstockMessageModalProps> = ({ isOpen, onClo
           <h3 id="upstock-message-modal-title" className="text-lg font-bold text-white">
             Ready to Upstock
           </h3>
-          <button onClick={onClose} className="text-neutral-400 hover:text-white" aria-label="Close">
+          <button onClick={onClose} className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center text-neutral-400 hover:text-white" aria-label="Close">
             <XIcon className="w-6 h-6" />
           </button>
         </div>

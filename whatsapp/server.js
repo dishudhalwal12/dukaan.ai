@@ -21,6 +21,12 @@ import { corsOptionsFor, parseOrigins, FIRST_PARTY_ORIGINS } from './corsPolicy.
 import { buildUpstreamRequest, resolveModelConfig } from './aiProxy.js';
 import { resolveLocation } from './locationFetcher.js';
 import { transcribeAudioMessage } from './audioTranscriber.js';
+import {
+  securityHeadersMiddleware,
+  isOrderMutationAuthorized,
+  validateWebhookUrl,
+  createRateLimiter,
+} from './security.js';
 
 // Load Baileys from cloned directory
 import {
@@ -53,10 +59,17 @@ let n8nWebhookUrl = process.env.N8N_WEBHOOK_URL || '';
 // Only the origins this app is actually served from may call the API; a
 // wildcard let any website read a shopkeeper's orders. The first-party domains
 // are always present so a stale panel env cannot take the POS offline.
+app.use(securityHeadersMiddleware);
 const corsOrigins = [...new Set([...FIRST_PARTY_ORIGINS, ...parseOrigins(process.env.CORS_ORIGINS)])];
 app.use(cors(corsOptionsFor({ allowedOrigins: corsOrigins })));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
+
+const apiRateLimiter = createRateLimiter({ windowMs: 60_000, max: 180 });
+const aiRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
+app.use('/api', apiRateLimiter);
+app.use('/api/ai', aiRateLimiter);
+app.use('/api/dukan/ai-test', aiRateLimiter);
 
 // This API sits on a public tunnel, so every /api route passes the policy in
 // apiAuth.js before a handler can run. See that file for the route table.
@@ -239,7 +252,7 @@ if (OPS_ENABLED) {
       res.json({ success: true, code });
     } catch (err) {
       console.error('[Baileys] Local-ops pairing code error:', err?.message || err);
-      res.status(500).json({ error: err?.message || 'Failed to request pairing code' });
+      res.status(500).json({ error: 'Failed to request pairing code' });
     }
   });
 }
@@ -742,7 +755,8 @@ app.post('/api/refresh-qr', async (req, res) => {
     initWhatsApp();
     res.json({ success: true, message: 'Refreshing QR code...' });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[Baileys] Failed to refresh QR:', err?.message || err);
+    res.status(500).json({ error: 'Failed to refresh QR code' });
   }
 });
 
@@ -764,7 +778,7 @@ app.post('/api/pairing-code', async (req, res) => {
     res.json({ success: true, code });
   } catch (err) {
     console.error('[Baileys] Failed to generate pairing code:', err);
-    res.status(500).json({ error: err.message || 'Failed to request pairing code' });
+    res.status(500).json({ error: 'Failed to request pairing code' });
   }
 });
 
@@ -819,7 +833,7 @@ app.post('/api/send', async (req, res) => {
     });
   } catch (err) {
     console.error(`[API Send] Failed to send message to ${jid}:`, err);
-    res.status(500).json({ error: err.message || 'Failed to send message' });
+    res.status(500).json({ error: 'Failed to send message' });
   }
 });
 
@@ -847,8 +861,12 @@ app.get('/api/webhook', (req, res) => {
 });
 
 app.post('/api/webhook', (req, res) => {
-  const { webhookUrl } = req.body;
-  n8nWebhookUrl = (webhookUrl || '').trim();
+  const { webhookUrl } = req.body || {};
+  const check = validateWebhookUrl(webhookUrl);
+  if (!check.valid) {
+    return res.status(400).json({ error: check.error });
+  }
+  n8nWebhookUrl = check.url;
 
   // Update .env file
   try {
@@ -872,6 +890,10 @@ app.post('/api/webhook', (req, res) => {
 app.post('/api/webhook/test', async (req, res) => {
   if (!n8nWebhookUrl) {
     return res.status(400).json({ error: 'No n8n Webhook URL configured' });
+  }
+  const check = validateWebhookUrl(n8nWebhookUrl);
+  if (!check.valid || !check.url) {
+    return res.status(400).json({ error: check.error || 'Invalid webhook URL' });
   }
 
   const testPayload = {
@@ -914,9 +936,10 @@ app.post('/api/webhook/test', async (req, res) => {
       durationMs: duration,
     });
   } catch (err) {
+    console.error('[Webhook Test] Request failed:', err?.message || err);
     res.status(500).json({
       success: false,
-      error: err.message,
+      error: 'Webhook test request failed',
     });
   }
 });
@@ -1066,7 +1089,8 @@ app.post('/api/dukan/ai-test', async (req, res) => {
         durationMs
       });
     } catch (err) {
-      return res.status(500).json({ success: false, error: err.message });
+      console.error('[AI Test Groq] Error:', err?.message || err);
+      return res.status(500).json({ success: false, error: 'AI connectivity test failed' });
     }
   }
 
@@ -1114,7 +1138,8 @@ app.post('/api/dukan/ai-test', async (req, res) => {
       durationMs
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    console.error('[AI Test OpenRouter] Error:', err?.message || err);
+    res.status(500).json({ success: false, error: 'AI connectivity test failed' });
   }
 });
 
@@ -1191,6 +1216,7 @@ app.get('/api/dukan/stats', (req, res) => {
 app.post('/api/dukan/orders/:id/accept', async (req, res) => {
   const existing = dukanOrders.getById(req.params.id);
   if (!existing) return res.status(404).json({ error: 'Order not found' });
+  if (!isOrderMutationAuthorized(req, existing)) return res.status(403).json({ error: 'forbidden' });
   if (dukanOrders.isFinalStatus(existing.status)) {
     return res.status(409).json({ error: 'order_already_final', status: existing.status });
   }
@@ -1214,6 +1240,7 @@ app.post('/api/dukan/orders/:id/accept', async (req, res) => {
 app.post('/api/dukan/orders/:id/ready', async (req, res) => {
   const existing = dukanOrders.getById(req.params.id);
   if (!existing) return res.status(404).json({ error: 'Order not found' });
+  if (!isOrderMutationAuthorized(req, existing)) return res.status(403).json({ error: 'forbidden' });
   if (dukanOrders.isFinalStatus(existing.status)) {
     return res.status(409).json({ error: 'order_already_final', status: existing.status });
   }
@@ -1242,6 +1269,7 @@ app.post('/api/dukan/orders/:id/ready', async (req, res) => {
 app.post('/api/dukan/orders/:id/delivered', async (req, res) => {
   const existing = dukanOrders.getById(req.params.id);
   if (!existing) return res.status(404).json({ error: 'Order not found' });
+  if (!isOrderMutationAuthorized(req, existing)) return res.status(403).json({ error: 'forbidden' });
   if (dukanOrders.isFinalStatus(existing.status)) {
     return res.status(409).json({ error: 'order_already_final', status: existing.status });
   }
@@ -1268,6 +1296,7 @@ app.post('/api/dukan/orders/:id/delivered', async (req, res) => {
 app.post('/api/dukan/orders/:id/reject', async (req, res) => {
   const existing = dukanOrders.getById(req.params.id);
   if (!existing) return res.status(404).json({ error: 'Order not found' });
+  if (!isOrderMutationAuthorized(req, existing)) return res.status(403).json({ error: 'forbidden' });
   if (dukanOrders.isFinalStatus(existing.status)) {
     return res.status(409).json({ error: 'order_already_final', status: existing.status });
   }

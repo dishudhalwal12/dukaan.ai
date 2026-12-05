@@ -11,7 +11,7 @@ export const isTauri = (): boolean =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 const ORDER_CHANNEL_ID = 'dukan-orders';
-const ALERTS_CHANNEL_ID = 'dukaan_alerts';
+const ALERTS_CHANNEL_ID = 'dukaan_alerts_v2';
 
 let channelReady = false;
 
@@ -71,7 +71,7 @@ export async function initNativeNotifications(): Promise<void> {
         },
         {
           id: ALERTS_CHANNEL_ID,
-          name: 'Dukaan Alerts',
+          name: 'Dukaan Orders & Alerts',
           description: 'Orders and announcements from Dukaan',
         },
       ]) {

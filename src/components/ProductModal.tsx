@@ -5,6 +5,7 @@ import { useProducts } from '../contexts/ProductContext.tsx';
 import { resizeImage } from '../utils/image.ts';
 import { isValidStockInput, normalizeStock } from '../utils/stock.ts';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
+import { useAndroidBackClose } from '../utils/mobileViewport.ts';
 
 interface ProductModalProps {
   isOpen: boolean;
@@ -24,6 +25,7 @@ const ProductModal: React.FC<ProductModalProps> = ({ isOpen, onClose, productToE
   const [isProcessingImage, setIsProcessingImage] = useState(false);
   
   const fileInputRef = useRef<HTMLInputElement>(null);
+  useAndroidBackClose(isOpen, onClose);
 
   // Upstock feature state and logic
   const lowStockItems = products.filter(p => p.stock < 10);
@@ -125,7 +127,7 @@ const ProductModal: React.FC<ProductModalProps> = ({ isOpen, onClose, productToE
         aria-hidden="true"
       />
       <div
-        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-40 transform transition-transform duration-300 ease-in-out ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
+        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-40 transform transition-transform duration-300 ease-in-out max-h-[85dvh] overflow-y-auto overscroll-contain pb-[calc(1.25rem+env(safe-area-inset-bottom)+var(--kb-height,0px))] ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="product-modal-title"
@@ -134,7 +136,7 @@ const ProductModal: React.FC<ProductModalProps> = ({ isOpen, onClose, productToE
           <h3 id="product-modal-title" className="text-lg font-bold text-white">
             {productToEdit ? t('edit_product') : t('add_new_product')}
           </h3>
-          <button onClick={onClose} className="text-neutral-400 hover:text-white" aria-label="Close">
+          <button onClick={onClose} className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center text-neutral-400 hover:text-white" aria-label="Close">
             <XIcon className="w-6 h-6" />
           </button>
         </div>
@@ -153,21 +155,21 @@ const ProductModal: React.FC<ProductModalProps> = ({ isOpen, onClose, productToE
              <input type="file" ref={fileInputRef} onChange={handleFileChange} accept="image/*" className="hidden" />
             <div className="w-full">
                 <label htmlFor="product-name" className="text-sm font-medium text-neutral-400">Product Name</label>
-                <input id="product-name" type="text" value={name} onChange={e => setName(e.target.value)} className="w-full bg-[#2D2D2D] mt-1 text-white rounded-md p-2 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
+                <input id="product-name" type="text" value={name} onChange={e => setName(e.target.value)} className="w-full bg-[#2D2D2D] mt-1 text-white text-base rounded-md p-2.5 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
             </div>
           </div>
           <div>
             <label htmlFor="price" className="text-sm font-medium text-neutral-400">Price (₹)</label>
-            <input id="price" type="number" value={price} onChange={e => setPrice(e.target.value)} className="w-full bg-[#2D2D2D] mt-1 text-white rounded-md p-2 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
+            <input id="price" type="number" step="0.01" inputMode="decimal" value={price} onChange={e => setPrice(e.target.value)} className="w-full bg-[#2D2D2D] mt-1 text-white text-base rounded-md p-2.5 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
           </div>
           <div className="grid grid-cols-2 gap-4">
             <div>
               <label htmlFor="stock" className="text-sm font-medium text-neutral-400">Stock</label>
-              <input id="stock" type="number" min="0" step="1" inputMode="numeric" value={stock} onChange={e => setStock(e.target.value)} className="w-full bg-[#2D2D2D] mt-1 text-white rounded-md p-2 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
+              <input id="stock" type="number" min="0" step="1" inputMode="numeric" value={stock} onChange={e => setStock(e.target.value)} className="w-full bg-[#2D2D2D] mt-1 text-white text-base rounded-md p-2.5 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
             </div>
             <div>
               <label htmlFor="unit" className="text-sm font-medium text-neutral-400">Unit</label>
-              <input id="unit" type="text" value={stockUnit} onChange={e => setStockUnit(e.target.value)} className="w-full bg-[#2D2D2D] mt-1 text-white rounded-md p-2 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" />
+              <input id="unit" type="text" value={stockUnit} onChange={e => setStockUnit(e.target.value)} className="w-full bg-[#2D2D2D] mt-1 text-white text-base rounded-md p-2.5 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" />
             </div>
           </div>
           

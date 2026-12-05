@@ -488,10 +488,19 @@
       return `${Math.floor(sec / 86400)} days ago`;
     }
 
+    function getAdminToken() {
+      return document.querySelector('meta[name="dukaan-admin-token"]')?.getAttribute('content') || '';
+    }
+
     async function api(path, options = {}) {
+      const token = getAdminToken();
       const res = await fetch(`${API_BASE}${path}`, {
         ...options,
-        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'X-Admin-Token': token } : {}),
+          ...(options.headers || {}),
+        },
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok && !data.setupRequired) {

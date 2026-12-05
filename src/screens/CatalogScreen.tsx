@@ -42,21 +42,21 @@ const SearchAndAdd: React.FC<{
             </div>
             <button 
                 onClick={onUnity}
-                className="relative p-2.5 bg-[#1A1A1A] text-white rounded-full border border-[#2D2D2D] hover:bg-neutral-800 transition-colors"
+                className="relative min-w-[44px] min-h-[44px] flex items-center justify-center p-2.5 bg-[#1A1A1A] text-white rounded-full border border-[#2D2D2D] hover:bg-neutral-800 transition-colors"
                 aria-label={t('button_unity_deals')}
             >
                 <span className="material-symbols-outlined">groups</span>
             </button>
             <button 
                 onClick={onUpstock}
-                className="relative p-2.5 bg-[#1A1A1A] text-white rounded-full border border-[#2D2D2D] hover:bg-neutral-800 transition-colors"
+                className="relative min-w-[44px] min-h-[44px] flex items-center justify-center p-2.5 bg-[#1A1A1A] text-white rounded-full border border-[#2D2D2D] hover:bg-neutral-800 transition-colors"
                  aria-label="Upstock from supplier"
             >
                 <span className="material-symbols-outlined">local_shipping</span>
             </button>
             <button 
                 onClick={onAdd}
-                className="p-2.5 bg-[#E6E6FA] text-black rounded-full hover:opacity-90 transition-opacity"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center p-2.5 bg-[#E6E6FA] text-black rounded-full hover:opacity-90 transition-opacity"
                 aria-label="Add new product"
             >
                 <span className="material-symbols-outlined">add</span>
@@ -83,15 +83,15 @@ const ProductCard: React.FC<{ product: Product; onEdit: () => void, onDelete: ()
     return (
         <div className="bg-[#1A1A1A] rounded-xl flex items-center p-3 gap-3">
             <img src={product.imageUrl} alt={product.name} className="w-16 h-16 rounded-lg object-cover bg-neutral-700" />
-            <div className="flex-1">
-                <p className="font-bold text-white">{t(product.name)}</p>
+            <div className="flex-1 min-w-0">
+                <p className="font-bold text-white truncate">{t(product.name)}</p>
                 <p className="text-sm text-neutral-400">{product.price}</p>
                 <p className={`text-sm font-semibold ${product.stock < 10 ? 'text-red-400' : product.stock > 10 ? 'text-green-400' : 'text-neutral-300'}`}>
                     Stock: {product.stock} {product.stockUnit}
                 </p>
             </div>
             <div className="relative" ref={menuRef}>
-                <button onClick={() => setIsMenuOpen(prev => !prev)} className="p-2 text-neutral-400 rounded-full hover:bg-[#2D2D2D]">
+                <button onClick={() => setIsMenuOpen(prev => !prev)} className="min-w-[44px] min-h-[44px] flex items-center justify-center p-2 text-neutral-400 rounded-full hover:bg-[#2D2D2D]" aria-label="Product options">
                     <span className="material-symbols-outlined">more_vert</span>
                 </button>
                 {isMenuOpen && (

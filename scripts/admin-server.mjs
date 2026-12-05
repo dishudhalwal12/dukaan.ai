@@ -10,6 +10,7 @@
  */
 
 import http from 'node:http';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -107,31 +108,53 @@ try {
 }
 
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+export const ADMIN_SESSION_TOKEN = randomBytes(32).toString('hex');
 const ALLOWED_ORIGINS = new Set([
   `http://127.0.0.1:${PORT}`,
   `http://localhost:${PORT}`,
-  'null', // Allows opening ~/Downloads/dukaan-admin.html directly via file://
 ]);
 
 export function isLoopbackAddress(addr) {
   return LOOPBACK_ADDRS.has(String(addr || '').trim());
 }
 
-function applyCors(req, res) {
+export function isAllowedAdminHost(hostHeader, port = PORT) {
+  const normalized = String(hostHeader || '').trim().toLowerCase();
+  return normalized === `127.0.0.1:${port}` || normalized === `localhost:${port}`;
+}
+
+export function hasValidAdminToken(providedToken) {
+  const provided = String(providedToken || '').trim();
+  if (!provided) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(ADMIN_SESSION_TOKEN, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+function applyCors(req, res, port = PORT) {
   const origin = req.headers.origin;
   if (!origin) return true;
-  if (ALLOWED_ORIGINS.has(origin)) {
+  if (
+    ALLOWED_ORIGINS.has(origin) ||
+    origin === `http://127.0.0.1:${port}` ||
+    origin === `http://localhost:${port}`
+  ) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Admin-Token');
     return true;
   }
   return false;
 }
 
 function sendJson(res, status, data) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
   res.end(JSON.stringify(data));
 }
 
@@ -788,8 +811,14 @@ async function handleApi(req, res, pathname, urlObj) {
         android: {
           priority: 'high',
           notification: {
-            channelId: 'dukaan_alerts',
+            channelId: 'dukaan_alerts_v2',
+            icon: 'ic_stat_dukaan',
+            color: '#000000',
             sound: 'default',
+            defaultSound: true,
+            defaultVibrateTimings: true,
+            visibility: 'public',
+            notificationPriority: 'PRIORITY_MAX',
           },
         },
         data: {
@@ -874,15 +903,24 @@ async function handleApi(req, res, pathname, urlObj) {
 
 export function createAdminServer() {
   return http.createServer(async (req, res) => {
+    const localPort = req.socket?.localPort || PORT;
+
     // Security invariant: refuse any non-loopback socket.
     if (!isLoopbackAddress(req.socket?.remoteAddress)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ error: 'Forbidden: localhost only' }));
       return;
     }
 
-    if (!applyCors(req, res)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
+    // Prevent DNS rebinding via spoofed Host headers.
+    if (!isAllowedAdminHost(req.headers.host, localPort)) {
+      res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ error: 'Forbidden host' }));
+      return;
+    }
+
+    if (!applyCors(req, res, localPort)) {
+      res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ error: 'Forbidden origin' }));
       return;
     }
@@ -893,23 +931,41 @@ export function createAdminServer() {
       return;
     }
 
-    const urlObj = new URL(req.url || '/', `http://${HOST}:${PORT}`);
+    const urlObj = new URL(req.url || '/', `http://${HOST}:${localPort}`);
     const pathname = urlObj.pathname;
 
     if (pathname === '/' && req.method === 'GET') {
-      const html = readFileSync(DASHBOARD_HTML_PATH, 'utf8');
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      const rawHtml = readFileSync(DASHBOARD_HTML_PATH, 'utf8');
+      const tokenMeta = `<meta name="dukaan-admin-token" content="${ADMIN_SESSION_TOKEN}" />`;
+      const html = rawHtml.includes('</head>')
+        ? rawHtml.replace('</head>', `  ${tokenMeta}\n</head>`)
+        : `${tokenMeta}\n${rawHtml}`;
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+      });
       res.end(html);
       return;
     }
 
     if (pathname.startsWith('/api/admin/')) {
+      if (!hasValidAdminToken(req.headers['x-admin-token'])) {
+        return sendJson(res, 401, { error: 'Unauthorized: missing or invalid X-Admin-Token' });
+      }
+      if (['POST', 'PATCH', 'DELETE', 'PUT'].includes(req.method || '')) {
+        const contentType = String(req.headers['content-type'] || '').toLowerCase();
+        if (!contentType.includes('application/json')) {
+          return sendJson(res, 415, { error: 'Unsupported Media Type: application/json required' });
+        }
+      }
       try {
         await handleApi(req, res, pathname, urlObj);
       } catch (err) {
         console.error('[AdminServer Error]:', err);
         if (!res.headersSent) {
-          sendJson(res, 500, { error: err?.message || 'Internal server error' });
+          sendJson(res, 500, { error: 'Internal server error' });
         }
       }
       return;

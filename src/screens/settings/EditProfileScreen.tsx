@@ -175,7 +175,7 @@ const EditProfileScreen: React.FC<{
     return (
         <div>
             <SettingsSubHeader title={t('edit_profile_title')} onBack={onBack} onSave={handleSave} isSaving={isSaving} />
-            <div data-tour="edit-profile-tour" className="p-4 space-y-8">
+            <div data-tour="edit-profile-tour" className="p-4 pb-[calc(7rem+var(--kb-height,0px))] space-y-8">
                 <SyncStatusCard currentUser={currentUser} onOpenAuth={onOpenAuth} />
                 <div className="relative h-48 overflow-hidden rounded-2xl border border-white/10 bg-[#101012]">
                     <video
@@ -200,7 +200,7 @@ const EditProfileScreen: React.FC<{
                                  <div className="w-10 h-10 border-4 border-white border-t-transparent rounded-full animate-spin"></div>
                                )}
                             </div>
-                            <button onClick={handleEditPhotoClick} className="absolute bottom-1 right-1 h-8 w-8 bg-[#E6E6FA] rounded-full flex items-center justify-center text-black">
+                            <button onClick={handleEditPhotoClick} className="absolute -bottom-1 -right-1 h-11 w-11 bg-[#E6E6FA] rounded-full flex items-center justify-center text-black shadow-md" aria-label="Edit profile photo">
                                 <span className="material-symbols-outlined text-lg">edit</span>
                             </button>
                             <input
