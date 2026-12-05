@@ -4,6 +4,8 @@
  * app handles the custom scheme.
  */
 
+import { isTauri, openExternalUrl } from './nativeBridge.ts';
+
 export type MailTarget = 'app' | 'web';
 
 export const GMAIL_APP_URL = 'googlegmail://';
@@ -32,6 +34,11 @@ export const shouldCancelMailFallback = (visibilityState: string): boolean =>
  */
 export const openMailApp = (): void => {
   if (typeof window === 'undefined') return;
+
+  if (isTauri()) {
+    void openExternalUrl(GMAIL_APP_URL).catch(() => openExternalUrl(GMAIL_WEB_URL));
+    return;
+  }
 
   if (mailTargetFor(navigator.userAgent) === 'web') {
     window.open(GMAIL_WEB_URL, '_blank', 'noopener');

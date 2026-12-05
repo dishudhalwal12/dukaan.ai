@@ -19,8 +19,10 @@ import Toast from './components/Toast.tsx';
 import AuthModal from './components/AuthModal.tsx';
 import WelcomeBackModal from './components/WelcomeBackModal.tsx';
 import EmailConfirmScreen from './components/EmailConfirmScreen.tsx';
-import { captureEmailConfirmParams } from './utils/confirmLink.ts';
+import { captureEmailConfirmParams, readEmailConfirmParams } from './utils/confirmLink.ts';
 import type { ConfirmParams } from './utils/confirmLink.ts';
+import { supabase, isSupabaseConfigured } from './supabase.ts';
+import { initNativeNotifications, notifyNewOrder, triggerHaptic, registerDeepLinkListener } from './utils/nativeBridge.ts';
 import { listenToAuthState, signOutUser, User, getAuthUrlError, isOAuthPending, clearOAuthPending } from './services/auth.ts';
 import { syncOrdersToCloud, syncOnLogin, syncDeviceSessionOnceForAppLoad, syncMerchantPreferencesOnceForAppLoad, syncUserIdentityOnceForAppLoad, isNewSignupForWalkthrough, fetchOrdersFromCloud, updateOrderStatusInCloud } from './services/cloudSync.ts';
 import { hasStoreLocation, saveStoreLocation } from './utils/location.ts';
@@ -130,6 +132,61 @@ const AppContent: React.FC = () => {
     if (authError) {
       setError(authError);
     }
+  }, []);
+
+  // Initialize native OS notifications and handle custom-scheme deep links (e.g. dukaan://auth/callback)
+  useEffect(() => {
+    void initNativeNotifications();
+    return registerDeepLinkListener(async (rawUrl) => {
+      try {
+        const parsed = new URL(rawUrl);
+        const code = parsed.searchParams.get('code');
+        const hashParams = new URLSearchParams(parsed.hash.startsWith('#') ? parsed.hash.slice(1) : parsed.hash);
+        const errorDesc =
+          parsed.searchParams.get('error_description') ||
+          hashParams.get('error_description') ||
+          parsed.searchParams.get('error') ||
+          hashParams.get('error');
+
+        if (errorDesc) {
+          clearOAuthPending();
+          setError(decodeURIComponent(errorDesc.replace(/\+/g, ' ')));
+          return;
+        }
+
+        if (code && isSupabaseConfigured()) {
+          markFreshSignIn();
+          const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
+          if (exchangeError) {
+            clearOAuthPending();
+            setError(exchangeError.message);
+          }
+          return;
+        }
+
+        const accessToken = hashParams.get('access_token');
+        const refreshToken = hashParams.get('refresh_token');
+        if (accessToken && refreshToken && isSupabaseConfigured()) {
+          markFreshSignIn();
+          const { error: sessionError } = await supabase.auth.setSession({
+            access_token: accessToken,
+            refresh_token: refreshToken,
+          });
+          if (sessionError) {
+            clearOAuthPending();
+            setError(sessionError.message);
+          }
+          return;
+        }
+
+        const confirm = readEmailConfirmParams(rawUrl);
+        if (confirm) {
+          setEmailConfirmParams(confirm);
+        }
+      } catch (err) {
+        console.warn('[DeepLink] Failed to process callback URL:', err);
+      }
+    });
   }, []);
 
   // Auth state with local storage caching for immediate session persistence across page loads
@@ -483,6 +540,7 @@ const AppContent: React.FC = () => {
 
       // If an order is accepted (moved from NEW to PREPARING), update inventory and notify customer on WhatsApp
       if (orderToUpdate && orderToUpdate.status === OrderStatus.NEW && status === OrderStatus.PREPARING) {
+          void triggerHaptic('success');
           applyStockDelta(orderToUpdate.items, -1);
 
           // Trigger real WhatsApp confirmation message via Baileys backend
@@ -661,8 +719,9 @@ const AppContent: React.FC = () => {
         // Dedup: already alerted/seen
         if (seenOrderIds.current.has(incomingOrder.id)) return;
 
-        // Play dual-tone chime
+        // Play dual-tone chime and trigger native mobile OS notification + haptics
         playOrderChime();
+        void notifyNewOrder(incomingOrder);
 
         setOrders(prevOrders => {
           if (prevOrders.some(o => o.id === incomingOrder.id)) {
@@ -748,13 +807,14 @@ const AppContent: React.FC = () => {
         for (const id of electedIds) seenOrderIds.current.add(id);
         localStorage.setItem('dukan-seen-order-ids', JSON.stringify([...seenOrderIds.current]));
 
+        const first = appeared.find(o => electedIds.includes(o.id));
         playOrderChime();
+        if (first) void notifyNewOrder(first);
 
         // Trigger popup unless suppressed by active subscreen or another open modal.
         if (activeScreenRef.current === Screen.SETTINGS || isOtherModalShowingRef.current) {
           console.log('[WhatsApp Order] Received new order, but popup suppressed due to active modal/screen.');
         } else {
-          const first = appeared.find(o => electedIds.includes(o.id));
           if (first) setTimeout(() => setNewOrderForPopup(first), 0);
         }
       }

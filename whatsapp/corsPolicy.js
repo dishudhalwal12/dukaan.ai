@@ -19,6 +19,9 @@
 export const FIRST_PARTY_ORIGINS = [
   'https://dukaan-ai-beta.vercel.app',
   'https://dukaan-ai-hypnexis.vercel.app',
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+  'tauri://localhost',
 ];
 
 /** "a, b , c/" -> ["a","b","c"] */

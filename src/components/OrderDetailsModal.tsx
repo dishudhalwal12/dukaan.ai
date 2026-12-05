@@ -2,6 +2,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Order, OrderStatus } from '../types.ts';
 import { XIcon, WhatsAppIcon } from './Icons.tsx';
+import { isTauri, openExternalUrl } from '../utils/nativeBridge.ts';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
 import UpiQrCodeModal from './UpiQrCodeModal.tsx';
 
@@ -288,6 +289,7 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
                             href={mapsUrl} 
                             target="_blank" 
                             rel="noopener noreferrer" 
+                            onClick={(e) => { if (isTauri()) { e.preventDefault(); void openExternalUrl(mapsUrl); } }}
                             className="mt-2 flex items-center justify-between p-2 rounded-lg bg-[#202020] border border-neutral-700 hover:border-neutral-500 transition-colors group"
                             title="Click to navigate on Google Maps"
                           >
@@ -304,7 +306,7 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
                         )}
 
                         <div className="mt-3">
-                          <a href={getWhatsAppUrl()} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 bg-[#25D366] text-white text-sm font-bold py-1.5 px-3 rounded-full hover:bg-opacity-90">
+                          <a href={getWhatsAppUrl()} target="_blank" rel="noopener noreferrer" onClick={(e) => { if (isTauri()) { e.preventDefault(); void openExternalUrl(getWhatsAppUrl()); } }} className="inline-flex items-center gap-2 bg-[#25D366] text-white text-sm font-bold py-1.5 px-3 rounded-full hover:bg-opacity-90">
                               <WhatsAppIcon className="w-4 h-4" />
                               Chat on WhatsApp
                           </a>

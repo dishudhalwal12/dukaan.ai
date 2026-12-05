@@ -58,3 +58,18 @@ supabase/.temp/
 
 # Spreadsheet exports
 *.xlsx
+
+# Tauri & mobile build artifacts
+src-tauri/target/
+src-tauri/gen/android/app/build/
+src-tauri/gen/android/.gradle/
+src-tauri/gen/apple/Externals/
+src-tauri/gen/apple/build/
+src-tauri/gen/apple/.tauri/
+*.apk
+*.aab
+*.ipa
+*.keystore
+*.jks
+keystore.properties
+.work/

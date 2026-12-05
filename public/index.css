@@ -1,0 +1,4 @@
+/* Mobile safe-area top inset; resolves to 0px on desktop browsers. */
+#root {
+  padding-top: env(safe-area-inset-top);
+}

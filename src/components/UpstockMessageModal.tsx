@@ -1,5 +1,6 @@
 import React from 'react';
 import { XIcon, WhatsAppIcon } from './Icons.tsx';
+import { openExternalUrl } from '../utils/nativeBridge.ts';
 
 interface UpstockMessageModalProps {
   isOpen: boolean;
@@ -21,7 +22,7 @@ const UpstockMessageModal: React.FC<UpstockMessageModalProps> = ({ isOpen, onClo
   };
 
   const handleOpenWhatsApp = () => {
-    window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
+    void openExternalUrl(whatsappUrl);
     onClose();
   };
 

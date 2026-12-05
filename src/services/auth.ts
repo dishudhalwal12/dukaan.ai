@@ -3,6 +3,10 @@ import { supabase, isSupabaseConfigured } from '../supabase.ts';
 import { clearFreshSignIn, markFreshSignIn } from '../utils/authOutcome.ts';
 import { CONFIRM_TYPES, parseConfirmationStatus } from '../utils/confirmLink.ts';
 import { shouldAbandonPendingOAuth, shouldIgnoreFocusSession, urlCarriesOAuthCallback } from '../utils/oauthState.ts';
+import { isTauri, openExternalUrl } from '../utils/nativeBridge.ts';
+
+const PUBLIC_WEB_REDIRECT = 'https://dukaan-ai-hypnexis.vercel.app/';
+const TAURI_OAUTH_REDIRECT = 'dukaan://auth/callback';
 
 export type { User };
 
@@ -78,10 +82,12 @@ export const signInWithGoogle = async (): Promise<AuthResult> => {
     // Set flag so App knows an OAuth redirect is underway and won't pop up the modal prematurely
     localStorage.setItem('dukan-oauth-in-progress', 'true');
 
-    const { error } = await supabase.auth.signInWithOAuth({
+    const inTauri = isTauri();
+    const { data, error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: {
-        redirectTo: window.location.origin + window.location.pathname,
+        redirectTo: inTauri ? TAURI_OAUTH_REDIRECT : (window.location.origin + window.location.pathname),
+        skipBrowserRedirect: inTauri,
         // Deliberately no `prompt: 'consent'`: forcing the consent screen on
         // every sign-in gave the shopkeeper one extra window to close, and
         // closing it is what used to leave the button spinning.
@@ -95,6 +101,10 @@ export const signInWithGoogle = async (): Promise<AuthResult> => {
       localStorage.removeItem('dukan-oauth-in-progress');
       console.warn('Supabase Google Auth Error:', error.message);
       return { user: null, error: error.message };
+    }
+
+    if (inTauri && data?.url) {
+      await openExternalUrl(data.url);
     }
 
     return { user: null, error: null };
@@ -153,7 +163,7 @@ export const signUpWithEmail = async (
           first_name: firstName,
           last_name: lastName,
         },
-        emailRedirectTo: window.location.origin + window.location.pathname,
+        emailRedirectTo: isTauri() ? PUBLIC_WEB_REDIRECT : (window.location.origin + window.location.pathname),
       },
     });
 
@@ -435,7 +445,7 @@ export const resendConfirmationEmail = async (
       type: 'signup',
       email,
       options: {
-        emailRedirectTo: window.location.origin + window.location.pathname,
+        emailRedirectTo: isTauri() ? PUBLIC_WEB_REDIRECT : (window.location.origin + window.location.pathname),
       },
     });
 

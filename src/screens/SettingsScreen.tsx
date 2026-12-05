@@ -12,6 +12,7 @@ import OnlineStoreScreen from './OnlineStoreScreen.tsx';
 import { hasSupportWhatsApp, supportTelHref } from '../config/support.ts';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
 import { resolveProfileImage } from '../utils/profileImage.ts';
+import { isTauri, openExternalUrl } from '../utils/nativeBridge.ts';
 
 const SettingsHeader: React.FC = () => {
     const { t } = useLanguage();
@@ -111,7 +112,7 @@ const ContactSupportModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
             </div>
             
             <div className="flex justify-around items-center py-4">
-                <a href="mailto:support@dukan.ai" className="flex flex-col items-center gap-2 text-neutral-200 hover:text-white transition-colors">
+                <a href="mailto:support@dukan.ai" onClick={(e) => { if (isTauri()) { e.preventDefault(); void openExternalUrl('mailto:support@dukan.ai'); } }} className="flex flex-col items-center gap-2 text-neutral-200 hover:text-white transition-colors">
                     <div className="w-20 h-20 bg-[#2D2D2D] rounded-full flex items-center justify-center active:bg-neutral-600 transition-colors">
                         <span className="material-symbols-outlined text-4xl text-[#E6E6FA]">mail</span>
                     </div>
@@ -119,7 +120,7 @@ const ContactSupportModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
                 </a>
     
                 {hasSupportWhatsApp && (
-                <a href={supportTelHref} className="flex flex-col items-center gap-2 text-neutral-200 hover:text-white transition-colors">
+                <a href={supportTelHref} onClick={(e) => { if (isTauri()) { e.preventDefault(); void openExternalUrl(supportTelHref); } }} className="flex flex-col items-center gap-2 text-neutral-200 hover:text-white transition-colors">
                     <div className="w-20 h-20 bg-[#2D2D2D] rounded-full flex items-center justify-center active:bg-neutral-600 transition-colors">
                         <span className="material-symbols-outlined text-4xl text-[#E6E6FA]">call</span>
                     </div>
