@@ -98,15 +98,19 @@ if ! docker compose build; then
 fi
 echo -e "  ${GREEN}✓ Stage 1 test-gate and Stage 2 runtime image succeeded cleanly.${NC}"
 
-# ── Step 3: Free conflicting local listeners only AFTER Gate 2 succeeds ────────
+# ── Step 3: Free non-Docker conflicting local listeners only AFTER Gate 2 succeeds ─
 echo -e "\n${BOLD}[LAUNCH] Switching over cleanly to container dukaan-stack...${NC}"
 for port in 5001 5055; do
   pids="$(lsof -tiTCP:${port} -sTCP:LISTEN 2>/dev/null || true)"
-  if [ -n "$pids" ]; then
-    echo "  Stopping local host listener(s) on port ${port} ($pids)..."
-    echo "$pids" | xargs kill -TERM 2>/dev/null || true
-    sleep 2
-  fi
+  for pid in $pids; do
+    comm="$(ps -p "$pid" -o comm= 2>/dev/null || true)"
+    if echo "$comm" | grep -Eiq 'docker|orbstack|colima|lima|qemu|vpnkit'; then
+      continue
+    fi
+    echo "  Stopping local host listener on port ${port} (${pid}: ${comm})..."
+    kill -TERM "$pid" 2>/dev/null || true
+    sleep 1
+  done
 done
 
 if [ "$PROD_MODE" -eq 1 ]; then

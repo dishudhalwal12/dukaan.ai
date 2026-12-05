@@ -39,6 +39,28 @@ class DukaanNativePlugin(private val activity: Activity) : Plugin(activity) {
         @Volatile
         private var instance: DukaanNativePlugin? = null
 
+        @Volatile
+        private var pendingNavTab: String? = null
+
+        @Volatile
+        private var pendingNavOrderId: String? = null
+
+        fun setPendingNotificationNav(tab: String?, orderId: String?) {
+            val cleanTab = tab?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanOrderId = orderId?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanTab == null && cleanOrderId == null) return
+            pendingNavTab = cleanTab ?: "orders"
+            pendingNavOrderId = cleanOrderId
+        }
+
+        fun consumePendingNotificationNavData(): Pair<String?, String?> {
+            val t = pendingNavTab
+            val o = pendingNavOrderId
+            pendingNavTab = null
+            pendingNavOrderId = null
+            return Pair(t, o)
+        }
+
         fun notifyNewToken(context: Context, token: String) {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
@@ -247,6 +269,15 @@ class DukaanNativePlugin(private val activity: Activity) : Plugin(activity) {
         }
         val ret = JSObject()
         ret.put("opened", true)
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun consumePendingNotificationNav(invoke: Invoke) {
+        val (tab, orderId) = consumePendingNotificationNavData()
+        val ret = JSObject()
+        ret.put("tab", tab)
+        ret.put("order_id", orderId)
         invoke.resolve(ret)
     }
 

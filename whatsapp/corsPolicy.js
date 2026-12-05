@@ -58,7 +58,7 @@ export function corsOptionsFor({ allowedOrigins = [], allowLocalhost = true } = 
     },
     // The browser preflights the custom ngrok bypass header, and every /api call
     // carries the Supabase Bearer token, so both must be listed.
-    allowedHeaders: ['Content-Type', 'Authorization', 'ngrok-skip-browser-warning'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'ngrok-skip-browser-warning', 'x-opencode-session'],
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     maxAge: 600,
   };

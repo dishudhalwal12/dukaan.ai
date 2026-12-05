@@ -162,8 +162,12 @@ class DukaanFirebaseMessagingService : FirebaseMessagingService() {
         )
         val imageUrl = remoteMessage.data["imageUrl"]
             ?: remoteMessage.notification?.imageUrl?.toString()
+        val pushType = remoteMessage.data["type"] ?: "push"
+        val orderId = remoteMessage.data["orderId"] ?: ""
+        val targetTab = remoteMessage.data["tab"]
+            ?: if (pushType == "new_order" || pushType == "demo_order" || orderId.isNotEmpty()) "orders" else ""
 
-        showNotification(title, body, channelId, accentColor, imageUrl)
+        showNotification(title, body, channelId, accentColor, imageUrl, pushType, targetTab, orderId)
     }
 
     private fun showNotification(
@@ -171,16 +175,24 @@ class DukaanFirebaseMessagingService : FirebaseMessagingService() {
         body: String,
         channelId: String,
         accentColor: Int,
-        imageUrl: String?
+        imageUrl: String?,
+        pushType: String,
+        targetTab: String,
+        orderId: String
     ) {
         ensureNotificationChannels(this)
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
+        val notificationId = ((System.currentTimeMillis() and 0x7fffffff).toInt()).coerceAtLeast(1)
+
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra("type", pushType)
+            if (targetTab.isNotEmpty()) putExtra("tab", targetTab)
+            if (orderId.isNotEmpty()) putExtra("orderId", orderId)
         }
         val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val pendingIntent = PendingIntent.getActivity(this, 0, launchIntent, pendingFlags)
+        val pendingIntent = PendingIntent.getActivity(this, notificationId, launchIntent, pendingFlags)
 
         val appLargeIcon = try {
             BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher)
@@ -214,7 +226,6 @@ class DukaanFirebaseMessagingService : FirebaseMessagingService() {
             builder.setStyle(NotificationCompat.BigTextStyle().bigText(body))
         }
 
-        val notificationId = (System.currentTimeMillis() and 0x7fffffff).toInt()
         nm.notify(notificationId, builder.build())
     }
 }

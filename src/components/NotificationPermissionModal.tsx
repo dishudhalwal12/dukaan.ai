@@ -83,7 +83,7 @@ const NotificationPermissionModal: React.FC<NotificationPermissionModalProps> = 
 
         {needsSettings && (
           <p className="text-neutral-400 text-xs mb-4 leading-relaxed">
-            If Android did not show a popup or kept sound silent, tap Open Notification Settings and turn on sound & pop-up alerts.
+            If Android did not show a popup or kept sound silent, tap Open App Notification Settings and turn on sound & pop-up alerts.
           </p>
         )}
 
@@ -102,7 +102,7 @@ const NotificationPermissionModal: React.FC<NotificationPermissionModalProps> = 
             onClick={handleOpenSettings}
             className="w-full mt-3 bg-[#2D2D2D] text-white font-semibold py-3 rounded-full text-sm hover:bg-neutral-700 transition-colors"
           >
-            Open Notification Settings
+            Open App Notification Settings
           </button>
         )}
 

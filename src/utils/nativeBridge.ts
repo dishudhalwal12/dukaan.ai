@@ -110,7 +110,20 @@ export async function ensureNotificationChannels(): Promise<void> {
 }
 
 export async function initNativeNotifications(): Promise<void> {
-  await ensureNotificationChannels();
+  if (!isTauri()) return;
+  try {
+    const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+    if (!isAndroid) {
+      const notif = await import('@tauri-apps/plugin-notification');
+      const granted = await notif.isPermissionGranted();
+      if (!granted) {
+        await notif.requestPermission();
+      }
+    }
+    await ensureNotificationChannels();
+  } catch (err) {
+    console.warn('[NativeBridge] initNativeNotifications failed:', err);
+  }
 }
 
 export async function getNativeNotificationStatus(): Promise<NativeNotificationStatus | null> {
@@ -216,10 +229,159 @@ export async function notifyNewOrder(order: OrderNotificationPayload): Promise<v
       title: `New Order · ${customerName}`,
       body: `${itemSummary} · ₹${amount}`,
       channelId: ORDER_CHANNEL_ID,
+      extra: {
+        type: 'new_order',
+        tab: 'orders',
+        orderId: String(order.id || ''),
+      },
     });
   } catch (err) {
     console.warn('[NativeBridge] notifyNewOrder failed:', err);
   }
+}
+
+export interface NotificationNavTarget {
+  tab: string;
+  orderId?: string | null;
+}
+
+export async function consumePendingNotificationNav(): Promise<NotificationNavTarget | null> {
+  if (!isTauri()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const res = await invoke<{ tab?: string | null; order_id?: string | null }>(
+      'plugin:dukaan-native|consume_pending_notification_nav'
+    );
+    const tab = String(res?.tab || '').trim().toLowerCase();
+    const orderId = res?.order_id ? String(res.order_id).trim() : null;
+    if (!tab && !orderId) return null;
+    return { tab: tab || 'orders', orderId };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Listens for notification taps across cold start, background resume, foreground push,
+ * and local @tauri-apps/plugin-notification taps.
+ */
+export function registerNotificationTapListener(
+  onNavigate: (target: NotificationNavTarget) => void
+): () => void {
+  if (!isTauri() || typeof window === 'undefined') return () => {};
+
+  let disposed = false;
+  let pluginUnlisten: (() => void) | null = null;
+
+  const dispatchTarget = (rawTab?: unknown, rawOrderId?: unknown) => {
+    if (disposed) return;
+    const tab = String(rawTab || '').trim().toLowerCase();
+    const orderId = rawOrderId ? String(rawOrderId).trim() : null;
+    if (!tab && !orderId) return;
+    onNavigate({ tab: tab || 'orders', orderId });
+  };
+
+  const onWindowEvent = (evt: Event) => {
+    const detail = (evt as CustomEvent<{ tab?: string; orderId?: string }>)?.detail;
+    if (!detail) return;
+    dispatchTarget(detail.tab, detail.orderId);
+  };
+
+  window.addEventListener('dukaan-notif-nav', onWindowEvent);
+
+  // Cold start: consume any launch Intent extra buffered before React mounted.
+  void consumePendingNotificationNav().then((pending) => {
+    if (pending) dispatchTarget(pending.tab, pending.orderId);
+  });
+
+  // Also subscribe to Tauri local notification taps.
+  void (async () => {
+    try {
+      const notif = await import('@tauri-apps/plugin-notification');
+      if (typeof notif.onAction === 'function') {
+        const handle = await notif.onAction((action) => {
+          const extra = (action?.notification?.extra || {}) as Record<string, unknown>;
+          const tab = extra.tab || (extra.type === 'new_order' || extra.orderId ? 'orders' : '');
+          dispatchTarget(tab, extra.orderId);
+        });
+        if (disposed) {
+          void handle.unregister?.();
+        } else {
+          pluginUnlisten = () => {
+            void handle.unregister?.();
+          };
+        }
+      }
+    } catch {
+      // onAction unsupported on some desktop platforms
+    }
+  })();
+
+  return () => {
+    disposed = true;
+    window.removeEventListener('dukaan-notif-nav', onWindowEvent);
+    if (pluginUnlisten) {
+      try {
+        pluginUnlisten();
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  };
+}
+
+/**
+ * Listens for Android runtime notification permission results and fresh FCM token events.
+ */
+export function registerNotificationPermissionListener(
+  onPermissionChange: (granted: boolean) => void,
+  onNewFcmToken?: () => void
+): () => void {
+  if (!isTauri() || typeof window === 'undefined') return () => {};
+
+  let disposed = false;
+  let fcmUnlisten: (() => void) | null = null;
+
+  const onPerm = (evt: Event) => {
+    if (disposed) return;
+    const granted = Boolean((evt as CustomEvent<{ granted?: boolean }>)?.detail?.granted);
+    onPermissionChange(granted);
+  };
+  window.addEventListener('dukaan-notif-permission', onPerm);
+
+  if (onNewFcmToken) {
+    void (async () => {
+      try {
+        const core = await import('@tauri-apps/api/core');
+        if (typeof core.addPluginListener === 'function') {
+          const listener = await core.addPluginListener('dukaan-native', 'fcm-token', () => {
+            if (!disposed) onNewFcmToken();
+          });
+          if (disposed) {
+            void listener.unregister?.();
+          } else {
+            fcmUnlisten = () => {
+              void listener.unregister?.();
+            };
+          }
+        }
+      } catch {
+        // Ignore when running outside mobile plugin host
+      }
+    })();
+  }
+
+  return () => {
+    disposed = true;
+    window.removeEventListener('dukaan-notif-permission', onPerm);
+    if (fcmUnlisten) {
+      try {
+        fcmUnlisten();
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  };
 }
 
 /**

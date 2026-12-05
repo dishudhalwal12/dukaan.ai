@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-consume-pending-notification-nav"
+description = "Enables the consume_pending_notification_nav command without any pre-configured scope."
+commands.allow = ["consume_pending_notification_nav"]
+
+[[permission]]
+identifier = "deny-consume-pending-notification-nav"
+description = "Denies the consume_pending_notification_nav command without any pre-configured scope."
+commands.deny = ["consume_pending_notification_nav"]

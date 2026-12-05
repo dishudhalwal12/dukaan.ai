@@ -107,6 +107,8 @@ interface OrdersScreenProps {
     isWalkthroughActive?: boolean;
     demoStep: DemoOrderStep;
     onDemoAdvance: (next: DemoOrderStep) => void;
+    focusedOrderId?: string | null;
+    onConsumeFocusedOrder?: () => void;
 }
 
 const OrdersScreen: React.FC<OrdersScreenProps> = ({ 
@@ -116,10 +118,23 @@ const OrdersScreen: React.FC<OrdersScreenProps> = ({
   isWalkthroughActive = false,
   demoStep,
   onDemoAdvance,
+  focusedOrderId,
+  onConsumeFocusedOrder,
 }) => {
   const [activeFilter, setActiveFilter] = useState<OrderStatus>(OrderStatus.NEW);
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const { t } = useLanguage();
+
+  useEffect(() => {
+    if (!focusedOrderId) return;
+    const match = orders.find((o) => o.id === focusedOrderId);
+    if (!match) return;
+    if (isNewOrder(match.status)) setActiveFilter(OrderStatus.NEW);
+    else if (isPreparingGroup(match.status)) setActiveFilter(OrderStatus.PREPARING);
+    else setActiveFilter(OrderStatus.COMPLETED);
+    setSelectedOrder(match);
+    onConsumeFocusedOrder?.();
+  }, [focusedOrderId, orders, onConsumeFocusedOrder]);
 
   useEffect(() => {
     onModalStateChange(!!selectedOrder);

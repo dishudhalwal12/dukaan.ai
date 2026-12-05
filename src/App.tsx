@@ -29,6 +29,8 @@ import {
   initNativeNotifications,
   isTauri,
   notifyNewOrder,
+  registerNotificationPermissionListener,
+  registerNotificationTapListener,
   triggerHaptic,
   registerDeepLinkListener,
 } from './utils/nativeBridge.ts';
@@ -132,6 +134,7 @@ const AppContent: React.FC = () => {
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [welcomeBackName, setWelcomeBackName] = useState<string | null>(null);
   const [showNotifPrompt, setShowNotifPrompt] = useState(false);
+  const [focusedOrderId, setFocusedOrderId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
 
@@ -283,9 +286,42 @@ const AppContent: React.FC = () => {
       }
     });
 
+    const unlistenNotifTap = registerNotificationTapListener(({ tab, orderId }) => {
+      if (tab === 'orders' || orderId) {
+        setShowPrivacy(false);
+        setShowNotifPrompt(false);
+        setSettingsSubScreen(null);
+        setActiveScreen(Screen.ORDERS);
+        if (orderId) setFocusedOrderId(orderId);
+      }
+    });
+
+    const unlistenNotifPerm = registerNotificationPermissionListener(
+      (granted) => {
+        if (granted) {
+          setShowNotifPrompt(false);
+          if (currentUserRef.current?.id) {
+            void syncPushTokenToCloud(currentUserRef.current.id);
+          }
+        } else if (
+          currentUserRef.current &&
+          localStorage.getItem(NOTIF_PROMPT_DISMISSED_KEY) !== 'true'
+        ) {
+          setShowNotifPrompt(true);
+        }
+      },
+      () => {
+        if (currentUserRef.current?.id) {
+          void syncPushTokenToCloud(currentUserRef.current.id);
+        }
+      }
+    );
+
     return () => {
       document.removeEventListener('visibilitychange', onResumeCheck);
       unlistenDeepLink();
+      unlistenNotifTap();
+      unlistenNotifPerm();
     };
   }, []);
 
@@ -642,8 +678,8 @@ const AppContent: React.FC = () => {
           }
       }
 
-      // If an order is accepted (moved from NEW to PREPARING), update inventory and notify customer on WhatsApp
-      if (orderToUpdate && orderToUpdate.status === OrderStatus.NEW && status === OrderStatus.PREPARING) {
+      // If an order is accepted (moved from NEW/PENDING to PREPARING), update inventory and notify customer on WhatsApp
+      if (orderToUpdate && isNewOrder(orderToUpdate.status) && status === OrderStatus.PREPARING) {
           void triggerHaptic('success');
           applyStockDelta(orderToUpdate.items, -1);
 
@@ -978,24 +1014,27 @@ const AppContent: React.FC = () => {
     window.setTimeout(() => setIsWalkthroughActive(true), 500);
   }, []);
 
-  // Prompt for Android notification permission cleanly in-app (never on Web).
+  // Prompt for Android notification permission cleanly in-app when not yet granted/muted (never on Web),
+  // and immediately sync the FCM token whenever permission is active.
   useEffect(() => {
     if (!isTauri() || !currentUser || showOnboarding || showAuthModal || welcomeBackName || newOrderForPopup) {
-      return;
-    }
-    try {
-      if (localStorage.getItem(NOTIF_PROMPT_DISMISSED_KEY) === 'true') return;
-    } catch {
       return;
     }
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       const st = await getNativeNotificationStatus();
       if (cancelled || !st || !st.supported) return;
-      if (!st.granted || st.channel_blocked || !st.sound_enabled) {
-        setShowNotifPrompt(true);
+      if (st.granted && !st.channel_blocked) {
+        if (currentUser.id) void syncPushTokenToCloud(currentUser.id);
+        if (st.sound_enabled) return;
       }
-    }, 900);
+      try {
+        if (localStorage.getItem(NOTIF_PROMPT_DISMISSED_KEY) === 'true') return;
+      } catch {
+        return;
+      }
+      setShowNotifPrompt(true);
+    }, 250);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -1028,6 +1067,8 @@ const AppContent: React.FC = () => {
             isWalkthroughActive={isWalkthroughActive}
             demoStep={demoStep}
             onDemoAdvance={handleDemoAdvance}
+            focusedOrderId={focusedOrderId}
+            onConsumeFocusedOrder={() => setFocusedOrderId(null)}
           />;
       case Screen.CATALOG:
         return <CatalogScreen onModalStateChange={handleModalStateChange} />;

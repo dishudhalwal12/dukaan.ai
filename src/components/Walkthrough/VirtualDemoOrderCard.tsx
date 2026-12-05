@@ -3,6 +3,7 @@ import UseAnimations from 'react-useanimations';
 import checkCircle from 'react-useanimations/lib/checkCircle';
 import refresh from 'react-useanimations/lib/refresh';
 import { playOrderChime } from '../../utils/audioAlert.ts';
+import { notifyNewOrder } from '../../utils/nativeBridge.ts';
 import { useLanguage } from '../../contexts/LanguageContext.tsx';
 import { WhatsAppIcon } from '../Icons.tsx';
 import { buildUpiQrUrl, STORE_UPI_ID } from '../../utils/upi.ts';
@@ -34,6 +35,21 @@ export const VirtualDemoOrderCard: React.FC<VirtualDemoOrderCardProps> = ({
   useEffect(() => {
     setSwipeOffset(0);
     setIsSwiping(false);
+  }, [step]);
+
+  const demoNotifiedRef = useRef(false);
+  useEffect(() => {
+    if (step === 'new_order' && !demoNotifiedRef.current) {
+      demoNotifiedRef.current = true;
+      void notifyNewOrder({
+        id: 'DKN-DEMO-0001',
+        customerName: 'Pulkit Khowal',
+        items: [{ name: 'Tata Tea Premium (500g)', quantity: 2 }],
+        total: 580,
+      });
+    } else if (step === 'completed') {
+      demoNotifiedRef.current = false;
+    }
   }, [step]);
 
   const handleAcceptSwipe = useCallback(() => {

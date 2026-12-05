@@ -8,6 +8,7 @@ Allows reading Android FCM push token and native mobile device telemetry
 - `allow-get-mobile-device-info`
 - `allow-get-notification-status`
 - `allow-open-notification-settings`
+- `allow-consume-pending-notification-nav`
 
 ## Permission Table
 
@@ -17,6 +18,32 @@ Allows reading Android FCM push token and native mobile device telemetry
 <th>Description</th>
 </tr>
 
+
+<tr>
+<td>
+
+`dukaan-native:allow-consume-pending-notification-nav`
+
+</td>
+<td>
+
+Enables the consume_pending_notification_nav command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dukaan-native:deny-consume-pending-notification-nav`
+
+</td>
+<td>
+
+Denies the consume_pending_notification_nav command without any pre-configured scope.
+
+</td>
+</tr>
 
 <tr>
 <td>

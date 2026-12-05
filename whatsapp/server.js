@@ -13,8 +13,19 @@ import { store } from './store.js';
 import { dukanCatalog } from './dukanCatalog.js';
 import { dukanOrders, selectOrders, ordersQueryFor } from './dukanOrders.js';
 import { dukanBot, resolvePhoneNumber, resetAllContext } from './dukanBot.js';
-import { notifyCustomer } from './orderNotifications.js';
-import { registryStatus, mirrorOrder } from './dukanCloud.js';
+import { notifyCustomer, resolveCustomerWhatsappJid } from './orderNotifications.js';
+import { sendNewOrderPush } from './pushNotifications.js';
+import {
+  createCloudStatusBridge,
+  sendCustomerStatusOnce,
+} from './statusBridge.js';
+import {
+  registryStatus,
+  mirrorOrder,
+  fetchRecentOrdersForBridge,
+  fetchCloudOrderByExternalId,
+  updateCloudOrderStatusService,
+} from './dukanCloud.js';
 import { installPosRoutes } from './posStatic.js';
 import { createApiAuth } from './apiAuth.js';
 import { corsOptionsFor, parseOrigins, FIRST_PARTY_ORIGINS } from './corsPolicy.js';
@@ -682,6 +693,12 @@ async function initWhatsApp() {
                     const mirror = await mirrorOrder(botResult.newOrder);
                     if (mirror.ok) console.log(`   Mirrored to Supabase (shop ${botResult.newOrder.userId}).`);
                     else if (!mirror.skipped) console.warn(`   ⚠️ Supabase mirror failed: ${mirror.error}`);
+                    // Trigger real high-priority FCM push alert to the shopkeeper's phone(s).
+                    void sendNewOrderPush(botResult.newOrder).then((pushRes) => {
+                      if (pushRes.sent > 0) {
+                        console.log(`   📲 FCM Push sent to ${pushRes.sent} device(s) for Order #${botResult.newOrder.id}`);
+                      }
+                    });
                     broadcastSSE({
                       type: 'dukan_new_order',
                       order: botResult.newOrder,
@@ -1358,25 +1375,57 @@ app.get('/api/dukan/stats', (req, res) => {
   });
 });
 
+async function resolveOrderForMutation(orderId) {
+  const local = dukanOrders.getById(orderId);
+  if (local) return { source: 'local', order: local };
+
+  const cloudRow = await fetchCloudOrderByExternalId(orderId);
+  if (!cloudRow) return null;
+  const cust = cloudRow.customer && typeof cloudRow.customer === 'object' ? cloudRow.customer : {};
+  const phone = String(cloudRow.customer_phone || cust.whatsappNumber || '').replace(/\D/g, '');
+  return {
+    source: 'cloud',
+    order: {
+      id: String(cloudRow.external_id || orderId),
+      userId: cloudRow.user_id || null,
+      customerPhone: phone,
+      customerName: cloudRow.customer_name || cust.name || 'Customer',
+      customer: cust,
+      items: Array.isArray(cloudRow.items) ? cloudRow.items : [],
+      totalAmount: Number(cloudRow.total) || 0,
+      status: cloudRow.status,
+      notes: cloudRow.notes || '',
+    },
+  };
+}
+
 // Accept Order
 app.post('/api/dukan/orders/:id/accept', async (req, res) => {
-  const existing = dukanOrders.getById(req.params.id);
-  if (!existing) return res.status(404).json({ error: 'Order not found' });
+  const resolved = await resolveOrderForMutation(req.params.id);
+  if (!resolved) return res.status(404).json({ error: 'Order not found' });
+  const existing = resolved.order;
   if (!isOrderMutationAuthorized(req, existing)) return res.status(403).json({ error: 'forbidden' });
   if (dukanOrders.isFinalStatus(existing.status)) {
     return res.status(409).json({ error: 'order_already_final', status: existing.status });
   }
-  const order = dukanOrders.updateStatus(req.params.id, 'ACCEPTED');
+  const order =
+    resolved.source === 'local'
+      ? dukanOrders.updateStatus(req.params.id, 'ACCEPTED')
+      : { ...existing, status: 'PREPARING', updatedAt: new Date().toISOString() };
   if (!order) return res.status(404).json({ error: 'Order not found' });
 
-  // Notify customer on WhatsApp
+  // Notify customer on WhatsApp once (shared dedup with Supabase Status Bridge)
   try {
-    await notifyCustomer(sock, order, 'accepted');
+    await sendCustomerStatusOnce({ sock, order, kind: 'accepted', localOrders: dukanOrders });
   } catch (e) {
     console.error('Failed to notify customer of acceptance:', e.message);
   }
 
-  await mirrorOrderQuietly(order);
+  if (resolved.source === 'local') {
+    await mirrorOrderQuietly(order);
+  } else {
+    await updateCloudOrderStatusService(order.id, 'PREPARING');
+  }
   broadcastSSE({ type: 'dukan_order_updated', order });
   console.log(`[Dukan] Order #${order.id} ACCEPTED by shopkeeper.`);
   res.json({ success: true, order });
@@ -1384,83 +1433,111 @@ app.post('/api/dukan/orders/:id/accept', async (req, res) => {
 
 // Out for Delivery / At Doorstep
 app.post('/api/dukan/orders/:id/ready', async (req, res) => {
-  const existing = dukanOrders.getById(req.params.id);
-  if (!existing) return res.status(404).json({ error: 'Order not found' });
+  const resolved = await resolveOrderForMutation(req.params.id);
+  if (!resolved) return res.status(404).json({ error: 'Order not found' });
+  const existing = resolved.order;
   if (!isOrderMutationAuthorized(req, existing)) return res.status(403).json({ error: 'forbidden' });
   if (dukanOrders.isFinalStatus(existing.status)) {
     return res.status(409).json({ error: 'order_already_final', status: existing.status });
   }
-  const order = dukanOrders.updateStatus(req.params.id, 'OUT_FOR_DELIVERY');
+  const order =
+    resolved.source === 'local'
+      ? dukanOrders.updateStatus(req.params.id, 'OUT_FOR_DELIVERY')
+      : { ...existing, status: 'READY_FOR_PICKUP', updatedAt: new Date().toISOString() };
   if (!order) return res.status(404).json({ error: 'Order not found' });
 
-  if (sock && order.customerJid) {
-    try {
-      await notifyCustomer(sock, order, 'atPickup');
-      console.log(`[Dukan] Sent doorstep notification for Order #${order.id} to ${order.customerJid}`);
-    } catch (e) {
-      console.error('Failed to notify customer of delivery partner at doorstep:', e.message);
+  try {
+    const resNotify = await sendCustomerStatusOnce({ sock, order, kind: 'atPickup', localOrders: dukanOrders });
+    const targetJid = resolveCustomerWhatsappJid(order);
+    if (resNotify.sent && targetJid) {
+      console.log(`[Dukan] Sent doorstep notification for Order #${order.id} to ${targetJid}`);
+      dukanBot.closeConversation(targetJid);
     }
-
-    // Order conversation is over, so close the bot chat now instead of leaving it
-    // open for the full 12-minute idle window. Another order needs a fresh "/hey".
-    dukanBot.closeConversation(order.customerJid);
+  } catch (e) {
+    console.error('Failed to notify customer of delivery partner at doorstep:', e.message);
   }
 
-  await mirrorOrderQuietly(order);
+  if (resolved.source === 'local') {
+    await mirrorOrderQuietly(order);
+  } else {
+    await updateCloudOrderStatusService(order.id, 'READY_FOR_PICKUP');
+  }
   broadcastSSE({ type: 'dukan_order_updated', order });
   res.json({ success: true, order });
 });
 
 // Mark Delivered
 app.post('/api/dukan/orders/:id/delivered', async (req, res) => {
-  const existing = dukanOrders.getById(req.params.id);
-  if (!existing) return res.status(404).json({ error: 'Order not found' });
+  const resolved = await resolveOrderForMutation(req.params.id);
+  if (!resolved) return res.status(404).json({ error: 'Order not found' });
+  const existing = resolved.order;
   if (!isOrderMutationAuthorized(req, existing)) return res.status(403).json({ error: 'forbidden' });
   if (dukanOrders.isFinalStatus(existing.status)) {
     return res.status(409).json({ error: 'order_already_final', status: existing.status });
   }
-  const order = dukanOrders.updateStatus(req.params.id, 'DELIVERED');
+  const order =
+    resolved.source === 'local'
+      ? dukanOrders.updateStatus(req.params.id, 'DELIVERED')
+      : { ...existing, status: 'COMPLETED', updatedAt: new Date().toISOString() };
   if (!order) return res.status(404).json({ error: 'Order not found' });
 
-  if (sock && order.customerJid) {
-    try {
-      await notifyCustomer(sock, order, 'delivered');
-      console.log(`[Dukan] Sent delivered notification for Order #${order.id} to ${order.customerJid}`);
-    } catch (e) {
-      console.error('Failed to notify customer of delivery completion:', e.message);
+  try {
+    const resNotify = await sendCustomerStatusOnce({ sock, order, kind: 'delivered', localOrders: dukanOrders });
+    const targetJid = resolveCustomerWhatsappJid(order);
+    if (resNotify.sent && targetJid) {
+      console.log(`[Dukan] Sent delivered notification for Order #${order.id} to ${targetJid}`);
+      dukanBot.closeConversation(targetJid);
     }
-
-    dukanBot.closeConversation(order.customerJid);
+  } catch (e) {
+    console.error('Failed to notify customer of delivery completion:', e.message);
   }
 
-  await mirrorOrderQuietly(order);
+  if (resolved.source === 'local') {
+    await mirrorOrderQuietly(order);
+  } else {
+    await updateCloudOrderStatusService(order.id, 'COMPLETED');
+  }
   broadcastSSE({ type: 'dukan_order_updated', order });
   res.json({ success: true, order });
 });
 
 // Reject Order
 app.post('/api/dukan/orders/:id/reject', async (req, res) => {
-  const existing = dukanOrders.getById(req.params.id);
-  if (!existing) return res.status(404).json({ error: 'Order not found' });
+  const resolved = await resolveOrderForMutation(req.params.id);
+  if (!resolved) return res.status(404).json({ error: 'Order not found' });
+  const existing = resolved.order;
   if (!isOrderMutationAuthorized(req, existing)) return res.status(403).json({ error: 'forbidden' });
   if (dukanOrders.isFinalStatus(existing.status)) {
     return res.status(409).json({ error: 'order_already_final', status: existing.status });
   }
   const reason = req.body.reason || 'Item temporarily unavailable';
-  const order = dukanOrders.updateStatus(req.params.id, 'REJECTED', { rejectReason: reason });
+  const order =
+    resolved.source === 'local'
+      ? dukanOrders.updateStatus(req.params.id, 'REJECTED', { rejectReason: reason })
+      : { ...existing, status: 'REJECTED', rejectReason: reason, updatedAt: new Date().toISOString() };
   if (!order) return res.status(404).json({ error: 'Order not found' });
 
-  if (sock && order.customerJid) {
-    try {
-      await notifyCustomer(sock, order, 'rejected', { reason });
-    } catch (e) {
-      console.error('Failed to notify customer of rejection:', e.message);
+  try {
+    const resNotify = await sendCustomerStatusOnce({
+      sock,
+      order,
+      kind: 'rejected',
+      extra: { reason },
+      localOrders: dukanOrders,
+    });
+    const targetJid = resolveCustomerWhatsappJid(order);
+    if (resNotify.sent && targetJid) {
+      dukanBot.closeConversation(targetJid);
     }
-
-    dukanBot.closeConversation(order.customerJid);
+  } catch (e) {
+    console.error('Failed to notify customer of rejection:', e.message);
   }
 
-  await mirrorOrderQuietly(order);
+  if (resolved.source === 'local') {
+    await mirrorOrderQuietly(order);
+  } else {
+    await updateCloudOrderStatusService(order.id, 'REJECTED', reason);
+  }
   broadcastSSE({ type: 'dukan_order_updated', order });
   res.json({ success: true, order });
 });
@@ -1516,4 +1593,40 @@ app.listen(PORT, () => {
   console.log(`======================================================\n`);
 
   initWhatsApp();
+
+  // Background Supabase Order-Status Bridge: ensures mobile/MCP status changes
+  // dispatch customer WhatsApp updates (and new MCP orders fire FCM pushes) even
+  // when the mobile tunnel was temporarily unreachable during tap/swipe.
+  if (process.env.NODE_ENV !== 'test' && registryStatus() === 'configured') {
+    const cloudBridge = createCloudStatusBridge({
+      localOrders: dukanOrders,
+      onNewOrderPush: async (newCloudOrder) => {
+        await sendNewOrderPush(newCloudOrder);
+        broadcastSSE({ type: 'dukan_new_order', order: newCloudOrder });
+      },
+      onOrderUpdated: (updatedOrder) => {
+        broadcastSSE({ type: 'dukan_order_updated', order: updatedOrder });
+      },
+    });
+    let bridgeBusy = false;
+    const pollBridge = async () => {
+      if (bridgeBusy || connectionStatus !== 'connected' || !sock) return;
+      bridgeBusy = true;
+      try {
+        const rows = await fetchRecentOrdersForBridge(80);
+        if (rows) {
+          const out = await cloudBridge.processSnapshot({ rows, sock });
+          if (out.notifiedCount > 0) {
+            console.log(`[CloudBridge] Dispatched ${out.notifiedCount} customer WhatsApp status update(s).`);
+          }
+        }
+      } catch (err) {
+        console.warn('[CloudBridge] Poll warning:', err?.message || err);
+      } finally {
+        bridgeBusy = false;
+      }
+    };
+    setTimeout(() => void pollBridge(), 3000);
+    setInterval(() => void pollBridge(), 5000);
+  }
 });

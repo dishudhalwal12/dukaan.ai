@@ -216,3 +216,48 @@ export async function mirrorOrder(order, { fetchImpl = globalThis.fetch, timeout
     return { ok: false, error: e.message };
   }
 }
+
+export async function fetchRecentOrdersForBridge(limit = 100, opts = {}) {
+  try {
+    if (!cloudConfig().configured) return null;
+    return await restRequest(
+      `orders?select=external_id,user_id,status,total,payment_method,customer,customer_phone,customer_name,items,notes,created_at,updated_at&order=updated_at.desc&limit=${limit}`,
+      opts
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchCloudOrderByExternalId(externalId, opts = {}) {
+  try {
+    if (!cloudConfig().configured || !externalId) return null;
+    const rows = await restRequest(
+      `orders?select=external_id,user_id,status,total,payment_method,customer,customer_phone,customer_name,items,notes,created_at,updated_at&external_id=eq.${encodeURIComponent(externalId)}&limit=1`,
+      opts
+    );
+    return Array.isArray(rows) && rows[0] ? rows[0] : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function updateCloudOrderStatusService(externalId, status, notesPatch, opts = {}) {
+  try {
+    if (!cloudConfig().configured || !externalId || !status) return false;
+    const body = {
+      status,
+      updated_at: new Date().toISOString(),
+      ...(notesPatch !== undefined ? { notes: notesPatch } : {}),
+    };
+    await restRequest(`orders?external_id=eq.${encodeURIComponent(externalId)}`, {
+      method: 'PATCH',
+      body,
+      prefer: 'return=minimal',
+      ...opts,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}

@@ -43,6 +43,12 @@ pub struct NotificationStatusResponse {
     pub channel_blocked: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationNavResponse {
+    pub tab: Option<String>,
+    pub order_id: Option<String>,
+}
+
 pub struct DukaanNative<R: Runtime> {
     #[cfg(target_os = "android")]
     handle: PluginHandle<R>,
@@ -159,6 +165,24 @@ impl<R: Runtime> DukaanNative<R> {
         }
         Ok(())
     }
+
+    pub fn consume_pending_notification_nav(&self) -> Result<NotificationNavResponse, String> {
+        #[cfg(target_os = "android")]
+        {
+            return self
+                .handle
+                .run_mobile_plugin::<NotificationNavResponse>("consumePendingNotificationNav", ())
+                .map_err(|e| e.to_string());
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            Ok(NotificationNavResponse {
+                tab: None,
+                order_id: None,
+            })
+        }
+    }
 }
 
 #[tauri::command]
@@ -183,13 +207,22 @@ fn open_notification_settings<R: Runtime>(app: tauri::AppHandle<R>) -> Result<()
     app.state::<DukaanNative<R>>().open_notification_settings()
 }
 
+#[tauri::command]
+fn consume_pending_notification_nav<R: Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<NotificationNavResponse, String> {
+    app.state::<DukaanNative<R>>()
+        .consume_pending_notification_nav()
+}
+
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("dukaan-native")
         .invoke_handler(tauri::generate_handler![
             get_fcm_token,
             get_mobile_device_info,
             get_notification_status,
-            open_notification_settings
+            open_notification_settings,
+            consume_pending_notification_nav
         ])
         .setup(|app, api| {
             #[cfg(target_os = "android")]

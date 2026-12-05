@@ -224,13 +224,43 @@ export async function* streamOpenRouter(options: GenerateContentOptions): AsyncG
     throw new Error(`AI proxy stream error (${streamResponse.status}): ${errText}`);
   }
 
+  const contentType = streamResponse.headers.get('content-type') || '';
   if (!streamResponse.body) {
     throw new Error('AI proxy stream returned no body');
+  }
+
+  // Fallback if upstream responded with plain JSON rather than text/event-stream
+  if (contentType.includes('application/json')) {
+    const jsonData = await streamResponse.json();
+    const content = jsonData?.choices?.[0]?.message?.content;
+    if (content) {
+      yield { text: cleanModelOutput(content) };
+    }
+    return;
   }
 
   const reader = streamResponse.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
+
+  const processLine = (rawLine: string): { doneSignal: boolean; text?: string } => {
+    const trimmed = rawLine.trim();
+    if (!trimmed || !trimmed.startsWith('data:')) return { doneSignal: false };
+    if (trimmed === 'data: [DONE]') return { doneSignal: true };
+
+    const payloadStr = trimmed.slice(5).trim();
+    try {
+      const parsed = JSON.parse(payloadStr);
+      const delta = parsed.choices?.[0]?.delta;
+      const textChunk = delta?.content ?? parsed.choices?.[0]?.message?.content;
+      if (textChunk) {
+        return { doneSignal: false, text: textChunk };
+      }
+    } catch {
+      // Ignore SSE chunk parse errors
+    }
+    return { doneSignal: false };
+  };
 
   try {
     while (true) {
@@ -243,21 +273,18 @@ export async function* streamOpenRouter(options: GenerateContentOptions): AsyncG
       buffer = lines.pop() || '';
 
       for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data:')) continue;
-        if (trimmed === 'data: [DONE]') return;
+        const res = processLine(line);
+        if (res.text) yield { text: res.text };
+        if (res.doneSignal) return;
+      }
+    }
 
-        const payloadStr = trimmed.slice(5).trim();
-        try {
-          const parsed = JSON.parse(payloadStr);
-          const delta = parsed.choices?.[0]?.delta;
-          const textChunk = delta?.content;
-          if (textChunk) {
-            yield { text: textChunk };
-          }
-        } catch {
-          // Ignore SSE chunk parse errors
-        }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const line of buffer.split('\n')) {
+        const res = processLine(line);
+        if (res.text) yield { text: res.text };
+        if (res.doneSignal) return;
       }
     }
   } finally {
