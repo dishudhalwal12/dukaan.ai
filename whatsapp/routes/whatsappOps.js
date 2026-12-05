@@ -34,6 +34,7 @@ export function registerWhatsappOpsRoutes(app, state) {
     initWhatsApp,
     formatJid,
     broadcastSSE,
+    evictAuthToken,
   } = state;
 
   app.get('/api/qr', (req, res) => {
@@ -195,6 +196,9 @@ export function registerWhatsappOpsRoutes(app, state) {
   });
 
   app.post('/api/logout', async (req, res) => {
+    if (typeof evictAuthToken === 'function' && req.auth?.token) {
+      evictAuthToken(req.auth.token);
+    }
     const sock = getSock();
     try {
       if (sock) {

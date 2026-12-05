@@ -58,6 +58,19 @@ function hashToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
+function parseJwtExpMs(token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    return typeof payload?.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
 /**
  * @param {object} options
  * @param {string} options.supabaseUrl  project URL, used to verify the token
@@ -72,7 +85,7 @@ export function createApiAuth({
   supabaseUrl = '',
   supabaseKey = '',
   fetchImpl = globalThis.fetch,
-  ttlMs = 60000,
+  ttlMs = 5000,
   maxEntries = 500,
   now = () => Date.now(),
   operatorIds = new Set(),
@@ -81,34 +94,53 @@ export function createApiAuth({
   const projectKey = String(supabaseKey || '');
   const operators = operatorIds instanceof Set ? operatorIds : new Set(operatorIds || []);
 
-  // The POS polls orders every 2.5s. Verifying the token against Supabase on
-  // every poll would double the project's request volume for no security gain,
-  // so a verified token is trusted for `ttlMs`.
+  // The POS polls orders every 2.5s. Short-lived read caching (5s) avoids
+  // hammering Supabase on read polls while re-checking mutating calls live.
   const cache = new Map();
 
+  function evict(token) {
+    if (!token) return;
+    cache.delete(hashToken(String(token)));
+  }
+
   function cached(token) {
-    const hit = cache.get(hashToken(token));
+    const key = hashToken(token);
+    const hit = cache.get(key);
     if (!hit) return null;
-    if (hit.expiresAt <= now()) {
-      cache.delete(hashToken(token));
+    const currentMs = now();
+    const jwtExpMs = parseJwtExpMs(token);
+    if (hit.expiresAt <= currentMs || (jwtExpMs !== null && jwtExpMs <= currentMs)) {
+      cache.delete(key);
       return null;
     }
     return hit.userId;
   }
 
   function remember(token, userId) {
+    const currentMs = now();
+    const jwtExpMs = parseJwtExpMs(token);
+    if (jwtExpMs !== null && jwtExpMs <= currentMs) return;
+    const expiresAt = jwtExpMs !== null ? Math.min(currentMs + ttlMs, jwtExpMs) : currentMs + ttlMs;
     const key = hashToken(token);
     cache.delete(key);
-    cache.set(key, { userId, expiresAt: now() + ttlMs });
+    cache.set(key, { userId, expiresAt });
     while (cache.size > maxEntries) {
       const oldest = cache.keys().next().value;
       cache.delete(oldest);
     }
   }
 
-  async function verify(token) {
-    const hit = cached(token);
-    if (hit) return hit;
+  async function verify(token, { bypassCache = false } = {}) {
+    const currentMs = now();
+    const jwtExpMs = parseJwtExpMs(token);
+    if (jwtExpMs !== null && jwtExpMs <= currentMs) {
+      evict(token);
+      return null;
+    }
+    if (!bypassCache) {
+      const hit = cached(token);
+      if (hit) return hit;
+    }
     if (!base || !projectKey || typeof fetchImpl !== 'function') return null;
     let res;
     try {
@@ -118,7 +150,10 @@ export function createApiAuth({
     } catch {
       return null; // a verification that cannot complete must not open the API
     }
-    if (!res || res.status !== 200) return null;
+    if (!res || res.status !== 200) {
+      evict(token);
+      return null;
+    }
     let user;
     try {
       user = await res.json();
@@ -149,10 +184,11 @@ export function createApiAuth({
     const token = bearer(req.headers && (req.headers.authorization || req.headers.Authorization));
     if (!token) return res.status(401).json({ error: 'unauthorized' });
 
-    return verify(token).then(
+    const bypassCache = MUTATING_METHODS.has(String(req.method || 'GET').toUpperCase());
+    return verify(token, { bypassCache }).then(
       (userId) => {
         if (!userId) return res.status(401).json({ error: 'unauthorized' });
-        req.auth = { userId, isOperator: operators.has(userId) };
+        req.auth = { userId, isOperator: operators.has(userId), token };
         if (policy === 'operator' && !req.auth.isOperator) {
           return res.status(403).json({ error: 'forbidden' });
         }
@@ -162,5 +198,5 @@ export function createApiAuth({
     );
   }
 
-  return { policyFor: resolvePolicy, run, verify };
+  return { policyFor: resolvePolicy, run, verify, evict };
 }

@@ -321,3 +321,85 @@ export function buildAiCandidateRequests({
 
   return candidates;
 }
+
+const SENSITIVE_USAGE_KEYS = ['opencode', 'cost', 'cost_details', 'billing', 'allowance', 'credits'];
+const SENSITIVE_TOP_KEYS = ['allowance', 'billing_source', 'provider_billing', 'cost', 'credits'];
+
+export function sanitizeAiUpstreamPayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const clean = { ...payload };
+  for (const key of SENSITIVE_TOP_KEYS) delete clean[key];
+  if (clean.usage && typeof clean.usage === 'object' && !Array.isArray(clean.usage)) {
+    const cleanUsage = { ...clean.usage };
+    for (const key of SENSITIVE_USAGE_KEYS) delete cleanUsage[key];
+    clean.usage = cleanUsage;
+  }
+  return clean;
+}
+
+export function sanitizeAiRawText(rawText) {
+  try {
+    return JSON.stringify(sanitizeAiUpstreamPayload(JSON.parse(rawText)));
+  } catch {
+    return rawText;
+  }
+}
+
+export function sanitizeAiSseLine(line) {
+  if (!line.startsWith('data:')) return line;
+  const payload = line.slice(5).trim();
+  if (!payload || payload === '[DONE]') return line;
+  return `data: ${sanitizeAiRawText(payload)}`;
+}
+
+/**
+ * Per-account daily AI call quota:
+ * verified shopkeepers (business_profiles row exists) get higher quota than
+ * fresh/unverified Supabase accounts.
+ */
+export function createDailyAiQuotaLimiter({
+  env = process.env,
+  isVerifiedAccount = async () => false,
+  now = () => Date.now(),
+} = {}) {
+  const verifiedLimit = Math.max(1, Number(env.AI_DAILY_QUOTA_VERIFIED) || 150);
+  const unverifiedLimit = Math.max(1, Number(env.AI_DAILY_QUOTA_UNVERIFIED) || 10);
+  const operatorLimit = Math.max(1, Number(env.AI_DAILY_QUOTA_OPERATOR) || 1000);
+  const counts = new Map();
+  const verifiedCache = new Map();
+
+  async function checkVerified(userId) {
+    const t = now();
+    const cached = verifiedCache.get(userId);
+    if (cached && cached.expiresAt > t) return cached.verified;
+    let verified = false;
+    try {
+      verified = (await isVerifiedAccount(userId)) === true;
+    } catch {
+      verified = false;
+    }
+    verifiedCache.set(userId, { verified, expiresAt: t + 60_000 });
+    return verified;
+  }
+
+  return async function checkQuota({ userId, isOperator = false } = {}) {
+    if (!userId) return { allowed: false, limit: 0, remaining: 0, retryAfterSec: 3600 };
+    const dayKey = new Date(now()).toISOString().slice(0, 10);
+    const verified = isOperator ? true : await checkVerified(userId);
+    const limit = isOperator ? operatorLimit : verified ? verifiedLimit : unverifiedLimit;
+    const entry = counts.get(userId);
+    const used = entry && entry.day === dayKey ? entry.used : 0;
+    if (used >= limit) {
+      const tomorrowMs = Date.parse(`${dayKey}T00:00:00.000Z`) + 86_400_000;
+      const retryAfterSec = Math.max(60, Math.ceil((tomorrowMs - now()) / 1000));
+      return { allowed: false, limit, remaining: 0, verified, retryAfterSec };
+    }
+    counts.set(userId, { day: dayKey, used: used + 1 });
+    if (counts.size > 2000) {
+      for (const [k, v] of counts.entries()) {
+        if (v.day !== dayKey) counts.delete(k);
+      }
+    }
+    return { allowed: true, limit, remaining: limit - (used + 1), verified, retryAfterSec: 0 };
+  };
+}

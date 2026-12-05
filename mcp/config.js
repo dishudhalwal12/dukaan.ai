@@ -112,7 +112,7 @@ export function readConfig(env = process.env) {
     // https://dukaan.ai/connect did not resolve at all, so AI clients showed a
     // dead "documentation" link on the consent screen.
     documentationUrl: trimUrl(env.MCP_DOCS_URL || connectUrlFor(publicUrl)),
-    expectedResource: trimUrl(env.MCP_EXPECTED_RESOURCE || ''),
+    expectedResource: trimUrl(env.MCP_EXPECTED_RESOURCE || (!allowInsecure ? publicUrl : '')),
     allowedOrigins: String(env.MCP_ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
   };
 }

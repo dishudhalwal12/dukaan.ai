@@ -111,7 +111,7 @@ ok('an unreachable auth endpoint leaves traffic on the configured key');
 const verifier = {
   async verifyAccessToken(token) {
     if (token !== 'good-token') throw new OAuthError('invalid_token', 'bad token');
-    return { token, clientId: 'c', scopes: [], expiresAt: Math.floor(Date.now() / 1000) + 3600, extra: { userId: 'u1' } };
+    return { token, clientId: 'c', scopes: ['dukan:read', 'dukan:write'], expiresAt: Math.floor(Date.now() / 1000) + 3600, extra: { userId: 'u1' } };
   },
 };
 

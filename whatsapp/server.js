@@ -2,7 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { Readable } from 'node:stream';
+import { Transform } from 'node:stream';
 import crypto from 'node:crypto';
 import fs from 'fs';
 import dotenv from 'dotenv';
@@ -19,6 +19,7 @@ import {
   registryStatus,
   mirrorOrder,
   fetchRecentOrdersForBridge,
+  verifyOwnerHasBusinessProfile,
 } from './dukanCloud.js';
 import { installPosRoutes } from './posStatic.js';
 import { createApiAuth } from './apiAuth.js';
@@ -27,6 +28,9 @@ import {
   buildAiCandidateRequests,
   resolveModelConfig,
   sanitizeAiProxyBody,
+  sanitizeAiRawText,
+  sanitizeAiSseLine,
+  createDailyAiQuotaLimiter,
 } from './aiProxy.js';
 import { resolveLocation } from './locationFetcher.js';
 import { transcribeAudioMessage } from './audioTranscriber.js';
@@ -61,6 +65,8 @@ const ROOT_ENV_PATH = path.resolve(__dirname, '..', '.env');
 dotenv.config({ path: path.resolve(__dirname, '..', '.env') });
 
 const app = express();
+const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS ?? 1);
+app.set('trust proxy', Number.isFinite(trustProxyHops) ? trustProxyHops : 1);
 const PORT = process.env.PORT || 5001;
 const AUTH_DIR = path.resolve(__dirname, process.env.AUTH_DIR || './auth_info');
 // The Vite build of the POS, served from this same origin (see posStatic.js).
@@ -72,12 +78,6 @@ const corsOrigins = [...new Set([...FIRST_PARTY_ORIGINS, ...parseOrigins(process
 app.use(cors(corsOptionsFor({ allowedOrigins: corsOrigins })));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
-
-const apiRateLimiter = createRateLimiter({ windowMs: 60_000, max: 180 });
-const aiRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
-app.use('/api', apiRateLimiter);
-app.use('/api/ai', aiRateLimiter);
-app.use('/api/dukan/ai-test', aiRateLimiter);
 
 const apiAuth = createApiAuth({
   supabaseUrl: process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '',
@@ -94,6 +94,29 @@ const apiAuth = createApiAuth({
   ),
 });
 app.use('/api', apiAuth.run);
+
+const publicStatusRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 60,
+  keyGenerator: (req) => `ip:${req.ip || req.socket?.remoteAddress || 'anon'}`,
+});
+const apiRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 180,
+  keyGenerator: (req) => `user:${req.auth.userId}`,
+});
+const aiRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 30,
+  keyGenerator: (req) => `user:${req.auth.userId}`,
+});
+const gateAuthedApiRateLimit = (req, res, next) =>
+  (req.auth?.userId ? apiRateLimiter(req, res, next) : next());
+const gateAuthedAiRateLimit = (req, res, next) =>
+  (req.auth?.userId ? aiRateLimiter(req, res, next) : next());
+app.use('/api', gateAuthedApiRateLimit);
+app.use('/api/ai', gateAuthedAiRateLimit);
+app.use('/api/dukan/ai-test', gateAuthedAiRateLimit);
 
 // Erase all previous chatbot memory & carts on server start/restart
 resetAllContext();
@@ -284,12 +307,16 @@ function enqueueCustomerTurn(key, fn) {
   return next;
 }
 
-// Helper to push Server-Sent Events to authorized connected browser clients
+// Helper to push Server-Sent Events to authorized connected browser clients (fail-closed)
+const OPERATOR_ONLY_SSE_TYPES = new Set(['qr', 'config', 'webhook_log', 'new_message']);
+
 function canReceiveSseEvent(client, data) {
   if (client.isOperator) return true;
-  if (!data || !data.type) return false;
-  if (data.type === 'qr' || data.type === 'config' || data.type === 'webhook_log' || data.type === 'new_message') {
+  if (!data || !data.type || OPERATOR_ONLY_SSE_TYPES.has(data.type)) {
     return false;
+  }
+  if (data.type === 'status') {
+    return true;
   }
   if ((data.type === 'dukan_new_order' || data.type === 'dukan_order_updated') && data.order) {
     return Boolean(data.order.userId && client.userId && String(data.order.userId) === String(client.userId));
@@ -297,15 +324,21 @@ function canReceiveSseEvent(client, data) {
   if (data.type === 'dukan_catalog_updated' && data.userId) {
     return Boolean(client.userId && String(data.userId) === String(client.userId));
   }
-  return true;
+  return false;
+}
+
+function serializeSseForClient(client, data) {
+  if (!client.isOperator && data && Object.prototype.hasOwnProperty.call(data, 'user')) {
+    return `data: ${JSON.stringify({ ...data, user: null })}\n\n`;
+  }
+  return `data: ${JSON.stringify(data)}\n\n`;
 }
 
 function broadcastSSE(data) {
-  const payload = `data: ${JSON.stringify(data)}\n\n`;
   for (const client of sseClients) {
     if (!canReceiveSseEvent(client, data)) continue;
     try {
-      client.res.write(payload);
+      client.res.write(serializeSseForClient(client, data));
     } catch (e) {
       sseClients.delete(client);
     }
@@ -732,7 +765,7 @@ async function initWhatsApp() {
 // `user.id` used to be returned here, and a WhatsApp id is a JID: that
 // published the shopkeeper's phone number to anyone who asked. The settings
 // screen reads the linked number from the authenticated SSE `init` payload.
-app.get('/api/status', (req, res) => {
+app.get('/api/status', publicStatusRateLimiter, (req, res) => {
   res.json({
     status: connectionStatus,
     timestamp: new Date().toISOString(),
@@ -759,7 +792,38 @@ function aiConfig() {
   return cfg;
 }
 
+const checkDailyAiQuota = createDailyAiQuotaLimiter({
+  env: process.env,
+  isVerifiedAccount: (userId) => verifyOwnerHasBusinessProfile(userId),
+});
+
+function createSseRedactionStream() {
+  let buf = '';
+  return new Transform({
+    transform(chunk, _enc, cb) {
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      const out = lines.map((line) => sanitizeAiSseLine(line)).join('\n');
+      if (out) this.push(`${out}\n`);
+      cb();
+    },
+    flush(cb) {
+      if (buf) this.push(sanitizeAiSseLine(buf));
+      cb();
+    },
+  });
+}
+
 app.post('/api/ai/chat/completions', async (req, res) => {
+  const quota = await checkDailyAiQuota({
+    userId: req.auth?.userId,
+    isOperator: Boolean(req.auth?.isOperator),
+  });
+  if (!quota.allowed) {
+    res.setHeader('Retry-After', String(quota.retryAfterSec));
+    return res.status(429).json({ error: 'daily_ai_quota_exceeded', limit: quota.limit });
+  }
   const sanitized = sanitizeAiProxyBody(req.body);
   if (!sanitized.ok) {
     return res.status(400).json({ error: sanitized.error });
@@ -797,7 +861,7 @@ app.post('/api/ai/chat/completions', async (req, res) => {
         res.setHeader('Content-Type', contentType);
         res.setHeader('Cache-Control', 'no-cache');
         res.setHeader('X-Accel-Buffering', 'no');
-        Readable.fromWeb(upstream.body).pipe(res);
+        Readable.fromWeb(upstream.body).pipe(createSseRedactionStream()).pipe(res);
         return;
       }
 
@@ -816,19 +880,19 @@ app.post('/api/ai/chat/completions', async (req, res) => {
         if (hasUsableContent) {
           res.status(upstream.status);
           res.setHeader('Content-Type', contentType);
-          res.send(rawText);
+          res.send(sanitizeAiRawText(rawText));
           return;
         }
         console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) returned empty content; trying fallback.`);
         lastStatus = 502;
-        lastText = rawText;
+        lastText = sanitizeAiRawText(rawText);
         lastContentType = contentType;
         continue;
       }
 
       console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) HTTP ${upstream.status}`);
       lastStatus = upstream.status;
-      lastText = rawText;
+      lastText = sanitizeAiRawText(rawText);
       lastContentType = contentType;
     } catch (err) {
       console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) failed:`, err?.message || err);
@@ -866,6 +930,7 @@ registerWhatsappOpsRoutes(app, {
   initWhatsApp,
   formatJid,
   broadcastSSE,
+  evictAuthToken: apiAuth.evict,
 });
 
 registerDukanOrderRoutes(app, {
@@ -888,12 +953,13 @@ app.get('/events', apiAuth.run, (req, res) => {
   };
   sseClients.add(client);
 
-  // Only operators receive the shared QR code and webhook config on init.
+  // Only operators receive the linked WhatsApp user details, QR code, and webhook config.
+  const operatorUser = userInfo ? { name: userInfo.name, phone: userInfo.phone } : null;
   res.write(
     `data: ${JSON.stringify({
       type: 'init',
       status: connectionStatus,
-      user: userInfo ? { name: userInfo.name, phone: userInfo.phone } : null,
+      user: client.isOperator ? operatorUser : null,
       qr: client.isOperator ? currentQRDataUrl : null,
       n8nWebhookUrl: client.isOperator ? n8nWebhookUrl : '',
     })}\n\n`

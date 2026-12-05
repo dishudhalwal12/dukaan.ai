@@ -122,20 +122,22 @@ export async function resolveAndValidateWebhookUrl(
 }
 
 /**
- * Simple sliding-window in-memory rate limiter bypassed automatically when NODE_ENV=test.
+ * Simple sliding-window in-memory rate limiter.
+ * Disabled in unit tests only when DUKAAN_DISABLE_RATE_LIMIT=1 is explicitly set.
  */
 export function createRateLimiter({
   windowMs = 60_000,
   max = 60,
-  bypass = () => process.env.NODE_ENV === 'test',
+  bypass = () => process.env.DUKAAN_DISABLE_RATE_LIMIT === '1',
+  keyGenerator = (req) => String(req.auth?.userId || req.ip || req.socket?.remoteAddress || 'anon'),
 } = {}) {
   const hits = new Map();
 
   return function rateLimiter(req, res, next) {
-    if (typeof bypass === 'function' && bypass()) {
+    if (typeof bypass === 'function' && bypass(req)) {
       return next();
     }
-    const key = String(req.auth?.userId || req.ip || req.socket?.remoteAddress || 'anon');
+    const key = String(keyGenerator(req) || 'anon');
     const now = Date.now();
     const cutoff = now - windowMs;
     const timestamps = (hits.get(key) || []).filter((ts) => ts > cutoff);

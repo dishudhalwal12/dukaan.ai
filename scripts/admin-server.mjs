@@ -10,7 +10,7 @@
  */
 
 import http from 'node:http';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -121,11 +121,98 @@ try {
 }
 
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-export const ADMIN_SESSION_TOKEN = randomBytes(32).toString('hex');
+const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const LOGIN_WINDOW_MS = 60_000;
+const LOGIN_MAX_ATTEMPTS = 8;
+const ADMIN_PANEL_PASSWORD_CONFIGURED = Boolean(getEnv(fileEnv, 'ADMIN_PANEL_PASSWORD'));
+export const ADMIN_PANEL_PASSCODE =
+  getEnv(fileEnv, 'ADMIN_PANEL_PASSWORD') || randomBytes(12).toString('base64url');
 const ALLOWED_ORIGINS = new Set([
   `http://127.0.0.1:${PORT}`,
   `http://localhost:${PORT}`,
 ]);
+
+const LOGIN_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dukaan Boss Panel · Sign In</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #000; color: #fff; font-family: -apple-system, BlinkMacSystemFont, 'Inter', sans-serif; }
+    .card { width: min(380px, 92vw); padding: 28px; border-radius: 18px; background: #111114; border: 1px solid rgba(255,255,255,0.1); }
+    .mark { width: 40px; height: 40px; border-radius: 12px; background: #e6e6fa; color: #000; display: grid; place-items: center; font-weight: 800; font-size: 20px; margin-bottom: 16px; }
+    h1 { margin: 0 0 6px; font-size: 20px; font-weight: 800; }
+    p { margin: 0 0 18px; font-size: 13px; color: #9ca3af; line-height: 1.5; }
+    input { width: 100%; padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.16); background: #18181d; color: #fff; font-size: 14px; outline: none; }
+    button { margin-top: 12px; width: 100%; padding: 12px 16px; border-radius: 999px; border: 0; background: #e6e6fa; color: #000; font-size: 14px; font-weight: 700; cursor: pointer; }
+    button:disabled { opacity: 0.6; cursor: wait; }
+    .err { margin-top: 12px; font-size: 13px; color: #f87171; min-height: 18px; }
+  </style>
+</head>
+<body>
+  <form class="card" id="loginForm">
+    <div class="mark">D</div>
+    <h1>Dukaan Boss Panel</h1>
+    <p>Enter your admin password (<code>ADMIN_PANEL_PASSWORD</code> in <code>.env</code> or startup log passcode) to unlock.</p>
+    <input id="pwInput" type="password" autocomplete="current-password" placeholder="Admin password" required autofocus />
+    <button id="loginBtn" type="submit">Unlock Console</button>
+    <div class="err" id="errBox"></div>
+  </form>
+  <script>
+    const form = document.getElementById('loginForm');
+    const pw = document.getElementById('pwInput');
+    const btn = document.getElementById('loginBtn');
+    const errBox = document.getElementById('errBox');
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      errBox.textContent = '';
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/admin/login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: pw.value }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          errBox.textContent = data.error || ('Sign-in failed (HTTP ' + res.status + ')');
+          pw.focus();
+          return;
+        }
+        window.location.reload();
+      } catch {
+        errBox.textContent = 'Could not reach admin server.';
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>`;
+
+function sha256Buf(value) {
+  return createHash('sha256').update(String(value), 'utf8').digest();
+}
+
+export function safeTokenEqual(aStr, bStr) {
+  const a = String(aStr || '');
+  const b = String(bStr || '');
+  if (!a || !b) return false;
+  return timingSafeEqual(sha256Buf(a), sha256Buf(b));
+}
+
+function parseCookies(header) {
+  const out = {};
+  for (const part of String(header || '').split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return out;
+}
 
 export function isLoopbackAddress(addr) {
   return LOOPBACK_ADDRS.has(String(addr || '').trim());
@@ -178,6 +265,7 @@ function applyCors(req, res, port = PORT) {
     origin === `http://localhost:${port}`
   ) {
     res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Admin-Token');
@@ -1064,7 +1152,42 @@ async function handleApi(req, res, pathname, urlObj) {
   return sendJson(res, 404, { error: 'Not found' });
 }
 
-export function createAdminServer() {
+export function createAdminServer({ password = ADMIN_PANEL_PASSCODE } = {}) {
+  const adminSessions = new Map();
+  const loginFailures = new Map();
+
+  function getActiveSession(req) {
+    const sid = parseCookies(req.headers.cookie).dukaan_admin_session || '';
+    if (!sid) return null;
+    const entry = adminSessions.get(sid);
+    if (!entry) return null;
+    if (entry.expiresAt <= Date.now()) {
+      adminSessions.delete(sid);
+      return null;
+    }
+    return { sid, ...entry };
+  }
+
+  function isLoginRateLimited(clientKey) {
+    const entry = loginFailures.get(clientKey);
+    if (!entry) return false;
+    if (entry.resetAt <= Date.now()) {
+      loginFailures.delete(clientKey);
+      return false;
+    }
+    return entry.count >= LOGIN_MAX_ATTEMPTS;
+  }
+
+  function recordLoginFailure(clientKey) {
+    const nowMs = Date.now();
+    const cur = loginFailures.get(clientKey);
+    if (!cur || cur.resetAt <= nowMs) {
+      loginFailures.set(clientKey, { count: 1, resetAt: nowMs + LOGIN_WINDOW_MS });
+    } else {
+      cur.count += 1;
+    }
+  }
+
   return http.createServer(async (req, res) => {
     const localPort = req.socket?.localPort || PORT;
 
@@ -1098,15 +1221,76 @@ export function createAdminServer() {
     const pathname = urlObj.pathname;
 
     if (pathname === '/api/admin/ping' && req.method === 'GET') {
-      return sendJson(res, 200, { ok: true, service: 'dukaan-admin' });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (pathname === '/api/admin/session' && req.method === 'GET') {
+      const session = getActiveSession(req);
+      if (!session) return sendJson(res, 200, { authenticated: false });
+      return sendJson(res, 200, { authenticated: true, csrfToken: session.csrfToken });
+    }
+
+    if (pathname === '/api/admin/login' && req.method === 'POST') {
+      const contentType = String(req.headers['content-type'] || '').toLowerCase();
+      if (!contentType.includes('application/json')) {
+        return sendJson(res, 415, { error: 'Unsupported Media Type: application/json required' });
+      }
+      const clientKey = String(req.socket?.remoteAddress || 'loopback');
+      if (isLoginRateLimited(clientKey)) {
+        return sendJson(res, 429, { error: 'Too many failed login attempts. Try again in a minute.' });
+      }
+      let body;
+      try {
+        body = await readJsonBody(req, 4096);
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON request body' });
+      }
+      if (!safeTokenEqual(body?.password, password)) {
+        recordLoginFailure(clientKey);
+        return sendJson(res, 401, { error: 'Invalid admin password' });
+      }
+      loginFailures.delete(clientKey);
+      const sid = randomBytes(32).toString('hex');
+      const csrfToken = randomBytes(32).toString('hex');
+      adminSessions.set(sid, { csrfToken, expiresAt: Date.now() + ADMIN_SESSION_TTL_MS });
+      if (adminSessions.size > 100) {
+        const oldest = adminSessions.keys().next().value;
+        adminSessions.delete(oldest);
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Set-Cookie': `dukaan_admin_session=${sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${ADMIN_SESSION_TTL_MS / 1000}`,
+      });
+      res.end(JSON.stringify({ ok: true, csrfToken }));
+      return;
+    }
+
+    if (pathname === '/api/admin/logout' && req.method === 'POST') {
+      const contentType = String(req.headers['content-type'] || '').toLowerCase();
+      if (!contentType.includes('application/json')) {
+        return sendJson(res, 415, { error: 'Unsupported Media Type: application/json required' });
+      }
+      const session = getActiveSession(req);
+      if (session) {
+        if (!safeTokenEqual(req.headers['x-admin-token'], session.csrfToken)) {
+          return sendJson(res, 401, { error: 'Unauthorized: invalid CSRF token' });
+        }
+        adminSessions.delete(session.sid);
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Set-Cookie': 'dukaan_admin_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0',
+      });
+      res.end(JSON.stringify({ ok: true }));
+      return;
     }
 
     if (pathname === '/' && req.method === 'GET') {
-      const rawHtml = readFileSync(DASHBOARD_HTML_PATH, 'utf8');
-      const tokenMeta = `<meta name="dukaan-admin-token" content="${ADMIN_SESSION_TOKEN}" />`;
-      const html = rawHtml.includes('</head>')
-        ? rawHtml.replace('</head>', `  ${tokenMeta}\n</head>`)
-        : `${tokenMeta}\n${rawHtml}`;
+      const session = getActiveSession(req);
+      const html = session ? readFileSync(DASHBOARD_HTML_PATH, 'utf8') : LOGIN_HTML;
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -1118,8 +1302,9 @@ export function createAdminServer() {
     }
 
     if (pathname.startsWith('/api/admin/')) {
-      if (!hasValidAdminToken(req.headers['x-admin-token'])) {
-        return sendJson(res, 401, { error: 'Unauthorized: missing or invalid X-Admin-Token' });
+      const session = getActiveSession(req);
+      if (!session || !safeTokenEqual(req.headers['x-admin-token'], session.csrfToken)) {
+        return sendJson(res, 401, { error: 'Unauthorized: sign in to Boss Panel first' });
       }
       if (['POST', 'PATCH', 'DELETE', 'PUT'].includes(req.method || '')) {
         const contentType = String(req.headers['content-type'] || '').toLowerCase();
@@ -1148,6 +1333,11 @@ if (isMain) {
   server.listen(PORT, BIND_HOST, () => {
     console.log(`\n🛡️  Dukaan Boss Admin Server (Localhost Only)`);
     console.log(`   URL:      http://${HOST}:${PORT}${ADMIN_IN_DOCKER ? ' (Docker 0.0.0.0 -> host 127.0.0.1 only)' : ''}`);
+    console.log(
+      ADMIN_PANEL_PASSWORD_CONFIGURED
+        ? '   Auth:     Password protected (ADMIN_PANEL_PASSWORD from .env)'
+        : `   Auth:     One-time startup passcode: ${ADMIN_PANEL_PASSCODE}`
+    );
     console.log(`   Supabase: ${supabaseAdmin ? 'Connected (service_role)' : 'Setup required (SUPABASE_SERVICE_KEY missing in .env)'}`);
     console.log(`   Firebase: ${firebaseMessaging ? `Ready (${firebaseProjectId})` : `Not ready (${firebaseInitError})`}\n`);
   });

@@ -16,10 +16,24 @@ if (!fs.existsSync(DATA_DIR)) {
 
 let orders = [];
 
-const FINAL_STATUSES = ['DELIVERED', 'REJECTED', 'CANCELLED'];
+const FINAL_STATUSES = ['DELIVERED', 'COMPLETED', 'REJECTED', 'CANCELLED'];
+
+const ORDER_ACTION_ALLOWED_FROM = {
+  accept: new Set(['PENDING']),
+  ready: new Set(['ACCEPTED', 'PREPARING']),
+  delivered: new Set(['OUT_FOR_DELIVERY', 'READY_FOR_PICKUP']),
+  reject: new Set(['PENDING', 'ACCEPTED', 'PREPARING']),
+};
 
 export function isFinalStatus(status) {
-  return FINAL_STATUSES.includes(String(status || ''));
+  return FINAL_STATUSES.includes(String(status || '').toUpperCase());
+}
+
+export function canTransitionOrder(currentStatus, actionKey) {
+  const current = String(currentStatus || '').toUpperCase();
+  if (!current || isFinalStatus(current)) return false;
+  const allowedFrom = ORDER_ACTION_ALLOWED_FROM[actionKey];
+  return Boolean(allowedFrom && allowedFrom.has(current));
 }
 
 try {
@@ -142,7 +156,7 @@ export const dukanOrders = {
     const active = orders.find(o => 
       ((o.customerJid && o.customerJid.includes(clean)) ||
        (o.customerPhone && o.customerPhone.includes(clean))) &&
-      !['CANCELLED', 'DELIVERED', 'REJECTED'].includes(o.status)
+      !isFinalStatus(o.status)
     );
     if (!active) return null;
     active.status = 'CANCELLED';

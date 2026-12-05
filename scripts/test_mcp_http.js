@@ -27,7 +27,7 @@ const verifier = {
     return {
       token,
       clientId: 'test-client',
-      scopes: [],
+      scopes: ['dukan:read', 'dukan:write'],
       expiresAt: Math.floor(Date.now() / 1000) + 3600,
       extra: { userId: '11111111-1111-4111-8111-111111111111' },
     };

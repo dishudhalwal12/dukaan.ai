@@ -1,19 +1,33 @@
 /**
  * Pure helpers for the `email-confirmation-status` Edge Function.
  *
- * Deliberately free of Deno and Supabase APIs so the same code can be imported
- * and tested under plain node — the same split `capture-session` uses.
- *
- * The question this function answers is unauthenticated by necessity: the whole
- * point is that a device waiting on a confirmation has no session yet. What
- * keeps it from being an email oracle is that the answer carries one bit and
- * nothing else — never the user id, never a timestamp — and that a malformed
- * address is rejected before any lookup happens.
+ * Requires an authenticated caller whose verified email matches the queried
+ * email, eliminating anonymous email-enumeration queries.
  */
 
-/** One casing and one trim, so the lookup matches `auth.users.email`. */
 export const normalizeEmail = (value: unknown): string =>
   typeof value === 'string' ? value.trim().toLowerCase() : '';
+
+export const extractBearerToken = (headerValue: unknown): string => {
+  if (typeof headerValue !== 'string') return '';
+  const match = /^Bearer\s+(.+)$/i.exec(headerValue.trim());
+  return match ? match[1].trim() : '';
+};
+
+export const doesAuthenticatedUserMatchEmail = (
+  user: { email?: unknown; email_confirmed_at?: unknown; confirmed_at?: unknown } | null | undefined,
+  requestedEmail: unknown
+): { authorized: boolean; confirmed: boolean } => {
+  const authedEmail = normalizeEmail(user?.email);
+  const targetEmail = normalizeEmail(requestedEmail);
+  if (!authedEmail || !targetEmail || authedEmail !== targetEmail) {
+    return { authorized: false, confirmed: false };
+  }
+  return {
+    authorized: true,
+    confirmed: Boolean(user?.email_confirmed_at || user?.confirmed_at),
+  };
+};
 
 /**
  * A shape check, not a deliverability check. Its job is to keep junk out of the

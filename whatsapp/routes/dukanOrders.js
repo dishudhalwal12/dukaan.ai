@@ -1,22 +1,26 @@
 import { dukanCatalog } from '../dukanCatalog.js';
-import { dukanOrders, selectOrders, ordersQueryFor } from '../dukanOrders.js';
+import { dukanOrders, selectOrders, ordersQueryFor, canTransitionOrder } from '../dukanOrders.js';
 import { dukanBot } from '../dukanBot.js';
 import { resolveCustomerWhatsappJid } from '../orderNotifications.js';
 import { sendCustomerStatusOnce } from '../statusBridge.js';
 import { fetchCloudOrderByExternalId, updateCloudOrderStatusService } from '../dukanCloud.js';
 import { isOrderMutationAuthorized } from '../security.js';
 
-async function resolveOrderForMutation(orderId) {
+async function resolveOrderForMutation(orderId, reqAuth) {
   const local = dukanOrders.getById(orderId);
   if (local) return { source: 'local', order: local };
 
-  const cloudRow = await fetchCloudOrderByExternalId(orderId);
+  const cloudRow = await fetchCloudOrderByExternalId(orderId, {
+    userId: reqAuth?.userId || null,
+    isOperator: Boolean(reqAuth?.isOperator),
+  });
   if (!cloudRow) return null;
   const cust = cloudRow.customer && typeof cloudRow.customer === 'object' ? cloudRow.customer : {};
   const phone = String(cloudRow.customer_phone || cust.whatsappNumber || '').replace(/\D/g, '');
   return {
     source: 'cloud',
     order: {
+      rowId: cloudRow.id || null,
       id: String(cloudRow.external_id || orderId),
       userId: cloudRow.user_id || null,
       customerPhone: phone,
@@ -104,13 +108,17 @@ export function registerDukanOrderRoutes(app, { getSock, broadcastSSE, mirrorOrd
 
   async function transitionOrderStatus(req, res, actionKey) {
     const spec = ORDER_TRANSITIONS[actionKey];
-    const resolved = await resolveOrderForMutation(req.params.id);
-    if (!resolved) return res.status(404).json({ error: 'Order not found' });
+    const resolved = await resolveOrderForMutation(req.params.id, req.auth);
+    if (!resolved || !isOrderMutationAuthorized(req, resolved.order)) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
 
     const existing = resolved.order;
-    if (!isOrderMutationAuthorized(req, existing)) return res.status(403).json({ error: 'forbidden' });
     if (dukanOrders.isFinalStatus(existing.status)) {
       return res.status(409).json({ error: 'order_already_final', status: existing.status });
+    }
+    if (!canTransitionOrder(existing.status, actionKey)) {
+      return res.status(409).json({ error: 'invalid_order_transition', status: existing.status, action: actionKey });
     }
 
     const reason = actionKey === 'reject' ? req.body?.reason || 'Item temporarily unavailable' : undefined;
@@ -141,7 +149,11 @@ export function registerDukanOrderRoutes(app, { getSock, broadcastSSE, mirrorOrd
     if (resolved.source === 'local') {
       await mirrorOrderQuietly(order);
     } else {
-      await updateCloudOrderStatusService(order.id, spec.cloudStatus, reason);
+      await updateCloudOrderStatusService(order.id, spec.cloudStatus, reason, {
+        userId: existing.userId || req.auth?.userId || null,
+        isOperator: Boolean(req.auth?.isOperator),
+        rowId: existing.rowId || null,
+      });
     }
 
     broadcastSSE({ type: 'dukan_order_updated', order });

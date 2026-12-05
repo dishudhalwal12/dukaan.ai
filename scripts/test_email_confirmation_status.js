@@ -1,5 +1,12 @@
 import assert from 'assert';
-import { normalizeEmail, isLikelyEmail, parseConfirmedFlag, callerKey } from '../supabase/functions/email-confirmation-status/logic.ts';
+import {
+  normalizeEmail,
+  isLikelyEmail,
+  parseConfirmedFlag,
+  callerKey,
+  extractBearerToken,
+  doesAuthenticatedUserMatchEmail,
+} from '../supabase/functions/email-confirmation-status/logic.ts';
 
 console.log('--- RUNNING EMAIL-CONFIRMATION STATUS TESTS ---');
 
@@ -49,6 +56,22 @@ for (const value of ['', '   ', null, undefined]) {
   assert.strictEqual(callerKey(value), 'unknown', `unusable header: ${JSON.stringify(value)}`);
 }
 ok('the throttle keys on the platform-appended hop, not a client-supplied one');
+
+// ── Test 6: authenticated caller & email ownership checks (AUTH-05) ─────────
+console.log('\nTest 6: extractBearerToken & doesAuthenticatedUserMatchEmail');
+assert.strictEqual(extractBearerToken('Bearer abc.def.ghi'), 'abc.def.ghi');
+assert.strictEqual(extractBearerToken('Basic xyz'), '');
+assert.strictEqual(extractBearerToken(null), '');
+assert.deepStrictEqual(
+  doesAuthenticatedUserMatchEmail({ email: 'Owner@Example.com', email_confirmed_at: '2026-01-01T00:00:00Z' }, 'owner@example.com'),
+  { authorized: true, confirmed: true }
+);
+assert.deepStrictEqual(
+  doesAuthenticatedUserMatchEmail({ email: 'other@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' }, 'owner@example.com'),
+  { authorized: false, confirmed: false },
+  'caller must never query confirmation status of a foreign email'
+);
+ok('edge function bearer extraction and ownership matching prevent email enumeration');
 
 console.log('\n========================================');
 console.log('🎉 ALL EMAIL-CONFIRMATION STATUS TESTS PASSED! 🎉');

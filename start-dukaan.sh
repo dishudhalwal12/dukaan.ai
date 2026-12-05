@@ -173,7 +173,11 @@ echo -e "  Bot / API (local):  ${CYAN}http://127.0.0.1:5001${NC}"
 if [ -n "$LAN_IP" ]; then
   echo -e "  Bot / API (LAN):    ${CYAN}http://${LAN_IP}:5001${NC}"
 fi
-echo -e "  Boss Admin (local): ${CYAN}http://127.0.0.1:5055${NC}  (localhost-only)"
+echo -e "  Boss Admin (local): ${CYAN}http://127.0.0.1:5055${NC}  (localhost-only + password auth)"
+PASSCODE_LINE="$(docker compose logs --no-color dukaan 2>/dev/null | grep -E 'One-time startup passcode:|Password protected' | tail -n 1 || true)"
+if [ -n "$PASSCODE_LINE" ]; then
+  echo -e "  Boss Admin Auth:    ${YELLOW}${PASSCODE_LINE#*Auth:     }${NC}"
+fi
 echo -e "  Logs:               docker compose logs -f dukaan"
 echo -e "  Stop stack:         npm run docker:stop"
 echo ""

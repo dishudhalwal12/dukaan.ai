@@ -12,7 +12,7 @@ import {
 } from './security.js';
 import {
   createAdminServer,
-  ADMIN_SESSION_TOKEN,
+  ADMIN_PANEL_PASSCODE,
   isLoopbackAddress,
   isPrivateDockerBridgeAddress,
   isAllowedClientSocket,
@@ -130,6 +130,38 @@ async function testAdminServerHardening() {
   const port = typeof addr === 'object' && addr ? addr.port : 5055;
 
   try {
+    // 0. Unauthenticated GET / serves login page without embedding any token in HTML
+    const unauthLanding = await rawHttpRequest({
+      port,
+      path: '/',
+      headers: { Host: `127.0.0.1:${port}` },
+    });
+    assert.equal(unauthLanding.status, 200);
+    assert.equal(unauthLanding.headers['cache-control'], 'no-store');
+    assert.equal(unauthLanding.headers['x-frame-options'], 'DENY');
+    assert.ok(
+      !unauthLanding.text.includes('dukaan-admin-token'),
+      'GET / must never embed any admin token in HTML'
+    );
+
+    // Sign in via POST /api/admin/login to obtain HttpOnly session cookie + CSRF token
+    const loginRes = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/admin/login',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ password: ADMIN_PANEL_PASSCODE }),
+    });
+    assert.equal(loginRes.status, 200, 'Valid admin password must authenticate');
+    const setCookie = String(loginRes.headers['set-cookie']?.[0] || '');
+    assert.ok(setCookie.includes('HttpOnly') && setCookie.includes('SameSite=Strict'));
+    const cookie = setCookie.split(';')[0];
+    const { csrfToken } = JSON.parse(loginRes.text);
+    assert.ok(csrfToken && csrfToken.length >= 32, 'Login must return CSRF token');
+
     // 1. Spoofed Host header -> 403 (DNS rebinding protection)
     const spoofedHost = await rawHttpRequest({
       port,
@@ -145,32 +177,28 @@ async function testAdminServerHardening() {
       headers: {
         Host: `127.0.0.1:${port}`,
         Origin: 'null',
-        'X-Admin-Token': ADMIN_SESSION_TOKEN,
+        Cookie: cookie,
+        'X-Admin-Token': csrfToken,
       },
     });
     assert.equal(nullOrigin.status, 403, 'Origin: null must return 403');
 
-    // 3. Missing X-Admin-Token on API -> 401
+    // 3. Missing session/token on API -> 401
     const unauthApi = await rawHttpRequest({
       port,
       path: '/api/admin/health',
       headers: { Host: `127.0.0.1:${port}` },
     });
-    assert.equal(unauthApi.status, 401, 'Missing X-Admin-Token must return 401');
+    assert.equal(unauthApi.status, 401, 'Unauthenticated request must return 401');
 
-    // 4. GET / injects token meta + hardening headers -> 200
+    // 4. Authenticated GET / renders dashboard cleanly without leaking tokens into <meta>
     const dashboardRes = await rawHttpRequest({
       port,
       path: '/',
-      headers: { Host: `127.0.0.1:${port}` },
+      headers: { Host: `127.0.0.1:${port}`, Cookie: cookie },
     });
     assert.equal(dashboardRes.status, 200);
-    assert.equal(dashboardRes.headers['cache-control'], 'no-store');
-    assert.equal(dashboardRes.headers['x-frame-options'], 'DENY');
-    assert.ok(
-      dashboardRes.text.includes(`<meta name="dukaan-admin-token" content="${ADMIN_SESSION_TOKEN}" />`),
-      'Dashboard HTML must inject per-process X-Admin-Token meta tag'
-    );
+    assert.ok(!dashboardRes.text.includes('dukaan-admin-token'), 'Authenticated dashboard HTML must also contain no embedded token');
 
     // 5. Wrong Content-Type POST -> 415
     const wrongCt = await rawHttpRequest({
@@ -179,32 +207,34 @@ async function testAdminServerHardening() {
       path: '/api/admin/push/send',
       headers: {
         Host: `127.0.0.1:${port}`,
-        'X-Admin-Token': ADMIN_SESSION_TOKEN,
+        Cookie: cookie,
+        'X-Admin-Token': csrfToken,
         'Content-Type': 'text/plain',
       },
       body: '{}',
     });
     assert.equal(wrongCt.status, 415, 'Non-JSON POST content-type must return 415');
 
-    // 6. Valid token on /api/admin/health -> 200
+    // 6. Valid cookie + CSRF token on /api/admin/health -> 200
     const okHealth = await rawHttpRequest({
       port,
       path: '/api/admin/health',
       headers: {
         Host: `127.0.0.1:${port}`,
-        'X-Admin-Token': ADMIN_SESSION_TOKEN,
+        Cookie: cookie,
+        'X-Admin-Token': csrfToken,
       },
     });
     assert.equal(okHealth.status, 200);
 
-    // 7. Healthcheck /api/admin/ping -> 200 with valid Host, 403 with spoofed Host
+    // 7. Healthcheck /api/admin/ping -> 200 minimal body, 403 with spoofed Host
     const okPing = await rawHttpRequest({
       port,
       path: '/api/admin/ping',
       headers: { Host: `127.0.0.1:${port}` },
     });
     assert.equal(okPing.status, 200);
-    assert.equal(JSON.parse(okPing.text).ok, true);
+    assert.deepStrictEqual(JSON.parse(okPing.text), { ok: true });
 
     const badPing = await rawHttpRequest({
       port,
@@ -213,7 +243,28 @@ async function testAdminServerHardening() {
     });
     assert.equal(badPing.status, 403);
 
-    // 8. Docker bridge socket check stays disabled outside ADMIN_IN_DOCKER=1
+    // 8. Logout invalidates the session cookie
+    const logoutRes = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/admin/logout',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Cookie: cookie,
+        'X-Admin-Token': csrfToken,
+        'Content-Type': 'application/json',
+      },
+      body: '{}',
+    });
+    assert.equal(logoutRes.status, 200);
+    const afterLogout = await rawHttpRequest({
+      port,
+      path: '/api/admin/health',
+      headers: { Host: `127.0.0.1:${port}`, Cookie: cookie, 'X-Admin-Token': csrfToken },
+    });
+    assert.equal(afterLogout.status, 401, 'Logged-out session must return 401');
+
+    // 9. Docker bridge socket check stays disabled outside ADMIN_IN_DOCKER=1
     assert.equal(isLoopbackAddress('172.18.0.1'), false);
     assert.equal(isPrivateDockerBridgeAddress('172.18.0.1'), true);
     assert.equal(isPrivateDockerBridgeAddress('8.8.8.8'), false);

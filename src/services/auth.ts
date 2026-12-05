@@ -205,20 +205,6 @@ export const signUpWithEmail = async (
       return failure(error);
     }
 
-    // Supabase anti-enumeration protection: if user already exists, Supabase returns
-    // a dummy user with an empty identities array [] and null session, sending NO email.
-    if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
-      clearFreshSignIn();
-      return {
-        user: null,
-        session: null,
-        error: 'An account with this email already exists. Please sign in or use Continue with Google.',
-        // Supabase reports this as a success with an empty `identities` array,
-        // so the reason has to be named here for the UI to switch its message.
-        code: 'account_exists',
-      };
-    }
-
     // Only a session means the user is actually signed in. Without one the
     // project requires email confirmation, and caching an identity here would
     // make the app believe it is authenticated with no way to act.
@@ -568,10 +554,16 @@ export const confirmEmail = async (
 export const getEmailConfirmationStatus = async (email: string): Promise<boolean> => {
   try {
     if (!isSupabaseConfigured()) return false;
-    if (!email || !email.trim()) return false;
+    const normalized = email?.trim().toLowerCase() || '';
+    if (!normalized || !normalized.includes('@')) return false;
+
+    const { data: sessionData } = await supabase.auth.getSession();
+    const accessToken = sessionData?.session?.access_token;
+    if (!accessToken) return false;
 
     const { data, error } = await supabase.functions.invoke('email-confirmation-status', {
-      body: { email: email.trim().toLowerCase() },
+      body: { email: normalized },
+      headers: { Authorization: `Bearer ${accessToken}` },
     });
 
     if (error) {

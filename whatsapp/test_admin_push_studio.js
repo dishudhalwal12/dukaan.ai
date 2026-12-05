@@ -8,7 +8,7 @@ import {
   sanitizePushActions,
   validatePushMediaUpload,
 } from '../scripts/admin-push-helpers.mjs';
-import { createAdminServer, ADMIN_SESSION_TOKEN } from '../scripts/admin-server.mjs';
+import { createAdminServer, ADMIN_PANEL_PASSCODE } from '../scripts/admin-server.mjs';
 
 console.log('--- RUNNING ADMIN PUSH STUDIO TESTS ---');
 
@@ -171,19 +171,31 @@ function rawHttpRequest({ port, method = 'GET', path = '/', headers = {}, body =
   console.log('✓ 3: Push media type, magic header & size limit checks verified');
 }
 
-// 4. Upload-media HTTP security guards (Host + X-Admin-Token + input validation)
+// 4. Upload-media HTTP security guards (Host + Cookie/CSRF + input validation)
 {
   const server = createAdminServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
   try {
+    const login = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/admin/login',
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: ADMIN_PANEL_PASSCODE }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = String(login.headers['set-cookie']?.[0] || '').split(';')[0];
+    const { csrfToken } = JSON.parse(login.text);
+
     const spoofedHost = await rawHttpRequest({
       port,
       method: 'POST',
       path: '/api/admin/push/upload-media',
       headers: {
         Host: 'attacker.example:5055',
-        'X-Admin-Token': ADMIN_SESSION_TOKEN,
+        Cookie: cookie,
+        'X-Admin-Token': csrfToken,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({}),
@@ -200,7 +212,7 @@ function rawHttpRequest({ port, method = 'GET', path = '/', headers = {}, body =
       },
       body: JSON.stringify({}),
     });
-    assert.equal(missingToken.status, 401, 'Missing X-Admin-Token must return 401');
+    assert.equal(missingToken.status, 401, 'Missing session/CSRF must return 401');
 
     const badUpload = await rawHttpRequest({
       port,
@@ -208,7 +220,8 @@ function rawHttpRequest({ port, method = 'GET', path = '/', headers = {}, body =
       path: '/api/admin/push/upload-media',
       headers: {
         Host: `127.0.0.1:${port}`,
-        'X-Admin-Token': ADMIN_SESSION_TOKEN,
+        Cookie: cookie,
+        'X-Admin-Token': csrfToken,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ dataUrl: 'data:text/plain;base64,SGVsbG8=' }),
@@ -217,7 +230,7 @@ function rawHttpRequest({ port, method = 'GET', path = '/', headers = {}, body =
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
-  console.log('✓ 4: Upload-media HTTP Host, X-Admin-Token & validation guards verified');
+  console.log('✓ 4: Upload-media HTTP Host, session/CSRF & validation guards verified');
 }
 
 console.log('\n🎉 ALL ADMIN PUSH STUDIO TESTS PASSED 🎉');

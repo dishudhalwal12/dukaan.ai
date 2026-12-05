@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { signInWithEmail, signUpWithEmail, signInWithGoogle, resendConfirmationEmail, getEmailConfirmationStatus, abandonPendingOAuth, isOAuthExchangeInFlight, User } from '../services/auth.ts';
+import { signInWithEmail, signUpWithEmail, signInWithGoogle, resendConfirmationEmail, abandonPendingOAuth, isOAuthExchangeInFlight, User } from '../services/auth.ts';
 import { urlCarriesOAuthCallback } from '../utils/oauthState.ts';
 import { syncOnLogin } from '../services/cloudSync.ts';
 import { GoogleIcon } from './Icons.tsx';
@@ -145,40 +145,26 @@ const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, onOpenPrivacy }) => {
     };
   }, [googleLoading]);
 
-  // The confirmation can happen on another device, where the session it creates
-  // is invisible to this browser — so ask the server whether the account is
-  // confirmed yet, and finish the sign-in here ourselves. This is what makes a
-  // laptop confirmation complete the sign-in on the phone, with no second tap.
+  // Complete sign-in automatically once the user clicks the confirmation link
+  // (even from another browser or device) without polling any public email oracle.
   useEffect(() => {
-    if (!awaitingConfirmation) return;
+    if (!awaitingConfirmation || !password) return;
     let stopped = false;
 
     const id = window.setInterval(async () => {
-      const confirmed = await getEmailConfirmationStatus(email);
-      if (stopped || !confirmed) return;
-      window.clearInterval(id);
-
-      // The account is confirmed. If the password is still in state, the
-      // sign-in can finish right here. After a reload it is gone (it is
-      // deliberately never persisted), so hand the user back the form.
-      if (!password) {
-        setAwaitingConfirmation(false);
-        setIsSignUp(false);
-        setError(null);
-        setFormNotice('Your email is confirmed — enter your password to finish.');
-        return;
-      }
-
+      if (stopped) return;
       const result = await signInWithEmail(email, password);
+      if (stopped) return;
       if (result.user) {
+        window.clearInterval(id);
         await completeSignIn(result.user);
         return;
       }
-
-      setAwaitingConfirmation(false);
-      setIsSignUp(false);
-      setError(null);
-      setFormNotice('Your email is confirmed — enter your password to finish.');
+      if (!isUnconfirmedEmailError(result.error)) {
+        // Non-unconfirmed error (e.g., wrong password on an already-existing account):
+        // stop background retries without revealing whether the address exists.
+        window.clearInterval(id);
+      }
     }, CONFIRMATION_POLL_MS);
 
     return () => {

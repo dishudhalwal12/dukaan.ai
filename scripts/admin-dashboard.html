@@ -302,6 +302,7 @@
         <span class="pill green"><span class="dot"></span> Localhost Only (Secure)</span>
         <button id="qrTopBtn" class="btn sm" onclick="switchTab('health')">WhatsApp QR: <span id="qrTopStatus">Checking…</span></button>
         <button class="btn primary sm" onclick="refreshAll()">Refresh</button>
+        <button class="btn sm" onclick="signOutAdmin()">Sign Out</button>
       </div>
     </header>
 
@@ -691,20 +692,50 @@
       return `${Math.floor(sec / 86400)} days ago`;
     }
 
-    function getAdminToken() {
-      return document.querySelector('meta[name="dukaan-admin-token"]')?.getAttribute('content') || '';
+    let adminCsrfToken = '';
+
+    async function ensureAdminSession() {
+      if (adminCsrfToken) return adminCsrfToken;
+      const res = await fetch(`${API_BASE}/api/admin/session`, { credentials: 'same-origin' });
+      const data = await res.json().catch(() => ({}));
+      if (!data.authenticated || !data.csrfToken) {
+        window.location.reload();
+        throw new Error('Authentication required');
+      }
+      adminCsrfToken = data.csrfToken;
+      return adminCsrfToken;
+    }
+
+    async function signOutAdmin() {
+      await fetch(`${API_BASE}/api/admin/logout`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(adminCsrfToken ? { 'X-Admin-Token': adminCsrfToken } : {}),
+        },
+        body: '{}',
+      }).catch(() => {});
+      adminCsrfToken = '';
+      window.location.reload();
     }
 
     async function api(path, options = {}) {
-      const token = getAdminToken();
+      const token = await ensureAdminSession();
       const res = await fetch(`${API_BASE}${path}`, {
         ...options,
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { 'X-Admin-Token': token } : {}),
+          'X-Admin-Token': token,
           ...(options.headers || {}),
         },
       });
+      if (res.status === 401) {
+        adminCsrfToken = '';
+        window.location.reload();
+        throw new Error('Session expired');
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok && !data.setupRequired) {
         throw new Error(data.error || `HTTP ${res.status}`);

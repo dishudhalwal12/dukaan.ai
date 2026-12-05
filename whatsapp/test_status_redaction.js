@@ -40,10 +40,9 @@ assert.ok(/status: connectionStatus/.test(body), 'it must still report the conne
 assert.ok(/timestamp:/.test(body), 'it must still report a timestamp');
 ok('the public health check reports the connection and nothing about the shop');
 
-// ── 2. the authenticated stream still feeds the settings screen ──────────────
+// ── 2. the authenticated stream still feeds the operator settings screen ───────
 {
-  // Every payload that carries a `user`, wherever it is sent from.
-  const userExprs = [...server.matchAll(/user: (\{[^\n]*\}|userInfo \? \{[^\n]*\} : null|null),?/g)].map((m) => m[1]);
+  const userExprs = [...server.matchAll(/user: (\{[^\n]*\}|client\.isOperator \? operatorUser : null|userInfo \? \{[^\n]*\} : null|null),?/g)].map((m) => m[1]);
 
   assert.ok(
     userExprs.length >= 2,
@@ -58,10 +57,14 @@ ok('the public health check reports the connection and nothing about the shop');
   }
 
   assert.ok(
-    userExprs.some((expr) => /phone: userInfo\.phone/.test(expr)),
-    'the authenticated payloads must carry the linked phone, which is what the settings screen renders'
+    /phone: userInfo\.phone/.test(server) && /client\.isOperator \? operatorUser : null/.test(server),
+    'SSE init must gate the linked phone strictly on client.isOperator, never publishing JID'
   );
-  ok('the authenticated stream carries the linked number for the settings screen, and no JID');
+  assert.ok(
+    /if \(!client\.isOperator && data && Object\.prototype\.hasOwnProperty\.call\(data, 'user'\)\)/.test(server),
+    'broadcastSSE must strip user fields from non-operator SSE frames'
+  );
+  ok('the authenticated stream sends the linked number only to operators and strips it for non-operators');
 }
 
 console.log('\n========================================');

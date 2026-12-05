@@ -42,7 +42,14 @@
  */
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
-import { callerKey, isLikelyEmail, normalizeEmail, parseConfirmedFlag } from './logic.ts';
+import {
+  callerKey,
+  doesAuthenticatedUserMatchEmail,
+  extractBearerToken,
+  isLikelyEmail,
+  normalizeEmail,
+  parseConfirmedFlag,
+} from './logic.ts';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -80,8 +87,13 @@ Deno.serve(async (request: Request): Promise<Response> => {
     return json({ error: 'method not allowed' }, 405);
   }
 
+  const token = extractBearerToken(request.headers.get('authorization'));
+  if (!token) {
+    return json({ error: 'unauthorized' }, 401);
+  }
+
   const caller = callerKey(request.headers.get('x-forwarded-for'));
-  if (rateLimited(caller)) {
+  if (rateLimited(`ip:${caller}`)) {
     return json({ error: 'too many requests' }, 429);
   }
 
@@ -94,9 +106,12 @@ Deno.serve(async (request: Request): Promise<Response> => {
 
   const email = (payload as { email?: unknown })?.email;
   if (!isLikelyEmail(email)) {
-    // Not a lookup failure, and not the caller's business to distinguish: an
-    // address that cannot exist is simply not a confirmed account.
-    return json({ confirmed: false });
+    return json({ error: 'invalid email' }, 400);
+  }
+
+  const normalized = normalizeEmail(email);
+  if (rateLimited(`email:${normalized}`)) {
+    return json({ error: 'too many requests' }, 429);
   }
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL');
@@ -109,8 +124,18 @@ Deno.serve(async (request: Request): Promise<Response> => {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
+  const { data: userData, error: userErr } = await admin.auth.getUser(token);
+  if (userErr || !userData?.user) {
+    return json({ error: 'unauthorized' }, 401);
+  }
+
+  const ownership = doesAuthenticatedUserMatchEmail(userData.user, normalized);
+  if (!ownership.authorized) {
+    return json({ error: 'forbidden' }, 403);
+  }
+
   const { data, error } = await admin.rpc('is_email_confirmed', {
-    p_email: normalizeEmail(email),
+    p_email: normalized,
   });
 
   if (error) {
@@ -118,5 +143,5 @@ Deno.serve(async (request: Request): Promise<Response> => {
     return json({ error: 'lookup failed' }, 500);
   }
 
-  return json({ confirmed: parseConfirmedFlag(data) });
+  return json({ confirmed: ownership.confirmed || parseConfirmedFlag(data) });
 });

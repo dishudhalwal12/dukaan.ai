@@ -229,12 +229,28 @@ export async function fetchRecentOrdersForBridge(limit = 100, opts = {}) {
   }
 }
 
+export async function verifyOwnerHasBusinessProfile(userId, opts = {}) {
+  try {
+    if (!cloudConfig().configured || !userId) return null;
+    const rows = await restRequest(
+      `business_profiles?select=user_id&user_id=eq.${encodeURIComponent(userId)}&limit=1`,
+      opts
+    );
+    return Array.isArray(rows) && rows.length > 0;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchCloudOrderByExternalId(externalId, opts = {}) {
   try {
+    const { userId = null, isOperator = false, ...restOpts } = opts;
     if (!cloudConfig().configured || !externalId) return null;
+    if (!isOperator && !userId) return null;
+    const ownerFilter = isOperator ? '' : `&user_id=eq.${encodeURIComponent(userId)}`;
     const rows = await restRequest(
-      `orders?select=external_id,user_id,status,total,payment_method,customer,customer_phone,customer_name,items,notes,created_at,updated_at&external_id=eq.${encodeURIComponent(externalId)}&limit=1`,
-      opts
+      `orders?select=id,external_id,user_id,status,total,payment_method,customer,customer_phone,customer_name,items,notes,created_at,updated_at&external_id=eq.${encodeURIComponent(externalId)}${ownerFilter}&order=created_at.desc&limit=1`,
+      restOpts
     );
     return Array.isArray(rows) && rows[0] ? rows[0] : null;
   } catch {
@@ -244,17 +260,21 @@ export async function fetchCloudOrderByExternalId(externalId, opts = {}) {
 
 export async function updateCloudOrderStatusService(externalId, status, notesPatch, opts = {}) {
   try {
+    const { userId = null, isOperator = false, rowId = null, ...restOpts } = opts;
     if (!cloudConfig().configured || !externalId || !status) return false;
+    if (!isOperator && !userId) return false;
+    const ownerFilter = userId ? `&user_id=eq.${encodeURIComponent(userId)}` : '';
+    const rowFilter = rowId ? `&id=eq.${encodeURIComponent(rowId)}` : '';
     const body = {
       status,
       updated_at: new Date().toISOString(),
       ...(notesPatch !== undefined ? { notes: notesPatch } : {}),
     };
-    await restRequest(`orders?external_id=eq.${encodeURIComponent(externalId)}`, {
+    await restRequest(`orders?external_id=eq.${encodeURIComponent(externalId)}${ownerFilter}${rowFilter}`, {
       method: 'PATCH',
       body,
       prefer: 'return=minimal',
-      ...opts,
+      ...restOpts,
     });
     return true;
   } catch {
