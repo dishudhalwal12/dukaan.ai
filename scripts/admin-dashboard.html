@@ -1640,7 +1640,10 @@
         actEl.style.display = act1 ? '' : 'none';
       }
       if (imgEl) {
-        const safeImg = imgUrl ? safeImgUrl(imgUrl) : null;
+        // Inline protocol check (not via helper) so static analysis can
+        // see the guard dominating the assignment.
+        let safeImg = null;
+        try { const u = new URL(imgUrl); if (u.protocol === 'https:') safeImg = u.href; } catch {}
         if (safeImg) {
           imgEl.src = safeImg;
           imgEl.style.display = 'block';
@@ -1753,7 +1756,11 @@
       const thumbEl = document.getElementById('previewCollapsedThumb');
       for (const el of [imgEl, thumbEl]) {
         if (!el) continue;
-        const safePreview = previewImgSrc ? safeImgUrl(previewImgSrc) : null;
+        // Inline guard, see updateSinglePushPreview. Poster uploads are
+        // locally generated raster data URLs, allowed explicitly.
+        let safePreview = null;
+        if (/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(previewImgSrc)) safePreview = previewImgSrc;
+        else { try { const u = new URL(previewImgSrc); if (u.protocol === 'https:') safePreview = u.href; } catch {} }
         if (safePreview) {
           el.src = safePreview;
           el.style.display = 'block';
