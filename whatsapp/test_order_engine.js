@@ -375,6 +375,64 @@ console.log('\nTest 12: sweepIdleBotState expires idle state, keeps fresh state'
   console.log('✓ Test 12 Passed: sweeper expires idle bot state');
 }
 
+// Test 13 (Batch 7, salvaged from scripts/test_hinglish_short_messages.js
+// #3/#5/#6): the Hinglish behaviours that have deterministic counterparts —
+// quantity phrases read by extractStatedQuantity, a two-item Hinglish cart
+// built through the model-action gate (exact catalog names), a quantity
+// update down to 1, and the gate refusing cooked/unstocked items by name.
+// The NL-to-tag step itself is the model's job and stays uncovered here;
+// "cold beer" is deliberately not asserted (the gate fuzzy-matches it to
+// Coca-Cola via the "cold drink" keyword — probed, a mismatch worth a
+// separate look, not an expectation to enshrine).
+console.log('\nTest 13: Hinglish quantities, multi-item cart, cooked-item gate refusal');
+{
+  const { setMessageRandom } = await import('./messages.js');
+  setMessageRandom(() => 0); // variant 0: "Sorry, this store does not have: …"
+
+  const maggi = { name: 'Maggi 2-Minute Noodles', keywords: ['maggi', 'noodles'] };
+  assert.strictEqual(extractStatedQuantity('2 packet maggi', maggi), 2, '"2 packet maggi" states quantity 2');
+  assert.strictEqual(extractStatedQuantity('sirf 1 packet chahiye', maggi), 1, '"sirf 1 packet chahiye" states quantity 1');
+
+  const jid = '919800001013@s.whatsapp.net';
+  activeShops.set(jid, { shopId: 'b3-shop', shopName: 'Batch3B Store', userId: 'owner-b3e', catalog: SHOP2 });
+
+  // The tag stream a model emits for "2 packet maggi aur 1 amul doodh bhej do".
+  const parsed = parseOpenRouterReply(
+    '[ACTION: ADD_TO_CART name="Maggi 2-Minute Noodles" qty=2]\n[ACTION: ADD_TO_CART name="Amul Taaza Milk" qty=1]\nAdding your items.',
+    jid,
+    '919800001013',
+    'Cust',
+    '2 packet maggi aur 1 amul doodh bhej do',
+    null
+  );
+  assert.strictEqual(parsed.newOrder, null, 'adding items alone places no order');
+  assert.strictEqual(customerCarts.get(jid).items.length, 2, 'both Hinglish items entered the cart');
+  assert.strictEqual(lineOf(customerCarts.get(jid), 'e2').quantity, 2, 'maggi quantity is 2');
+  assert.strictEqual(lineOf(customerCarts.get(jid), 'e4').quantity, 1, 'milk quantity is 1');
+  assert.strictEqual(customerCarts.get(jid).totalAmount, 57, 'cart total is 2x15 + 27');
+
+  // "sirf 1 packet chahiye" as an UPDATE_QTY to the final count of 1.
+  executeModelActions([{ type: 'UPDATE_QTY', args: { name: 'Maggi 2-Minute Noodles', qty: 1 } }], jid, 'Cust', '919800001013', null);
+  assert.ok(customerCarts.get(jid).items.every((it) => it.quantity === 1), 'every line settles to quantity 1');
+  assert.strictEqual(customerCarts.get(jid).totalAmount, 42, 'total follows: 15 + 27');
+
+  // Cooked/unstocked Hinglish requests are refused by name at the gate and
+  // add nothing — the deterministic equivalent of the orphan's
+  // "don't sell fresh cooked" model template, which exists in no prod string.
+  const refused = executeModelActions([
+    { type: 'ADD_TO_CART', args: { name: 'garam samosa', qty: 1 } },
+    { type: 'ADD_TO_CART', args: { name: 'kimchi', qty: 1 } },
+  ], jid, 'Cust', '919800001013', null);
+  assert.deepStrictEqual(refused.unavailable, ['garam samosa', 'kimchi']);
+  assert.strictEqual(customerCarts.get(jid).items.length, 2, 'refused items add no cart lines');
+  const refusal = composeGatedNarrative('Adding it for you.', { unavailable: refused.unavailable, catalog: SHOP2 });
+  assert.ok(/does not have: garam samosa, kimchi/i.test(refusal), 'the refusal names both refused items');
+
+  customerCarts.delete(jid);
+  activeShops.delete(jid);
+  console.log('✓ Test 13 Passed: Hinglish quantities read, multi-item cart builds via tags, cooked items refused at the gate');
+}
+
 console.log('\n========================================');
 console.log('🎉 ALL AUTOMATED ENGINE TESTS PASSED! 🎉');
 console.log('========================================');

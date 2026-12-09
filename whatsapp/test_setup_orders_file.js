@@ -31,6 +31,10 @@ process.env.SUPABASE_URL = '';
 process.env.SUPABASE_SERVICE_KEY = '';
 process.env.GROQ_API_KEY = '';
 process.env.OPENROUTER_API_KEY = '';
+// OpenCode Go is dukanBot's FIRST provider and the live root .env defines it;
+// without this line a suite that reaches the model path spends real tokens
+// (Batch 7: trigger_gate Test 34 did exactly that before this blank existed).
+process.env.OPENCODE_API_KEY = '';
 process.env.LLM_BASE_URL = '';
 
 // The delivery radius is a policy knob a live .env may widen (ours sets 15 km).

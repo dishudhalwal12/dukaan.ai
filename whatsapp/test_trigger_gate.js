@@ -531,4 +531,101 @@ ok('Test 30: deterministicReplyFallback is grounded, else the canned line', () =
   console.log('✓ Test 31: explicit confirm refuses without an address and keeps the cart');
 }
 
+// Test 32 (Batch 7, salvaged from scripts/test_hinglish_short_messages.js #2):
+// Hinglish item queries resolve deterministically through the offline
+// catalog fallback, with no AI call. Only items the default catalog actually
+// stocks are asserted — the orphan's Amul Gold ₹66, tel/dahi/lal mirch/
+// colgate/sugar-free queries target products the default catalog does not
+// carry, so they were dropped with the file.
+ok('Test 32: Hinglish queries ground in the catalog fallback (doodh/ande/chai patti)', () => {
+  const catalog = dukanCatalog.getAll();
+  const doodh = deterministicReplyFallback('doodh hai kya?', catalog);
+  assert.ok(doodh.includes('Amul Taaza Milk') && doodh.includes('₹27'), '"doodh" resolves to Amul Taaza Milk ₹27');
+  const ande = deterministicReplyFallback('ande hain kya?', catalog);
+  assert.ok(ande.includes('Farm Fresh Eggs') && ande.includes('₹42'), '"ande" resolves to Farm Fresh Eggs ₹42');
+  const chai = deterministicReplyFallback('chai patti ka rate batao', catalog);
+  assert.ok(chai.includes('Red Label Tea') && chai.includes('₹110'), '"chai patti" resolves to Red Label Tea ₹110 first');
+});
+
+// Test 33 (Batch 7, salvaged from test_hinglish_short_messages.js #7): the
+// exact shortform "rehne do" is the deterministic cancel. The orphan's longer
+// "rehne do bhai abhi nahi chahiye" does not match the explicit-cancel regex
+// and falls to the model path, so it was dropped with the file.
+{
+  const jid = JID('hinglish-rehne-do');
+  activeShops.set(jid, {
+    shopId: 'local',
+    shopName: 'Dukaan Store',
+    userId: 'dev-owner',
+    catalog: dukanCatalog.getAll(),
+  });
+  customerCarts.set(jid, {
+    items: [{ id: 'p1', name: 'Maggi 2-Minute Noodles', price: 15, quantity: 2, total: 30 }],
+    totalAmount: 30,
+    customerName: 'Tester',
+    deliveryAddress: '',
+    location: null,
+    updatedAt: Date.now(),
+    status: 'staged',
+  });
+  const res = await dukanBot.handleMessage(
+    { remoteJid: jid, text: 'rehne do', from: '919999999932', pushName: 'Tester' },
+    null,
+    null
+  );
+  assert.strictEqual(res.newOrder, null, 'cancelling creates no order');
+  assert.ok(res.reply.includes('cart is cleared'), 'the customer is told the cart is cleared');
+  assert.strictEqual(customerCarts.has(jid), false, 'the staged cart is gone');
+  activeShops.delete(jid);
+  passed++;
+  console.log('✓ Test 33: Hinglish "rehne do" clears the cart deterministically');
+}
+
+// Test 34 (Batch 7, salvaged from test_hinglish_short_messages.js #8/#9/#10):
+// a hypothetical-cancel question must not cancel or order, a negative
+// "nahi abhi confirm mat karna" must not order, and the exact affirmative
+// "haan bhej do" places the order. The orphan's longer affirmative
+// ("haan bhej do confirm hai") does not match the explicit-confirm regex and
+// falls to the model path, so only the exact shortform is asserted; the
+// "Policy Explanation" wording exists nowhere in production code.
+{
+  const jid = JID('hinglish-confirm');
+  activeShops.set(jid, {
+    shopId: 'local',
+    shopName: 'Dukaan Store',
+    userId: 'dev-owner',
+    catalog: dukanCatalog.getAll(),
+  });
+  const maggi = dukanCatalog.search('maggi')[0];
+  assert.ok(maggi);
+  customerCarts.set(jid, {
+    items: [{ id: maggi.id, name: maggi.name, price: maggi.price, unit: maggi.unit, quantity: 2, total: maggi.price * 2 }],
+    totalAmount: maggi.price * 2,
+    customerName: 'Tester',
+    deliveryAddress: 'House 12, Test Street, Model Town, Jaipur',
+    location: null,
+    updatedAt: Date.now(),
+    status: 'staged',
+  });
+  const send = (text) => dukanBot.handleMessage({ remoteJid: jid, text, from: '919999999933', pushName: 'Tester' }, null, null);
+
+  const hypo = await send('agar order cancel karein to kya hota hai?');
+  assert.strictEqual(hypo.newOrder, null, 'asking about cancelling places no order');
+  assert.ok(customerCarts.has(jid), 'asking about cancelling keeps the cart');
+
+  const negative = await send('nahi abhi confirm mat karna');
+  assert.strictEqual(negative.newOrder, null, 'a negative confirmation places no order');
+  assert.ok(customerCarts.has(jid), 'a negative confirmation keeps the cart');
+
+  const placed = await send('haan bhej do');
+  assert.ok(placed.newOrder, 'the exact affirmative places the order');
+  assert.strictEqual(placed.newOrder.totalAmount, maggi.price * 2);
+  assert.ok(placed.reply.includes(`#${placed.newOrder.id}`), 'the confirmation carries the order id');
+  assert.strictEqual(customerCarts.has(jid), false, 'the cart is consumed by the order');
+
+  activeShops.delete(jid);
+  passed++;
+  console.log('✓ Test 34: Hinglish hypo-cancel keeps the cart, negative confirm orders nothing, "haan bhej do" orders');
+}
+
 console.log(`\n✓✓ ALL ${passed} TRIGGER GATE TESTS PASSED`);
