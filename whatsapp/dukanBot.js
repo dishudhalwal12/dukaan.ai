@@ -325,6 +325,14 @@ export const AFFIRMATIVE_REGEX = /^(yes|yeas|yep|yeah|yup|y|haan|ha|confirm|conf
 // Baileys writes mid-run are still picked up on the next lookup.
 const lidMappingCaches = new Map(); // dir -> { files: Map<path,{mtimeMs,size,data}>, phoneByLid: Map }
 
+/** Local part of a JID (everything before '@'). Linear scan — the regex
+ *  form /@.*$/ is flagged as polynomial on '@@@…' inputs. */
+function stripAtDomain(value) {
+  const s = String(value ?? '');
+  const at = s.indexOf('@');
+  return at === -1 ? s : s.slice(0, at);
+}
+
 function loadLidMappingCache(dir) {
   let cache = lidMappingCaches.get(dir);
   if (!cache) {
@@ -362,7 +370,7 @@ function loadLidMappingCache(dir) {
     } else {
       const phone = file.replace('lid-mapping-', '').replace(/\.json$/, '');
       if (typeof entry.data === 'string') {
-        const lid = entry.data.replace(/@.*$/, '');
+        const lid = stripAtDomain(entry.data);
         if (lid) cache.phoneByLid.set(lid, phone);
       }
     }
@@ -382,9 +390,9 @@ export function resolvePhoneNumber(jid, authDir) {
   if (!jid) return '';
   const cleanJid = jid.trim();
   if (!cleanJid.endsWith('@lid')) {
-    return cleanJid.replace(/@.*$/, '').replace(/:\d+/, '');
+    return stripAtDomain(cleanJid).replace(/:\d+/, '');
   }
-  const lid = cleanJid.replace(/@.*$/, '');
+  const lid = stripAtDomain(cleanJid);
   const dir = authDir || path.resolve(__dirname, 'auth_info');
   try {
     const cache = loadLidMappingCache(dir);

@@ -676,6 +676,14 @@
         .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
 
+    // Only https URLs (parsed, protocol-checked) or locally generated
+    // raster data URLs may become an <img src> in previews.
+    function isSafeImgSrc(v) {
+      const s = String(v || '');
+      if (/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(s)) return true;
+      try { return new URL(s).protocol === 'https:'; } catch { return false; }
+    }
+
     function showToast(msg) {
       const el = document.getElementById('toast');
       el.textContent = msg;
@@ -1627,7 +1635,7 @@
         actEl.style.display = act1 ? '' : 'none';
       }
       if (imgEl) {
-        if (imgUrl && /^https:\/\//i.test(imgUrl)) {
+        if (imgUrl && isSafeImgSrc(imgUrl)) {
           imgEl.src = imgUrl;
           imgEl.style.display = 'block';
         } else {
@@ -1732,13 +1740,13 @@
         previewImgSrc = studioPosterDataUrl;
       } else if (studioBannerMode === 'upload') {
         const u = (document.getElementById('pushImageUrl')?.value || '').trim();
-        if (u && /^https:\/\//i.test(u)) previewImgSrc = u;
+        if (u && isSafeImgSrc(u)) previewImgSrc = u;
       }
       const imgEl = document.getElementById('previewHeroImg');
       const thumbEl = document.getElementById('previewCollapsedThumb');
       for (const el of [imgEl, thumbEl]) {
         if (!el) continue;
-        if (previewImgSrc) {
+        if (previewImgSrc && isSafeImgSrc(previewImgSrc)) {
           el.src = previewImgSrc;
           el.style.display = 'block';
           el.onerror = () => { el.style.display = 'none'; };

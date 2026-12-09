@@ -122,12 +122,13 @@ export const store = {
     // Update or insert chat entry
     let chat = chats.find((c) => c.jid === jid);
     const lastText = msg.text || (msg.mediaType ? `[${msg.mediaType}]` : '');
-    const displayName = msg.pushName || chat?.name || jid.replace(/@.*$/, '');
+    const jidLocal = (() => { const at = String(jid || '').indexOf('@'); return at === -1 ? String(jid || '') : String(jid).slice(0, at); })();
+    const displayName = msg.pushName || chat?.name || jidLocal;
 
     if (chat) {
       chat.lastMessage = lastText;
       chat.timestamp = msg.timestamp || Date.now();
-      if (msg.pushName && (!chat.name || chat.name === jid.replace(/@.*$/, ''))) {
+      if (msg.pushName && (!chat.name || chat.name === jidLocal)) {
         chat.name = msg.pushName;
       }
       if (!msg.fromMe) {

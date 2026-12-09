@@ -484,6 +484,13 @@ function formatJid(number) {
  * keep their @g.us JID; otherwise the raw remoteJid is the fallback (lid-only
  * world, still consistent within itself).
  */
+/** Local part of a JID (before '@'). Linear scan; see dukanBot.js. */
+function stripAtDomain(value) {
+  const s = String(value ?? '');
+  const at = s.indexOf('@');
+  return at === -1 ? s : s.slice(0, at);
+}
+
 export function resolveCanonicalJid(key, authDir = AUTH_DIR) {
   if (!key) return null;
   const stripDevice = (jid) => {
@@ -502,7 +509,7 @@ export function resolveCanonicalJid(key, authDir = AUTH_DIR) {
   for (const candidate of candidates) {
     if (!candidate.endsWith('@lid')) continue;
     const resolved = resolvePhoneNumber(candidate, authDir);
-    const lidLocal = candidate.replace(/@.*$/, '');
+    const lidLocal = stripAtDomain(candidate);
     if (resolved && resolved !== lidLocal && /^\d{8,}$/.test(resolved)) {
       return `${resolved}@s.whatsapp.net`;
     }
@@ -705,7 +712,7 @@ async function initWhatsApp() {
 
           userInfo = {
             id: mySock.user?.id || '',
-            phone: (mySock.user?.id || '').replace(/@.*$/, '').replace(/:\d+/, ''),
+            phone: stripAtDomain(mySock.user?.id || '').replace(/:\d+/, ''),
             name: mySock.user?.name || mySock.user?.notify || 'WhatsApp User',
           };
           persistLocalQrSnapshot();
@@ -836,7 +843,7 @@ async function initWhatsApp() {
             // Passed through to dukanBot.handleMessage, which keys all
             // cart/session/shop state by this instead of the raw remoteJid.
             canonicalJid: canonicalJid || remoteJid,
-            from: customerPhone || remoteJid.replace(/@.*$/, ''),
+            from: customerPhone || stripAtDomain(remoteJid),
             fromMe,
             senderJid: msg.key.participant || remoteJid,
             pushName,
@@ -912,7 +919,7 @@ async function initWhatsApp() {
                       id: replyResult?.key?.id || ('bot-' + Date.now()),
                       remoteJid,
                       canonicalJid: canonicalJid || remoteJid,
-                      from: customerPhone || remoteJid.replace(/@.*$/, ''),
+                      from: customerPhone || stripAtDomain(remoteJid),
                       fromMe: true,
                       pushName: 'Dukan Assistant',
                       text: botResult.reply,
