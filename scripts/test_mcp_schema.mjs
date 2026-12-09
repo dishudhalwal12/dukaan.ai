@@ -14,6 +14,7 @@ const addressSource = readFileSync(resolve(root, 'supabase/migrations/2026-10-29
 const orderCustomerMapsUrl = readFileSync(resolve(root, 'supabase/migrations/2026-10-31_order_customer_mapsurl.sql'), 'utf8');
 const quoteRequestHash = readFileSync(resolve(root, 'supabase/migrations/2026-10-30_quote_request_hash.sql'), 'utf8');
 const nearbySearch = readFileSync(resolve(root, 'supabase/migrations/2026-11-01_mcp_nearby_search.sql'), 'utf8');
+const quoteExpirySweep = readFileSync(resolve(root, 'supabase/migrations/2026-12-10_quote_expiry_sweep.sql'), 'utf8');
 
 console.log('--- RUNNING MCP SCHEMA / RPC TESTS (PGlite) ---');
 let n = 0;
@@ -40,7 +41,8 @@ await db.exec(addressSource);
 await db.exec(orderCustomerMapsUrl);
 await db.exec(quoteRequestHash);
 await db.exec(nearbySearch);
-ok('all seven migrations apply to a Supabase-shaped Postgres database');
+await db.exec(quoteExpirySweep);
+ok('all eight migrations apply to a Supabase-shaped Postgres database');
 await db.query(
   "INSERT INTO public.business_profiles (user_id, store_name, store_lat, store_lng, mcp_enabled) VALUES ($1, 'Shop One', 26.9124, 75.7873, true), ($2, 'Shop Two', 26.92, 75.79, true)",
   [s1, s2]
@@ -306,6 +308,33 @@ assert.ok(!afterSoldOut.rows.some((row) => row.product_name === 'Lifeboy Soap'),
 const limited = await db.query("SELECT shop_id FROM public.mcp_search_nearby_products(26.9124, 75.7873, 5, ARRAY['soap'], 1)");
 assert.strictEqual(limited.rows.length, 1, 'the limit is applied inside SQL');
 ok('stock, pause state, and the row limit are enforced by the query itself');
+
+// ── quote expiry sweep (2026-12-10) ──────────────────────────────────────────
+// Two hours past expiry is inside the old 24-hour grace, so its deletion
+// proves the sweep now removes rows as soon as expires_at <= now(). The
+// expired quote inserted earlier (1 minute past expiry, unconsumed) goes too;
+// the fresh and the already-consumed rows stay.
+const stale = await db.query(
+  "INSERT INTO public.order_quotes (user_id, shop_user_id, address_snapshot, items, total, expires_at, request_hash) VALUES ($1, $2, $3::jsonb, $4::jsonb, 99, now() - interval '2 hours', 'stale-hash') RETURNING id",
+  [u1, s1, JSON.stringify(address), JSON.stringify(items)]
+);
+const fresh = await db.query(
+  "INSERT INTO public.order_quotes (user_id, shop_user_id, address_snapshot, items, total, expires_at, request_hash) VALUES ($1, $2, $3::jsonb, $4::jsonb, 99, now() + interval '10 minutes', 'fresh-hash') RETURNING id",
+  [u1, s1, JSON.stringify(address), JSON.stringify(items)]
+);
+const consumedStale = await db.query(
+  "INSERT INTO public.order_quotes (user_id, shop_user_id, address_snapshot, items, total, expires_at, consumed_at, request_hash) VALUES ($1, $2, $3::jsonb, $4::jsonb, 99, now() - interval '2 hours', now(), 'consumed-hash') RETURNING id",
+  [u1, s1, JSON.stringify(address), JSON.stringify(items)]
+);
+const sweep = await db.query('SELECT public.mcp_expire_quotes() AS removed');
+assert.strictEqual(Number(sweep.rows[0].removed), 2, 'the sweep removes the stale row and the earlier expired quote');
+const remaining = await db.query('SELECT id FROM public.order_quotes');
+const remainingIds = remaining.rows.map((row) => String(row.id));
+assert.ok(!remainingIds.includes(String(stale.rows[0].id)), 'an expired-but-not-24h-old quote is swept');
+assert.ok(!remainingIds.includes(String(expired.rows[0].id)), 'the earlier expired quote is swept too');
+assert.ok(remainingIds.includes(String(fresh.rows[0].id)), 'a live quote is never swept');
+assert.ok(remainingIds.includes(String(consumedStale.rows[0].id)), 'a consumed quote is left for the order it became');
+ok('mcp_expire_quotes deletes expired quotes immediately, not after 24 hours');
 
 console.log(`\nAll ${n} MCP schema checks passed.`);
 await db.close();

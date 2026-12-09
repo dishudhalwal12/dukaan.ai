@@ -1,7 +1,7 @@
 import { normaliseShop } from './geometry.js';
 import { toPublicProduct, formatRupees, normaliseUnit, parsePriceToPaise, isProhibitedProduct } from './catalog.js';
 import { formatAddress, mapsUrl } from './geo.js';
-import { customerStatusLabel } from './orderRules.js';
+import { customerStatusLabel, QUOTE_TTL_MS } from './orderRules.js';
 
 /**
  * Supabase data access for the MCP tools.
@@ -431,37 +431,73 @@ export async function deleteAddressRow(db, userId, addressId) {
 // ── quotes and orders ────────────────────────────────────────────────────────
 
 export async function createQuote(db, row) {
-  const { data, error } = await db
-    .from('order_quotes')
-    .insert({
-      user_id: row.userId,
-      shop_user_id: row.shopUserId,
-      address_snapshot: row.address,
-      items: row.items,
-      total: row.total,
-      payment_method: row.paymentMethod || 'COD',
-      notes: row.notes || null,
-      expires_at: row.expiresAt,
-      request_hash: row.requestHash || null,
-    })
-    .select('*')
-    .single();
-  if (error) {
-    // A concurrent identical request (or the transparent socket retry) may have
-    // committed first. The unique partial index tells us so; returning the
-    // winner's row is the whole point of the index.
-    if (String(error.code) === '23505' && row.requestHash) {
-      const existing = await findRecentQuote(db, row.userId, row.requestHash, new Date(Date.now() - 60_000).toISOString());
-      if (existing) return existing;
-    }
+  const insertQuote = () =>
+    db
+      .from('order_quotes')
+      .insert({
+        user_id: row.userId,
+        shop_user_id: row.shopUserId,
+        address_snapshot: row.address,
+        items: row.items,
+        total: row.total,
+        payment_method: row.paymentMethod || 'COD',
+        notes: row.notes || null,
+        expires_at: row.expiresAt,
+        request_hash: row.requestHash || null,
+      })
+      .select('*')
+      .single();
+
+  const { data, error } = await insertQuote();
+  if (!error) return data;
+  if (String(error.code) !== '23505' || !row.requestHash) {
     fail('quote_save_failed', error.message);
   }
-  return data;
+
+  // A concurrent identical request (or the transparent socket retry) may have
+  // committed first. The unique partial index tells us so; returning the
+  // winner's row is the whole point of the index. The reuse window is the
+  // quote's whole lifetime, not a minute: a customer who thinks for two
+  // minutes and re-quotes must get the same quote back.
+  const nowIso = new Date().toISOString();
+  const existing = await findRecentQuote(
+    db,
+    row.userId,
+    row.requestHash,
+    new Date(Date.now() - QUOTE_TTL_MS).toISOString()
+  );
+  if (existing) return existing;
+
+  // No unexpired quote matched, so the row holding the index slot is expired
+  // (the index predicate cannot mention now(), so an expired-but-unconsumed
+  // row still blocks the insert until something retires it). Expire it —
+  // consumed_at is what releases the slot — and retry the insert once. The
+  // expires_at predicate keeps this scoped to the dead row: a fresh quote
+  // that landed in the meantime is never consumed by mistake.
+  // `db` here is the service-role client (see repo.js createQuote), which
+  // bypasses RLS; order_quotes has no customer UPDATE policy, so this update
+  // could not run as the customer at all. The user/hash scope is kept anyway.
+  const { error: expireError } = await db
+    .from('order_quotes')
+    .update({ consumed_at: nowIso })
+    .eq('user_id', row.userId)
+    .eq('request_hash', row.requestHash)
+    .is('consumed_at', null)
+    .lte('expires_at', nowIso);
+  if (expireError) fail('quote_save_failed', expireError.message);
+
+  const retry = await insertQuote();
+  if (retry.error) fail('quote_save_failed', retry.error.message);
+  return retry.data;
 }
 
 /**
  * The quote this request already produced, if any: same hash, same customer,
  * unconsumed, unexpired, created inside the window. One index scan.
+ *
+ * The window is normally QUOTE_TTL_MS wide and this query also requires
+ * `expires_at` in the future, so an expired quote is never handed back as
+ * reusable even when a caller passes a wider `sinceIso`.
  */
 export async function findRecentQuote(db, userId, requestHash, sinceIso) {
   if (!requestHash) return null;
@@ -472,6 +508,7 @@ export async function findRecentQuote(db, userId, requestHash, sinceIso) {
     .eq('request_hash', requestHash)
     .is('consumed_at', null)
     .gte('created_at', sinceIso)
+    .gt('expires_at', new Date().toISOString())
     .order('created_at', { ascending: false })
     .limit(1)
     .maybeSingle();

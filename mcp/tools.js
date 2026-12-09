@@ -4,7 +4,7 @@ import { registerAppResource, registerAppTool } from '@modelcontextprotocol/ext-
 import { CHECKOUT_URI, checkoutResourceContents } from './apps/checkout.js';
 import { serviceability, roundedKm, isShopAvailable, MAX_DELIVERY_RADIUS_KM } from './geometry.js';
 import { searchCatalog, formatRupees, expandQueryTokens, parsePackSize } from './catalog.js';
-import { buildQuote, isQuoteExpired } from './orderRules.js';
+import { buildQuote, isQuoteExpired, QUOTE_TTL_MS } from './orderRules.js';
 import { geocodeAddress, formatAddress, mapsUrl, needsExactAddress } from './geo.js';
 import { describeAge, precisionForLocation, storedLocationFromProfile } from './location.js';
 import { evaluateOrderLimits, checkOrderTotal, allowRead } from './limits.js';
@@ -910,8 +910,9 @@ export function registerTools(server, { repo, config, deps }) {
         payment_method: z.enum(['COD']).optional(),
         customer_note: z.string().max(200).optional(),
       }),
-      // Retrying this call is safe: the same basket inside 60 seconds returns the
-      // same quote, and the database rejects a duplicate insert outright.
+      // Retrying this call is safe: the same basket re-quoted while the first
+      // quote is still live returns that quote, and the database rejects a
+      // duplicate insert outright.
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true },
     },
     async (input) => {
@@ -973,10 +974,18 @@ export function registerTools(server, { repo, config, deps }) {
           addressText: formatAddress(address),
           note: input.customer_note,
         });
-        const sinceIso = new Date(deps.now() - 60_000).toISOString();
-        const recent = typeof repo.findRecentQuote === 'function'
+        // The reuse window is the quote's whole lifetime, not a minute: a
+        // customer who reads the confirmation for two minutes and re-quotes
+        // must land on the same quote_id, or the database's unique index
+        // turns the retry into a failure instead of a reuse.
+        const sinceIso = new Date(deps.now() - QUOTE_TTL_MS).toISOString();
+        const found = typeof repo.findRecentQuote === 'function'
           ? await repo.findRecentQuote(requestHash, sinceIso)
           : null;
+        // findRecentQuote already excludes expired rows; check again here so
+        // a repo implementation that only filters on age can never resurrect
+        // a dead quote. createQuote then expires the dead row and retries.
+        const recent = found && !isQuoteExpired(found, deps.now()) ? found : null;
 
         const saved = recent || await repo.createQuote({
           shopUserId: shop.userId,

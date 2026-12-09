@@ -2,7 +2,8 @@ import { readConfig, requireConfig } from '../../mcp/config.js';
 import { serviceClient } from '../../mcp/supabase.js';
 
 /**
- * Deletes expired, unused quotes older than 24 hours.
+ * Deletes every expired, unused quote (see 2026-12-10_quote_expiry_sweep.sql
+ * for the pg_cron alternative).
  *
  * Run daily from a scheduler (Supabase cron, GitHub Actions, or the host's
  * timer). Quote rows are small; this is housekeeping, not correctness.
