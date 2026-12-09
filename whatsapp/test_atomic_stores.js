@@ -59,7 +59,9 @@ const sameTurn = bot.executeModelActions([
   { type: 'ADD_TO_CART', args: { name: 'Parle-G Biscuits', qty: 2 } }, // 2 × ₹12 = 24
   { type: 'ADD_TO_CART', args: { name: 'Amul Taaza Milk', qty: 1 } }, //  1 × ₹27 = 27
   { type: 'CONFIRM_ORDER', args: {} },
-], jid1, 'Cust', '919111111111', null);
+  // Batch 3B (M11): CONFIRM_ORDER now refuses with no address anywhere, so
+  // this stale-total scenario carries its pin address like a real order.
+], jid1, 'Cust', '919111111111', { fullDescription: '1 Atomic Lane' });
 
 assert(sameTurn.orderCreated, 'same-turn CONFIRM_ORDER creates an order');
 assert.strictEqual(sameTurn.orderCreated.items.length, 2, 'both same-turn items are on the order');

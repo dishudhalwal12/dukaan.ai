@@ -18,6 +18,7 @@ const {
   resolveAndPriceItems,
   executeModelActions,
   composeGatedNarrative,
+  resolvePhoneNumber,
   activeShops,
   customerCarts,
   resetAllContext,
@@ -128,6 +129,168 @@ ok('an ambiguous item produces a concrete either/or question');
 out = composeGatedNarrative('Added 2 Parle-G for you.', { unavailable: [], clarifications: [] });
 assert.strictEqual(out, 'Added 2 Parle-G for you.', 'a clean turn passes through untouched');
 ok('a clean turn is untouched');
+
+// ── updateProduct validation (M7): allowlist + types, null on invalid ───────
+{
+  const widget = dukanCatalog.addProduct({ name: 'Gate Widget', price: 10, category: 'Test' }, 'gate-owner');
+  const stored = () => dukanCatalog.getById(widget.id);
+
+  // Invalid values reject the whole update with null and mutate nothing —
+  // the convention existing callers already handle (route -> 404).
+  assert.strictEqual(dukanCatalog.updateProduct(widget.id, { keywords: 'maggi,noodles' }), null, 'string keywords rejected');
+  assert.ok(Array.isArray(stored().keywords), 'stored keywords remain an array (search cannot throw)');
+  assert.strictEqual(dukanCatalog.updateProduct(widget.id, { price: -1 }), null, 'negative price rejected');
+  assert.strictEqual(dukanCatalog.updateProduct(widget.id, { price: '12' }), null, 'string price rejected (number required)');
+  assert.strictEqual(dukanCatalog.updateProduct(widget.id, { price: NaN }), null, 'NaN price rejected');
+  assert.strictEqual(dukanCatalog.updateProduct(widget.id, { stock: -2 }), null, 'negative stock rejected');
+  assert.strictEqual(dukanCatalog.updateProduct(widget.id, { stock: '5' }), null, 'string stock rejected');
+  assert.strictEqual(dukanCatalog.updateProduct(widget.id, { inStock: 'yes' }), null, 'non-boolean inStock rejected');
+  assert.strictEqual(dukanCatalog.updateProduct(widget.id, { name: '   ' }), null, 'blank name rejected');
+  assert.strictEqual(dukanCatalog.updateProduct(widget.id, { keywords: ['ok', 7] }), null, 'non-string keyword rejected');
+  assert.strictEqual(dukanCatalog.updateProduct(widget.id, { unit: 5 }), null, 'non-string unit rejected');
+  assert.strictEqual(stored().price, 10, 'no invalid update mutated the row');
+  assert.strictEqual(stored().name, 'Gate Widget');
+
+  // Valid updates apply, including a legitimate price of 0.
+  assert.strictEqual(dukanCatalog.updateProduct(widget.id, { price: 0 }).price, 0, 'price 0 is valid');
+  const stocked = dukanCatalog.updateProduct(widget.id, { price: 25, stock: 4 });
+  assert.strictEqual(stocked.price, 25);
+  assert.strictEqual(stocked.stock, 4);
+  assert.strictEqual(stocked.inStock, true, 'stock-only update derives availability');
+  assert.strictEqual(dukanCatalog.updateProduct(widget.id, { stock: 0 }).inStock, false);
+  assert.strictEqual(dukanCatalog.updateProduct(widget.id, { inStock: true }).inStock, true);
+  const renamed = dukanCatalog.updateProduct(widget.id, { name: '  Renamed Widget  ', category: 'Gadgets', unit: 'box', keywords: ['renamed', 'widget'] });
+  assert.strictEqual(renamed.name, 'Renamed Widget', 'name stored trimmed');
+  assert.strictEqual(renamed.category, 'Gadgets');
+  assert.strictEqual(renamed.unit, 'box');
+  assert.deepStrictEqual(renamed.keywords, ['renamed', 'widget']);
+
+  // Identity/ownership fields and unknown fields are stripped by the allowlist.
+  const guarded = dukanCatalog.updateProduct(widget.id, { userId: 'attacker', id: 'hacked', evil: true, price: 30 });
+  assert.strictEqual(guarded.price, 30);
+  assert.strictEqual(guarded.userId, 'gate-owner', 'owner cannot be reassigned');
+  assert.strictEqual(guarded.id, widget.id, 'id cannot be reassigned');
+  assert.strictEqual(guarded.evil, undefined, 'unknown fields are dropped');
+  ok('updateProduct allowlists fields, type-checks, and rejects invalid with null');
+}
+
+// ── search survives a malformed legacy row (M7 defensive keywords) ───────────
+{
+  const bad = { id: 'bad-keywords-row', name: 'Broken Row Product', price: 5, unit: 'pc', inStock: true, keywords: 'broken' };
+  dukanCatalog.getAll().push(bad);
+  try {
+    assert.doesNotThrow(() => dukanCatalog.search('broken'), 'string keywords must not throw in search');
+    assert.doesNotThrow(() => searchInCatalog([bad], 'product'));
+    assert.ok(dukanCatalog.search('broken').some((p) => p.id === 'bad-keywords-row'), 'name match still works without keywords');
+  } finally {
+    const idx = dukanCatalog.getAll().findIndex((p) => p.id === 'bad-keywords-row');
+    if (idx !== -1) dukanCatalog.getAll().splice(idx, 1);
+  }
+  ok('search() degrades gracefully on a malformed keywords field');
+}
+
+// ── syncFromStore (M8): full-field upsert, collision-proof ids, tombstones ───
+// Caller contract: the POS sends its FULL product list per shop
+// (ProductContext -> syncCatalog), so absence means "deleted from the shop".
+{
+  const byId = (id) => dukanCatalog.getById(id);
+
+  dukanCatalog.syncFromStore(
+    [{ id: 'w1', name: 'Sync Widget', price: 33, stock: 4, stockUnit: 'box', category: 'Widgets' }],
+    'sync-owner'
+  );
+  assert.strictEqual(byId('w1').price, 33);
+  assert.strictEqual(byId('w1').unit, 'box', 'POS stockUnit maps to unit');
+  assert.strictEqual(byId('w1').inStock, true);
+  assert.strictEqual(byId('w1').stock, 4);
+
+  // Full-field upsert of an existing row — including a legitimate price of 0.
+  dukanCatalog.syncFromStore(
+    [{ id: 'w1', name: 'Sync Widget Deluxe', price: 0, stock: 0, stockUnit: 'crate', keywords: ['deluxe'] }],
+    'sync-owner'
+  );
+  assert.strictEqual(byId('w1').name, 'Sync Widget Deluxe', 'name upserted');
+  assert.strictEqual(byId('w1').price, 0, 'an explicit valid 0 overwrites the stale price');
+  assert.strictEqual(byId('w1').unit, 'crate', 'unit upserted');
+  assert.strictEqual(byId('w1').inStock, false, 'stock 0 -> out of stock');
+  assert.ok(byId('w1').keywords.includes('deluxe') && byId('w1').keywords.includes('widget'), 'keywords rebuilt from name + payload');
+
+  // An invalid price leaves the stored one alone; a name-only match upserts.
+  dukanCatalog.syncFromStore([{ id: 'w1', name: 'Sync Widget Deluxe', price: -5, stock: 2 }], 'sync-owner');
+  assert.strictEqual(byId('w1').price, 0, 'invalid negative price does not overwrite');
+  assert.strictEqual(byId('w1').inStock, true, 'valid stock still applies');
+  dukanCatalog.syncFromStore([{ name: 'sync widget deluxe', price: 44, inStock: true }], 'sync-owner');
+  assert.strictEqual(byId('w1').price, 44, 'matched by (case-insensitive) name when no id is sent');
+  assert.strictEqual(byId('w1').id, 'w1', 'identity preserved on name match');
+
+  // Ids minted inside one sync batch can never collide (was Date.now()).
+  dukanCatalog.syncFromStore(
+    [{ name: 'No Id Alpha', price: 1 }, { name: 'No Id Beta', price: 1 }, { name: 'No Id Gamma', price: 1 }],
+    'sync-owner-2'
+  );
+  const minted = dukanCatalog.getForOwner('sync-owner-2');
+  assert.strictEqual(minted.length, 3);
+  assert.strictEqual(new Set(minted.map((p) => p.id)).size, 3, 'three same-millisecond rows, three distinct ids');
+  assert.ok(minted.every((p) => p.id && String(p.id).length > 1));
+
+  // Tombstone-by-absence: w1 is gone from the next full snapshot...
+  dukanCatalog.syncFromStore([{ id: 'w2', name: 'Replacement Widget', price: 9, stock: 2 }], 'sync-owner');
+  assert.strictEqual(byId('w1').inStock, false, 'absent row is tombstoned out of stock');
+  assert.strictEqual(byId('w1').stock, 0);
+  assert.strictEqual(
+    resolveCatalogItem([byId('w1')], 'Sync Widget Deluxe').status,
+    'missing',
+    'a tombstoned row can no longer be ordered'
+  );
+  assert.strictEqual(byId('w2').inStock, true);
+  assert.ok(
+    dukanCatalog.getForOwner('sync-owner-2').every((p) => p.inStock === true),
+    "another shop's rows are never tombstoned by this shop's snapshot"
+  );
+
+  // ...and reappearing in a snapshot revives it; string prices parse (POS sends strings).
+  dukanCatalog.syncFromStore([
+    { id: 'w1', name: 'Sync Widget Deluxe', price: 44, stock: 5 },
+    { id: 'w2', name: 'Replacement Widget', price: '₹7', stock: 2 },
+    { id: 'w3', name: 'String Price Widget', price: '0', stock: 0 },
+  ], 'sync-owner');
+  assert.strictEqual(byId('w1').inStock, true, 're-added row revives');
+  assert.strictEqual(byId('w2').price, 7, 'POS string price parsed');
+  assert.strictEqual(byId('w3').price, 0);
+  assert.strictEqual(byId('w3').inStock, false);
+  ok('syncFromStore upserts fully, mints unique ids, tombstones absences per owner');
+}
+
+// ── LID mapping cache (L6): cached parse, new/changed files picked up ────────
+{
+  const authDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dukan-lid-'));
+  try {
+    const fwd = (phone, lid) => fs.writeFileSync(path.join(authDir, `lid-mapping-${phone}.json`), JSON.stringify(lid));
+    fwd('919812345678', '14702126055521');
+    assert.strictEqual(resolvePhoneNumber('14702126055521@lid', authDir), '919812345678');
+
+    // A mapping file Baileys writes mid-run is seen on the next lookup.
+    fwd('919800000000', '14702126055522');
+    assert.strictEqual(resolvePhoneNumber('14702126055522@lid', authDir), '919800000000', 'new file picked up without a restart');
+
+    // A changed file (new lid, bumped mtime) replaces the stale mapping.
+    const moved = path.join(authDir, 'lid-mapping-919812345678.json');
+    fwd('919812345678', '14702126055599');
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(moved, future, future);
+    assert.strictEqual(resolvePhoneNumber('14702126055599@lid', authDir), '919812345678', 'changed file re-read');
+    assert.strictEqual(resolvePhoneNumber('14702126055521@lid', authDir), '14702126055521', 'stale lid no longer resolves');
+
+    // Reverse files keep working through the same cache.
+    fs.writeFileSync(path.join(authDir, 'lid-mapping-14702126055577_reverse.json'), JSON.stringify('919877777777'));
+    assert.strictEqual(resolvePhoneNumber('14702126055577@lid', authDir), '919877777777');
+    assert.strictEqual(resolvePhoneNumber('919812345678@s.whatsapp.net', authDir), '919812345678', 'phone JIDs untouched');
+    assert.strictEqual(resolvePhoneNumber('14702126000000@lid', authDir), '14702126000000', 'unknown lid falls back to itself');
+    ok('resolvePhoneNumber caches LID mappings with mtime pickup of new/changed files');
+  } finally {
+    fs.rmSync(authDir, { recursive: true, force: true });
+  }
+}
 
 resetAllContext();
 fs.rmSync(tmpDir, { recursive: true, force: true });
