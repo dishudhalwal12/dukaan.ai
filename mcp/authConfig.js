@@ -12,8 +12,11 @@ export function normaliseIssuer(issuer) {
 }
 
 export const DEFAULT_MCP_SCOPES = ['dukan:read', 'dukan:write'];
-export const READ_MCP_SCOPES = new Set(['dukan:read', 'dukan:write', 'commerce:read', 'commerce:write']);
-export const WRITE_MCP_SCOPES = new Set(['dukan:write', 'commerce:write']);
+// Only the `dukan:` scopes exist. The legacy `commerce:*` aliases were dropped
+// (Batch 4, L1): advertising or accepting scopes that nothing issues only
+// widens the accepted-token surface without granting anyone anything real.
+export const READ_MCP_SCOPES = new Set(['dukan:read', 'dukan:write']);
+export const WRITE_MCP_SCOPES = new Set(['dukan:write']);
 export const MUTATING_MCP_TOOLS = new Set([
   'remember_location',
   'forget_location',

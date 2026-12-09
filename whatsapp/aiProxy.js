@@ -32,6 +32,40 @@ export const OPENCODE_VISION_FALLBACKS = ['deepseek-v4.1-flash', 'glm-5.3-flash'
 /** Used when OPENROUTER_MODEL is unset; a paid model, so the default `deny` holds. */
 export const DEFAULT_UPSTREAM_MODEL = 'meta-llama/llama-3.1-8b-instruct';
 
+/** Default deadline for an upstream model fetch (H-B6), headers included. */
+export const AI_UPSTREAM_TIMEOUT_MS = 30_000;
+
+/**
+ * Fetch with an AbortController deadline (the dukanCloud.restRequest pattern),
+ * optionally linked to a caller signal (e.g. client disconnect). The timer is
+ * left running after headers arrive so it still bounds a slow body read; it
+ * aborts harmlessly once the timeout passes, and callers that finish early
+ * can invoke `response.__fetchTimeoutCleanup?.()` to clear it sooner.
+ */
+export async function fetchWithTimeout(url, init = {}, { timeoutMs = AI_UPSTREAM_TIMEOUT_MS, signal: parentSignal, fetchImpl = globalThis.fetch } = {}) {
+  const ctrl = new AbortController();
+  // Not unref'd: this timer IS the deadline for a possibly handle-less hung
+  // fetch, so it must keep the loop alive until it fires or is cleaned up.
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const onParentAbort = () => ctrl.abort(parentSignal?.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) ctrl.abort(parentSignal.reason);
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const cleanup = () => {
+    clearTimeout(timer);
+    parentSignal?.removeEventListener?.('abort', onParentAbort);
+  };
+  try {
+    const res = await fetchImpl(url, { ...init, signal: ctrl.signal });
+    try { res.__fetchTimeoutCleanup = cleanup; } catch {}
+    return res;
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
 /** 'allow' only when asked for by name; anything else means 'deny'. */
 export function resolveDataCollection(raw) {
   return String(raw == null ? '' : raw).trim().toLowerCase() === 'allow' ? 'allow' : 'deny';
@@ -72,6 +106,7 @@ export function buildUpstreamRequest({
   model = DEFAULT_UPSTREAM_MODEL,
   models = [],
   dataCollection = 'deny',
+  signal,
 } = {}) {
   // Never forward a caller-supplied key or model: the first would spend another
   // account's quota, the second could pick a model the shop cannot afford.
@@ -101,6 +136,7 @@ export function buildUpstreamRequest({
         'X-Title': title,
       },
       body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
     },
   };
 }
@@ -212,6 +248,7 @@ export function buildOpenCodeRequest({
   model = DEFAULT_OPENCODE_MODEL,
   sessionId = 'dukaan-pos-proxy',
   reasoningEffort = 'low',
+  signal,
 } = {}) {
   const { api_key: _dropApiKey, model: _dropModel, models: _dropModels, provider: _dropProvider, ...safe } = body || {};
   const cleanBase = String(baseUrl || OPENCODE_GO_BASE_URL).trim().replace(/\/+$/, '');
@@ -236,6 +273,7 @@ export function buildOpenCodeRequest({
         'x-opencode-session': String(sessionId || 'dukaan-pos-proxy'),
       },
       body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
     },
   };
 }
@@ -252,6 +290,7 @@ export function buildAiCandidateRequests({
   referer = '',
   title = 'Dukaan.AI',
   sessionId = 'dukaan-pos-proxy',
+  signal,
 } = {}) {
   const candidates = [];
   const hasImage = bodyHasImageInput(body);
@@ -274,6 +313,7 @@ export function buildAiCandidateRequests({
           baseUrl: openCode.baseUrl,
           model,
           sessionId,
+          signal,
         }),
       });
     }
@@ -282,22 +322,47 @@ export function buildAiCandidateRequests({
   const openRouterKey = String(env.OPENROUTER_API_KEY || '').trim();
   if (openRouterKey && openRouterKey !== 'placeholder') {
     const orCfg = resolveModelConfig(env);
-    const orModel = hasImage
-      ? (orCfg.models.find((m) => /vl|vision|omni|flash|gemini/i.test(m)) || 'nvidia/nemotron-3.5-super-vl:free')
-      : (orCfg.model === DEFAULT_UPSTREAM_MODEL && !env.OPENROUTER_MODEL ? 'openrouter/free' : orCfg.model);
-    candidates.push({
-      provider: 'OpenRouter',
-      model: orModel,
-      ...buildUpstreamRequest({
-        body,
-        apiKey: openRouterKey,
-        referer,
-        title,
+    // Vision deny policy (M15): under AI_DATA_COLLECTION=deny (the default) a
+    // `:free`/`openrouter/free` vision candidate must NEVER be forced through
+    // with data_collection=allow — that silently overrode the operator's
+    // privacy choice for exactly the payloads (bill photos) most likely to
+    // carry sensitive shop data. Under deny, prefer a non-free vision model
+    // from the configured fallbacks; when none exists the OpenRouter vision
+    // candidate is skipped entirely and the caller fails closed through its
+    // usual "no candidate" path (503 ai_not_configured) rather than leaking.
+    // Allow-mode behavior is unchanged: the free vision default still runs
+    // with dataCollection=allow.
+    const isFreeModel = (m) => /:free$/i.test(String(m || '')) || String(m || '') === 'openrouter/free';
+    const denyVision = hasImage && orCfg.dataCollection === 'deny';
+    let orModel;
+    let orModels = orCfg.models;
+    if (hasImage) {
+      const visionFallbacks = orCfg.models.filter((m) => /vl|vision|omni|flash|gemini/i.test(m));
+      if (denyVision) {
+        orModels = orCfg.models.filter((m) => !isFreeModel(m));
+        orModel = visionFallbacks.find((m) => !isFreeModel(m)) || null;
+      } else {
+        orModel = visionFallbacks[0] || 'nvidia/nemotron-3.5-super-vl:free';
+      }
+    } else {
+      orModel = orCfg.model === DEFAULT_UPSTREAM_MODEL && !env.OPENROUTER_MODEL ? 'openrouter/free' : orCfg.model;
+    }
+    if (orModel) {
+      candidates.push({
+        provider: 'OpenRouter',
         model: orModel,
-        models: orCfg.models,
-        dataCollection: hasImage && /:free$/.test(orModel) ? 'allow' : orCfg.dataCollection,
-      }),
-    });
+        ...buildUpstreamRequest({
+          body,
+          apiKey: openRouterKey,
+          referer,
+          title,
+          model: orModel,
+          models: orModels,
+          dataCollection: hasImage && isFreeModel(orModel) && !denyVision ? 'allow' : orCfg.dataCollection,
+          signal,
+        }),
+      });
+    }
   }
 
   const groqKey = String(env.GROQ_API_KEY || '').trim();
@@ -315,6 +380,7 @@ export function buildAiCandidateRequests({
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ ...safe, model: groqModel }),
+        ...(signal ? { signal } : {}),
       },
     });
   }

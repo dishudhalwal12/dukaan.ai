@@ -32,6 +32,19 @@ COPY deploy ./deploy
 COPY supabase ./supabase
 COPY index.html vite.config.ts tailwind.config.js postcss.config.js tsconfig.json vercel.json README.md metadata.json .env.example ./
 
+# Vite inlines VITE_* at BUILD time, so the browser bundle baked into this
+# image needs them as build args (docker-compose passes them through from
+# .env). Empty defaults keep the old guest-mode behaviour when unset; the
+# anon key is public by design (safe only behind RLS), never a secret here.
+ARG VITE_SUPABASE_URL=
+ARG VITE_SUPABASE_ANON_KEY=
+ARG VITE_API_BASE=
+ARG VITE_MCP_URL=
+ENV VITE_SUPABASE_URL=$VITE_SUPABASE_URL \
+    VITE_SUPABASE_ANON_KEY=$VITE_SUPABASE_ANON_KEY \
+    VITE_API_BASE=$VITE_API_BASE \
+    VITE_MCP_URL=$VITE_MCP_URL
+
 RUN npx tsc --noEmit \
  && npm test \
  && (cd whatsapp && NODE_ENV=test npm test && npm run stress:hermetic) \
@@ -39,6 +52,8 @@ RUN npx tsc --noEmit \
 
 # ==============================================================================
 # Stage 2: Minimal Hardened Non-Root Runtime Image (Zero Secrets Inside Image)
+# ffmpeg is installed for WhatsApp voice-note handling (audio conversion
+# before transcription); without it voice notes cannot be processed.
 # ==============================================================================
 FROM node:22-slim AS runtime
 
@@ -47,6 +62,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    ffmpeg \
     tini \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd --gid 1001 dukaan \

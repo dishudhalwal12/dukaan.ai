@@ -18,15 +18,29 @@ interface NotificationItemProps {
     initialState: boolean;
 }
 
+/** A stored toggle survives corruption: anything that is not a JSON boolean
+ * falls back to the row's default instead of throwing on first render. */
+const readStoredToggle = (storageKey: string, fallback: boolean): boolean => {
+    try {
+        const saved = localStorage.getItem(storageKey);
+        if (saved === null) return fallback;
+        const parsed = JSON.parse(saved);
+        return typeof parsed === 'boolean' ? parsed : fallback;
+    } catch {
+        return fallback;
+    }
+};
+
 const NotificationItem: React.FC<NotificationItemProps> = ({ id, label, description, initialState }) => {
     const storageKey = `dukan-notif-${id}`;
-    const [isEnabled, setIsEnabled] = useState(() => {
-        const saved = localStorage.getItem(storageKey);
-        return saved !== null ? JSON.parse(saved) : initialState;
-    });
+    const [isEnabled, setIsEnabled] = useState(() => readStoredToggle(storageKey, initialState));
 
     useEffect(() => {
-        localStorage.setItem(storageKey, JSON.stringify(isEnabled));
+        try {
+            localStorage.setItem(storageKey, JSON.stringify(isEnabled));
+        } catch {
+            // Storage unavailable/full: the toggle still works this session.
+        }
     }, [isEnabled, storageKey]);
 
     return (
@@ -119,28 +133,19 @@ const NotificationsScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                         </div>
                     </div>
                 )}
-                <NotificationItem 
+                {/* Only rows with a real path behind them stay:
+                    - sales-alerts gates the new-order chime in useOrderSync
+                      (isSalesAlertSoundEnabled), which also fires the native
+                      notification;
+                    - inventory-alerts, ai-insights and promotions had no
+                      backend/alert path reading them at all (low stock only
+                      appears as dashboard insights, there is no weekly
+                      summary or promo sender), so those dead switches were
+                      removed rather than left claiming to work. */}
+                <NotificationItem
                     id="sales-alerts"
                     label="Sales Alerts"
-                    description="Get notified about new sales."
-                    initialState={true}
-                />
-                 <NotificationItem 
-                    id="inventory-alerts"
-                    label="Inventory Alerts"
-                    description="Receive alerts for low-stock items."
-                    initialState={true}
-                />
-                 <NotificationItem 
-                    id="ai-insights"
-                    label="AI Insights"
-                    description="Weekly summary of AI-powered insights."
-                    initialState={false}
-                />
-                 <NotificationItem 
-                    id="promotions"
-                    label="Dukan.AI News"
-                    description="News and special promotions from us."
+                    description="Play the new-order sound when a sale arrives."
                     initialState={true}
                 />
             </div>

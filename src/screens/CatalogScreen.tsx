@@ -12,6 +12,7 @@ import { useBusinessLabel } from '../hooks/useBusinessLabel.ts';
 import LocationModal from '../components/LocationModal.tsx';
 import { hasStoreLocation, saveStoreLocation } from '../utils/location.ts';
 import { saveStoreLocationToCloud } from '../services/cloudSync.ts';
+import { toWhatsAppDigits } from '../utils/phone.ts';
 
 const CatalogHeader: React.FC = () => {
     const label = useBusinessLabel('CATALOG');
@@ -235,7 +236,9 @@ const CatalogScreen: React.FC<CatalogScreenProps> = ({ onModalStateChange }) => 
         const message = `Hello ${supplierName},\n\nPlease send the following items for ${storeName}:\n\n${itemsList}\n\nThank you!`;
         
         const encodedMessage = encodeURIComponent(message);
-        const url = `https://wa.me/${supplierWhatsapp}?text=${encodedMessage}`;
+        // Legacy rows may hold a bare 10-digit number; normalize to wa.me's
+        // full-international form before building the link.
+        const url = `https://wa.me/${toWhatsAppDigits(supplierWhatsapp)}?text=${encodedMessage}`;
 
         setUpstockMessage(message);
         setWhatsappUrl(url);

@@ -59,8 +59,14 @@ const handler = createFetchHandler(config, { verifier, repo });
 
 const health = await handler.fetch(new Request('http://localhost:8787/health'));
 assert.strictEqual(health.status, 200);
-assert.strictEqual((await health.json()).service, 'dukaan-mcp');
-ok('health is public and leaks no secrets');
+const healthBody = await health.json();
+assert.strictEqual(healthBody.service, 'dukaan-mcp');
+assert.strictEqual(typeof healthBody.enabled, 'boolean');
+// Batch 4 (L3): the anon-key verdict no longer rides on an unauthenticated
+// endpoint — /health is liveness only now.
+assert.ok(!('supabaseKey' in healthBody), 'health does not name the anon-key verdict');
+assert.ok(!('warning' in healthBody), 'health carries no config warning');
+ok('health is public, minimal, and leaks no secrets');
 
 const discovery = await handler.fetch(new Request('http://localhost:8787/.well-known/oauth-protected-resource'));
 assert.strictEqual(discovery.status, 200);

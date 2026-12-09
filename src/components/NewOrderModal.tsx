@@ -121,7 +121,7 @@ const NewOrderModal: React.FC<NewOrderModalProps> = ({ isOpen, order, onUpdateSt
                 <div>
                     <p className="text-sm font-medium text-neutral-400 px-1 mb-2">{t('items')}</p>
                     <div className="space-y-2 max-h-48 overflow-y-auto hide-scrollbar">
-                        {order.items.map((item, index) => (
+                        {(Array.isArray(order.items) ? order.items : []).map((item, index) => (
                             <div key={index} className="flex justify-between items-center bg-[#2D2D2D] p-2 rounded-lg">
                                 <div className="flex-1 pr-2">
                                     <p className="font-semibold text-white truncate">{item.name}</p>

@@ -31,6 +31,31 @@ export function resolveApiUrl(
   return endpoint;
 }
 
+/** SSE reconnect bounds: 3 s base, doubling, capped at 30 s, plus jitter. */
+export const SSE_RECONNECT_BASE_MS = 3000;
+export const SSE_RECONNECT_MAX_MS = 30000;
+
+/**
+ * Delay before the next SSE reconnect attempt. Exponential backoff from a
+ * 3 s base capped at 30 s, with up to 1 s of jitter so a fleet of clients
+ * whose gateway dropped at the same moment does not reconnect in lockstep.
+ * `random` is injectable for tests. The caller resets the attempt counter
+ * after a successful connect, so the first retry after a healthy stream
+ * drops is the base delay again.
+ */
+export function sseReconnectDelayMs(
+  attempt: number,
+  random: () => number = Math.random,
+): number {
+  const safeAttempt = Math.max(0, Math.floor(Number(attempt) || 0));
+  const backoff = Math.min(
+    SSE_RECONNECT_MAX_MS,
+    SSE_RECONNECT_BASE_MS * 2 ** safeAttempt,
+  );
+  const jitter = Math.floor(Math.min(1, Math.max(0, Number(random()) || 0)) * 1000);
+  return Math.min(SSE_RECONNECT_MAX_MS, backoff + jitter);
+}
+
 export function buildAuthHeaders(
   token: string | null | undefined,
   extra: Record<string, string> = {},

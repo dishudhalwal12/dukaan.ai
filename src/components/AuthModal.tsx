@@ -1,15 +1,22 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { signInWithEmail, signUpWithEmail, signInWithGoogle, resendConfirmationEmail, abandonPendingOAuth, isOAuthExchangeInFlight, User } from '../services/auth.ts';
+import { signInWithEmail, signUpWithEmail, signInWithGoogle, resendConfirmationEmail, abandonPendingOAuth, isOAuthExchangeInFlight, getEmailConfirmationStatus, User } from '../services/auth.ts';
 import { urlCarriesOAuthCallback } from '../utils/oauthState.ts';
 import { syncOnLogin } from '../services/cloudSync.ts';
 import { GoogleIcon } from './Icons.tsx';
-import { classifyAuthOutcome, isUnconfirmedEmailError } from '../utils/authOutcome.ts';
+import {
+  classifyAuthOutcome,
+  confirmationPollDelayMs,
+  CONFIRMATION_POLL_MAX_ATTEMPTS,
+  isUnconfirmedEmailError,
+} from '../utils/authOutcome.ts';
 import { describeAuthFailure, AuthFailureAction } from '../utils/authMessages.ts';
 import { openMailApp } from '../utils/openMail.ts';
 import { supabase } from '../supabase.ts';
 
-/** How often the waiting panel asks the server whether the account confirmed. */
-const CONFIRMATION_POLL_MS = 3000;
+// Confirmation polling bounds live in utils/authOutcome.ts
+// (CONFIRMATION_POLL_MAX_ATTEMPTS + confirmationPollDelayMs backoff): the
+// panel polls a bounded number of times, then stops and leaves the manual
+// "I've confirmed" button as the way forward.
 
 /**
  * How long the Google button may spin before the page decides the redirect never
@@ -33,6 +40,10 @@ const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, onOpenPrivacy }) => {
   const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [awaitingConfirmation, setAwaitingConfirmation] = useState(false);
+  // True once the bounded poll has run its course (or hit a non-confirmation
+  // error): the panel then points at the manual button instead of spinning.
+  const [confirmationPollExhausted, setConfirmationPollExhausted] = useState(false);
+  const [manualConfirmChecking, setManualConfirmChecking] = useState(false);
   const [resendLoading, setResendLoading] = useState(false);
   const [resendCooldown, setResendCooldown] = useState(0);
   const [resendStatus, setResendStatus] = useState<string | null>(null);
@@ -49,6 +60,12 @@ const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, onOpenPrivacy }) => {
   // the poll). Supabase notifies listeners before the sign-in promise resolves,
   // so without this guard they can overlap and repeat the sync.
   const completedRef = useRef(false);
+
+  // Confirmation-poll control shared between the poll effect and the manual
+  // "I've confirmed" button: the button stops the timer, and the in-flight
+  // flag stops the two paths signing in concurrently.
+  const confirmationPollStopRef = useRef<(() => void) | null>(null);
+  const confirmationCheckInFlightRef = useRef(false);
 
   // Cache the freshly authenticated identity and hand control back to the app.
   const completeSignIn = useCallback(async (user: User) => {
@@ -146,32 +163,139 @@ const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, onOpenPrivacy }) => {
   }, [googleLoading]);
 
   // Complete sign-in automatically once the user clicks the confirmation link
-  // (even from another browser or device) without polling any public email oracle.
+  // (even from another browser or device).
+  //
+  // Strategy: prefer the tokenless status endpoint (one bit, no password
+  // attempt, no lockout risk). When it says confirmed, sign in to establish
+  // the session. When it says not-yet — which also covers "the status call
+  // failed", indistinguishable from here — fall back to ONE guarded sign-in
+  // attempt per tick, so a deployment without the status function still
+  // signs the user in. Either way the loop is bounded
+  // (CONFIRMATION_POLL_MAX_ATTEMPTS) with exponential backoff, never runs
+  // two checks concurrently, and stops at once when the manual
+  // "I've confirmed" button or the panel exit asks it to.
   useEffect(() => {
     if (!awaitingConfirmation || !password) return;
     let stopped = false;
+    let attempts = 0;
+    let timer: number | null = null;
+    setConfirmationPollExhausted(false);
 
-    const id = window.setInterval(async () => {
-      if (stopped) return;
+    const stop = () => {
+      stopped = true;
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+    confirmationPollStopRef.current = stop;
+
+    const scheduleNext = () => {
+      if (stopped || completedRef.current) return;
+      if (attempts >= CONFIRMATION_POLL_MAX_ATTEMPTS) {
+        stop();
+        setConfirmationPollExhausted(true);
+        return;
+      }
+      timer = window.setTimeout(() => {
+        void tick();
+      }, confirmationPollDelayMs(attempts));
+    };
+
+    const tick = async () => {
+      if (stopped || completedRef.current) return;
+      // In-flight guard: a slow attempt must never stack a second one.
+      if (confirmationCheckInFlightRef.current) {
+        scheduleNext();
+        return;
+      }
+      confirmationCheckInFlightRef.current = true;
+      attempts += 1;
+      try {
+        const confirmed = await getEmailConfirmationStatus(email);
+        if (stopped || completedRef.current) return;
+
+        if (!confirmed) {
+          // Status says "not yet" (or could not be read): one fallback
+          // sign-in attempt for this tick, exactly as the poll behaved
+          // before the status endpoint existed — but now capped/backed off.
+          const fallback = await signInWithEmail(email, password);
+          if (stopped || completedRef.current) return;
+          if (fallback.user) {
+            stop();
+            await completeSignIn(fallback.user);
+            return;
+          }
+          if (!isUnconfirmedEmailError(fallback.error)) {
+            // Non-unconfirmed error (e.g., wrong password on an already-existing
+            // account): stop background retries without revealing whether
+            // the address exists. The manual button remains available.
+            stop();
+            setConfirmationPollExhausted(true);
+            return;
+          }
+        } else {
+          // Confirmed elsewhere: establish the session here.
+          const result = await signInWithEmail(email, password);
+          if (stopped || completedRef.current) return;
+          if (result.user) {
+            stop();
+            await completeSignIn(result.user);
+            return;
+          }
+          if (!isUnconfirmedEmailError(result.error)) {
+            stop();
+            setConfirmationPollExhausted(true);
+            return;
+          }
+          // Still racing the confirmation landing: keep polling.
+        }
+      } finally {
+        confirmationCheckInFlightRef.current = false;
+      }
+      scheduleNext();
+    };
+
+    scheduleNext();
+
+    return () => {
+      stop();
+      if (confirmationPollStopRef.current === stop) {
+        confirmationPollStopRef.current = null;
+      }
+    };
+  }, [awaitingConfirmation, email, password, completeSignIn]);
+
+  // Manual path: the user says they tapped the link. Stop the poll, then try
+  // exactly one sign-in. A poll check already in flight finishes first (the
+  // shared guard), so the two never race.
+  const handleManualConfirm = async () => {
+    if (manualConfirmChecking || completedRef.current) return;
+    confirmationPollStopRef.current?.();
+    setManualConfirmChecking(true);
+    setError(null);
+    setErrorAction('none');
+    try {
+      // Let any in-flight poll attempt settle before trying once ourselves.
+      while (confirmationCheckInFlightRef.current && !completedRef.current) {
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => window.setTimeout(resolve, 100));
+      }
+      if (completedRef.current) return;
       const result = await signInWithEmail(email, password);
-      if (stopped) return;
       if (result.user) {
-        window.clearInterval(id);
         await completeSignIn(result.user);
         return;
       }
-      if (!isUnconfirmedEmailError(result.error)) {
-        // Non-unconfirmed error (e.g., wrong password on an already-existing account):
-        // stop background retries without revealing whether the address exists.
-        window.clearInterval(id);
+      if (isUnconfirmedEmailError(result.error)) {
+        setError('This email has not been confirmed yet. Open the confirmation link in your inbox, then tap this button again.');
+      } else if (result.error) {
+        setError('Sign-in is not working yet. Please try again in a moment.');
       }
-    }, CONFIRMATION_POLL_MS);
-
-    return () => {
-      stopped = true;
-      window.clearInterval(id);
-    };
-  }, [awaitingConfirmation, email, password, completeSignIn]);
+    } finally {
+      setManualConfirmChecking(false);
+    }
+  };
 
   // Cooldown countdown for resending confirmation email
   useEffect(() => {
@@ -317,6 +441,29 @@ const AuthModal: React.FC<AuthModalProps> = ({ onSuccess, onOpenPrivacy }) => {
                 >
                   <span className="material-symbols-outlined text-base">mail</span>
                   <span>Open Gmail</span>
+                </button>
+
+                {confirmationPollExhausted && (
+                  <p className="text-neutral-400 text-xs leading-relaxed">
+                    We stopped checking automatically. Once you have tapped the link,
+                    press the button below to finish signing in.
+                  </p>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleManualConfirm()}
+                  disabled={manualConfirmChecking}
+                  className="w-full bg-white hover:bg-neutral-100 text-black font-semibold py-2.5 rounded-xl transition-colors text-xs flex items-center justify-center space-x-2 disabled:opacity-50"
+                >
+                  {manualConfirmChecking ? (
+                    <div className="w-4 h-4 border-2 border-black border-t-transparent rounded-full animate-spin" />
+                  ) : (
+                    <>
+                      <span className="material-symbols-outlined text-base">check_circle</span>
+                      <span>I've confirmed my email</span>
+                    </>
+                  )}
                 </button>
 
                 <button

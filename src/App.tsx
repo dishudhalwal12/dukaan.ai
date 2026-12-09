@@ -26,8 +26,12 @@ import { captureEmailConfirmParams, type ConfirmParams } from './utils/confirmLi
 import { clearLocalStore, currentIdentity, enforceDataOwnership } from './utils/localStore.ts';
 import { installMobileViewport } from './utils/mobileViewport.ts';
 import { getNativeNotificationStatus, isTauri, triggerHaptic } from './utils/nativeBridge.ts';
+import { isMcpOrderId } from './utils/orderOwnership.ts';
 import { isFinalOrderStatus, isNewOrder } from './utils/orderStatus.ts';
+import { prependOrdersUnique } from './utils/importOrders.ts';
+import { parseSeenOrderIds } from './utils/orderPolling.ts';
 import { normalizeQuantity } from './utils/stock.ts';
+import { canonicalOrderStatus, stockDeltaForTransition } from './utils/stockTransitions.ts';
 import { resolveTabsFromBusinessType, TabConfig } from './utils/tabResolver.ts';
 import { getInstallId } from './utils/telemetry.ts';
 
@@ -81,13 +85,30 @@ const AppContent: React.FC = () => {
     newOrderForPopupRef.current = newOrderForPopup;
   }, [newOrderForPopup]);
 
+  // The popup must show the live row, not the snapshot taken when it
+  // alerted: if the order moved on elsewhere, the popup closes instead
+  // of offering actions (or an auto-reject) against a stale NEW.
+  const liveNewOrderForPopup = newOrderForPopup
+    ? orders.find((o) => o.id === newOrderForPopup.id) ?? newOrderForPopup
+    : null;
+  useEffect(() => {
+    if (liveNewOrderForPopup && !isNewOrder(liveNewOrderForPopup.status)) {
+      setNewOrderForPopup(null);
+    }
+  }, [liveNewOrderForPopup]);
+
   const [, setInteractionDone] = useState(false);
   const [isOtherModalShowing, setIsOtherModalShowing] = useState(false);
   const { products, updateProduct, loadProducts } = useProducts();
 
   const ordersRef = useRef(orders);
   const productsRef = useRef(products);
-  const statusUpdateInFlightRef = useRef(false);
+  // Per-order locks (a busy order never blocks another order's tap), and
+  // the prev->next stock transitions already applied this session, keyed
+  // per account so overlapping local/remote paths — and a later account
+  // reusing the same order id — can never deduct or restore twice.
+  const statusUpdateInFlightRef = useRef<Set<string>>(new Set());
+  const appliedStockTransitionsRef = useRef<Set<string>>(new Set());
   useEffect(() => { ordersRef.current = orders; }, [orders]);
   useEffect(() => { productsRef.current = products; }, [products]);
 
@@ -96,8 +117,10 @@ const AppContent: React.FC = () => {
   useEffect(() => { activeScreenRef.current = activeScreen; }, [activeScreen]);
   useEffect(() => { isOtherModalShowingRef.current = isOtherModalShowing; }, [isOtherModalShowing]);
 
+  // Guarded parse: a corrupt/legacy payload (non-array, non-string entries)
+  // must boot to an empty set, not crash the shell on the first render.
   const seenOrderIds = useRef<Set<string>>(
-    new Set(JSON.parse(localStorage.getItem('dukan-seen-order-ids') ?? '[]') as string[])
+    new Set(parseSeenOrderIds(localStorage.getItem('dukan-seen-order-ids')))
   );
 
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -105,6 +128,21 @@ const AppContent: React.FC = () => {
   const [showNotifPrompt, setShowNotifPrompt] = useState(false);
   const [focusedOrderId, setFocusedOrderId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // True while the WhatsApp gateway is rejecting this session with 401:
+  // Settings must not claim "Synced" for a session the backend refuses.
+  const [syncAuthError, setSyncAuthError] = useState(false);
+  const syncAuthErrorToastShownRef = useRef(false);
+  const handleSyncAuthErrorChange = useCallback((hasAuthError: boolean) => {
+    setSyncAuthError(hasAuthError);
+    if (hasAuthError) {
+      if (!syncAuthErrorToastShownRef.current) {
+        syncAuthErrorToastShownRef.current = true;
+        setError('Session expired — sign in again to keep syncing.');
+      }
+    } else {
+      syncAuthErrorToastShownRef.current = false;
+    }
+  }, []);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [settingsSubScreen, setSettingsSubScreen] = useState<string | null>(null);
   const [isWalkthroughActive, setIsWalkthroughActive] = useState(false);
@@ -167,6 +205,54 @@ const AppContent: React.FC = () => {
     );
   }, [showOnboarding, t]);
 
+  // The one place stock moves for an order transition. Local taps and
+  // remote arrivals (poll/SSE/reconciliation via `useOrderSync`) all funnel
+  // through here with their prev->next pair; `stockDeltaForTransition`
+  // decides deduct/restore/nothing, and the applied-set makes the pair
+  // run at most once per account even if several paths observe it.
+  const applyStockDelta = useCallback(
+    (items: OrderItem[], direction: 1 | -1) => {
+      const perProduct = new Map<string, { product: Product; total: number }>();
+      for (const item of Array.isArray(items) ? items : []) {
+        const product = productsRef.current.find(
+          (p) => p.id === item.productId || p.name.toLowerCase() === item.name.toLowerCase()
+        );
+        if (!product) continue;
+        const quantity = normalizeQuantity(item.quantity);
+        const existing = perProduct.get(product.id);
+        if (existing) existing.total += quantity;
+        else perProduct.set(product.id, { product, total: quantity });
+      }
+      for (const { product, total } of perProduct.values()) {
+        // Re-read through the ref (kept in step below) so several
+        // transitions in the same tick accumulate instead of overwriting
+        // each other from one stale snapshot.
+        const current = productsRef.current.find((p) => p.id === product.id) ?? product;
+        const updated = { ...current, stock: current.stock + direction * total };
+        productsRef.current = productsRef.current.map((p) => (p.id === updated.id ? updated : p));
+        updateProduct(updated);
+      }
+    },
+    [updateProduct]
+  );
+
+  const applyStockTransition = useCallback(
+    (order: Order, prevStatus: string, nextStatus: string) => {
+      const delta = stockDeltaForTransition(prevStatus, nextStatus, order.channel);
+      if (delta === 0) return;
+      const key = [
+        currentUserRef.current?.id ?? 'guest',
+        order.id,
+        canonicalOrderStatus(prevStatus) ?? prevStatus,
+        canonicalOrderStatus(nextStatus) ?? nextStatus,
+      ].join('|');
+      if (appliedStockTransitionsRef.current.has(key)) return;
+      appliedStockTransitionsRef.current.add(key);
+      applyStockDelta(order.items, delta);
+    },
+    [applyStockDelta]
+  );
+
   useAuthLifecycle({
     currentUserRef,
     ordersRef,
@@ -201,6 +287,8 @@ const AppContent: React.FC = () => {
     isOtherModalShowingRef,
     setOrders,
     setNewOrderForPopup,
+    onOrderStatusTransition: applyStockTransition,
+    onSyncAuthErrorChange: handleSyncAuthErrorChange,
   });
 
   useEffect(() => {
@@ -216,62 +304,81 @@ const AppContent: React.FC = () => {
   const newOrderCount = orders.filter((o) => isNewOrder(o.status)).length;
   const handleNavigation = useCallback((screen: Screen) => setActiveScreen(screen), []);
   const handleModalStateChange = useCallback((isOpen: boolean) => setIsOtherModalShowing(isOpen), []);
-  const handleAddOrders = useCallback((newOrders: Order[]) => setOrders((prev) => [...newOrders, ...prev]), []);
-
-  const applyStockDelta = useCallback(
-    (items: OrderItem[], direction: 1 | -1) => {
-      const perProduct = new Map<string, { product: Product; total: number }>();
-      for (const item of items) {
-        const product = products.find(
-          (p) => p.id === item.productId || p.name.toLowerCase() === item.name.toLowerCase()
-        );
-        if (!product) continue;
-        const quantity = normalizeQuantity(item.quantity);
-        const existing = perProduct.get(product.id);
-        if (existing) existing.total += quantity;
-        else perProduct.set(product.id, { product, total: quantity });
-      }
-      for (const { product, total } of perProduct.values()) {
-        updateProduct({ ...product, stock: product.stock + direction * total });
-      }
-    },
-    [products, updateProduct]
+  // Imports prepend, deduped by id: re-importing a file (or an id collision)
+  // can never double-count a sale or render duplicate keys.
+  const handleAddOrders = useCallback(
+    (newOrders: Order[]) => setOrders((prev) => prependOrdersUnique(prev, newOrders)),
+    [],
   );
 
+  /**
+   * Await-then-mutate status transition.
+   *
+   * The backend/cloud transition completes *before* stock or local status
+   * moves, so a failure leaves local state untouched (there is no optimistic
+   * mutation to roll back) and surfaces through the toast. The lock is
+   * per-order: a second tap on the same order tells the user it is busy,
+   * while other orders stay responsive; a 10s abort bounds every backend
+   * call so a hung request can never wedge the lock. Stock moves only via
+   * `applyStockTransition(prev -> next)`, the same rule remote arrivals use.
+   */
   const handleUpdateStatus = async (orderId: string, status: OrderStatus) => {
-    if (statusUpdateInFlightRef.current) return;
-    statusUpdateInFlightRef.current = true;
+    if (statusUpdateInFlightRef.current.has(orderId)) {
+      setError('This order is already being updated. Please wait a moment.');
+      return;
+    }
+    const orderToUpdate = ordersRef.current.find((o) => o.id === orderId);
+    if (!orderToUpdate) return;
+    const prevStatus = String(orderToUpdate.status);
+    if (prevStatus === status || isFinalOrderStatus(prevStatus)) return;
+    // Accepting is only meaningful from NEW, and a reject (manual decline
+    // or a modal's auto-reject timer) may only ever fire from NEW against
+    // the *current* row — never against a stale snapshot.
+    if (status === OrderStatus.PREPARING && !isNewOrder(prevStatus)) return;
+    if (status === OrderStatus.REJECTED && !isNewOrder(prevStatus)) return;
+
+    statusUpdateInFlightRef.current.add(orderId);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 10_000);
     try {
-      const orderToUpdate = orders.find((o) => o.id === orderId);
-      if (orderToUpdate && isFinalOrderStatus(orderToUpdate.status)) return;
-
-      const isMcpOrder = orderId.startsWith('MCP-');
-      if (isMcpOrder && orderToUpdate && orderToUpdate.status !== status) {
-        const saved = await updateOrderStatusInCloud(orderId, status, orderToUpdate.status);
-        if (!saved) {
-          setError('This order changed elsewhere. Refresh and try again.');
-          return;
-        }
+      const isMcpOrder = isMcpOrderId(orderId);
+      let saved = true;
+      if (isMcpOrder) {
+        saved = await updateOrderStatusInCloud(orderId, status, prevStatus, { signal: controller.signal });
+      } else if (status === OrderStatus.PREPARING) {
+        await whatsappService.acceptOrder(orderId, controller.signal);
+      } else if (status === OrderStatus.READY_FOR_PICKUP) {
+        await whatsappService.readyOrder(orderId, controller.signal);
+      } else if (status === OrderStatus.COMPLETED) {
+        await whatsappService.deliverOrder(orderId, controller.signal);
+      } else if (status === OrderStatus.REJECTED) {
+        await whatsappService.rejectOrder(orderId, undefined, controller.signal);
+      } else if (status === OrderStatus.CANCELLED) {
+        // The gateway exposes no cancel endpoint; the cloud row (written
+        // by the orders persist effect when the order arrived) is the
+        // backend of record for a POS-side cancellation.
+        saved = await updateOrderStatusInCloud(orderId, status, prevStatus, { signal: controller.signal });
       }
 
-      if (orderToUpdate && isNewOrder(orderToUpdate.status) && status === OrderStatus.PREPARING) {
-        void triggerHaptic('success');
-        applyStockDelta(orderToUpdate.items, -1);
-        if (!isMcpOrder) whatsappService.acceptOrder(orderId).catch((e) => console.error('[WhatsAppService] accept:', e));
-      } else if (orderToUpdate && status === OrderStatus.READY_FOR_PICKUP && !isMcpOrder) {
-        whatsappService.readyOrder(orderId).catch((e) => console.error('[WhatsAppService] ready:', e));
-      } else if (orderToUpdate && status === OrderStatus.COMPLETED && !isMcpOrder) {
-        whatsappService.deliverOrder(orderId).catch((e) => console.error('[WhatsAppService] deliver:', e));
-      } else if (orderToUpdate && status === OrderStatus.REJECTED && !isMcpOrder) {
-        whatsappService.rejectOrder(orderId).catch((e) => console.error('[WhatsAppService] reject:', e));
-      } else if (orderToUpdate && status === OrderStatus.CANCELLED) {
-        applyStockDelta(orderToUpdate.items, 1);
+      if (!saved) {
+        setError('This order changed elsewhere. Refresh and try again.');
+        return;
       }
 
+      if (status === OrderStatus.PREPARING) void triggerHaptic('success');
+      applyStockTransition(orderToUpdate, prevStatus, status);
       setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status } : o)));
-      if (newOrderForPopup?.id === orderId) setNewOrderForPopup(null);
+      if (newOrderForPopupRef.current?.id === orderId) setNewOrderForPopup(null);
+    } catch (err) {
+      console.error('[Order] Status update failed:', err);
+      setError(
+        controller.signal.aborted
+          ? 'Updating this order timed out. Please check its status and try again.'
+          : 'Could not update this order. Please try again.'
+      );
     } finally {
-      statusUpdateInFlightRef.current = false;
+      window.clearTimeout(timeout);
+      statusUpdateInFlightRef.current.delete(orderId);
     }
   };
 
@@ -369,6 +476,10 @@ const AppContent: React.FC = () => {
     localStorage.setItem('dukan-install-id', installId);
     try { localStorage.setItem(LANGUAGE_STORAGE_KEY, language); } catch {}
     seenOrderIds.current.clear();
+    statusUpdateInFlightRef.current.clear();
+    appliedStockTransitionsRef.current.clear();
+    syncAuthErrorToastShownRef.current = false;
+    setSyncAuthError(false);
     setOrders([]);
     loadProducts([]);
     setNewOrderForPopup(null);
@@ -406,6 +517,7 @@ const AppContent: React.FC = () => {
             onModalStateChange={handleModalStateChange}
             onLogout={handleLogout}
             currentUser={currentUser}
+            syncAuthError={syncAuthError}
             onOpenAuth={() => setShowAuthModal(true)}
             initialSubScreen={settingsSubScreen}
             onStartWalkthrough={startWalkthrough}
@@ -438,10 +550,10 @@ const AppContent: React.FC = () => {
           <Suspense fallback={null}>{renderScreen()}</Suspense>
         </main>
         <BottomNav activeScreen={activeScreen} onNavigate={handleNavigation} newOrderCount={newOrderCount} tabs={tabs} />
-        {newOrderForPopup && (
+        {liveNewOrderForPopup && (
           <NewOrderModal
-            isOpen={!!newOrderForPopup}
-            order={newOrderForPopup}
+            isOpen={!!liveNewOrderForPopup}
+            order={liveNewOrderForPopup}
             onUpdateStatus={handleUpdateStatus}
           />
         )}

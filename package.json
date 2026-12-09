@@ -3,6 +3,9 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.9"
+  },
   "homepage": "https://github.com/dukan-ai/in.git",
   "scripts": {
     "dev": "vite",
@@ -12,7 +15,7 @@
     "admin": "node scripts/admin-server.mjs",
     "docker:start": "bash start-dukaan.sh",
     "docker:stop": "docker compose down",
-    "test": "node scripts/test_order_status.js && node scripts/test_order_polling.js && node scripts/test_order_ownership_client.js && node scripts/test_cloud_rows.js && node scripts/test_catalog_reconcile.js && node scripts/test_upi_qr.js && node scripts/test_walkthrough_gate.js && node scripts/test_ai_fallback_gate.js && node scripts/test_api_client_auth.js && node scripts/test_no_key_in_bundle.js && node scripts/test_env_contract.js && node scripts/test_no_hardcoded_phone.js && node scripts/test_email_confirm_ux.js && node scripts/test_confirm_link.js && node scripts/test_email_confirmation_status.js && node scripts/test_auth_confirmation.js && node scripts/test_ui_fixes.js && node scripts/test_locale_usage.js && node scripts/test_public_pages.js && node scripts/test_repo_hygiene.js && node scripts/test_mcp_security_regressions.js && npm run mcp:test",
+    "test": "node scripts/test_order_status.js && node scripts/test_stock_transitions.js && node scripts/test_order_polling.js && node scripts/test_order_ownership_client.js && node scripts/test_cloud_rows.js && node scripts/test_catalog_reconcile.js && node scripts/test_upi_qr.js && node scripts/test_walkthrough_gate.js && node scripts/test_ai_fallback_gate.js && node scripts/test_api_client_auth.js && node scripts/test_no_key_in_bundle.js && node scripts/test_env_contract.js && node scripts/test_no_hardcoded_phone.js && node scripts/test_email_confirm_ux.js && node scripts/test_confirm_link.js && node scripts/test_email_confirmation_status.js && node scripts/test_auth_confirmation.js && node scripts/test_ui_fixes.js && node scripts/test_locale_usage.js && node scripts/test_public_pages.js && node scripts/test_repo_hygiene.js && node scripts/test_mcp_security_regressions.js && npm run mcp:test",
     "terminal-chat": "node scripts/terminal_chat.js",
     "stress": "node whatsapp/test_master_stress.js",
     "stress:hermetic": "node whatsapp/test_master_stress.js --hermetic",
@@ -38,6 +41,7 @@
     "@tauri-apps/plugin-notification": "^2.8.1",
     "@tauri-apps/plugin-opener": "^2.7.3",
     "driver.js": "^1.10.2",
+    "firebase-admin": "^14.5.1",
     "papaparse": "^5.5.3",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",
@@ -55,7 +59,6 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^5.0.0",
     "autoprefixer": "^10.7.1",
-    "firebase-admin": "^14.5.1",
     "postcss": "^8.5.34",
     "tailwindcss": "^3.4.19",
     "typescript": "~5.8.2",

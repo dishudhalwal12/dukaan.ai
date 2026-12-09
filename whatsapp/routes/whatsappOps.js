@@ -1,7 +1,12 @@
 import fs from 'fs';
 import { store } from '../store.js';
-import { buildOpenCodeRequest, resolveOpenCodeConfig } from '../aiProxy.js';
-import { hasControlChars, resolveAndValidateWebhookUrl } from '../security.js';
+import { buildOpenCodeRequest, resolveOpenCodeConfig, fetchWithTimeout } from '../aiProxy.js';
+import { hasControlChars, resolveAndValidateWebhookUrl, httpsRequestWithPinnedDns } from '../security.js';
+import { atomicWriteText } from '../atomicJson.js';
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 function upsertRootEnv(envPath, updates) {
   let content = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
@@ -10,13 +15,20 @@ function upsertRootEnv(envPath, updates) {
       throw new Error('Invalid control characters in environment value');
     }
     const line = `${k}=${v}`;
-    if (new RegExp(`^${k}=.*`, 'm').test(content)) {
-      content = content.replace(new RegExp(`^${k}=.*`, 'gm'), line);
+    const pattern = new RegExp(`^${escapeRegExp(k)}=.*`, 'gm');
+    if (pattern.test(content)) {
+      // Replacer FUNCTION (L9): a replacement *string* interprets $&, $', $$
+      // and $1 patterns, so a value containing `$&` (plausible in a pasted
+      // URL/key) would splice the matched line or other content into .env.
+      content = content.replace(pattern, () => line);
     } else {
       content += `\n${line}\n`;
     }
   }
-  fs.writeFileSync(envPath, content);
+  // Atomic tmp+fsync+rename (with a .bak of the previous file) instead of an
+  // in-place truncate: a crash mid-write can no longer leave a half-written
+  // .env that dotenv then silently mis-parses on the next boot.
+  atomicWriteText(envPath, content);
 }
 
 export function registerWhatsappOpsRoutes(app, state) {
@@ -35,6 +47,11 @@ export function registerWhatsappOpsRoutes(app, state) {
     formatJid,
     broadcastSSE,
     evictAuthToken,
+    // Single-socket lifecycle helpers owned by server.js (Batch 3A, H-B1):
+    // scheduleReconnect is the one cancellable reconnect timer, endSocket
+    // ends the current socket and awaits its close before we wipe AUTH_DIR.
+    scheduleReconnect,
+    endSocket,
   } = state;
 
   app.get('/api/qr', (req, res) => {
@@ -131,12 +148,16 @@ export function registerWhatsappOpsRoutes(app, state) {
     const check = await resolveAndValidateWebhookUrl(webhookUrl);
     if (!check.valid) return res.status(400).json({ error: check.error });
 
-    setWebhookUrl(check.url);
     try {
       upsertRootEnv(rootEnvPath, { N8N_WEBHOOK_URL: check.url });
     } catch (err) {
+      // Surface the failure (L9): the old code logged and still answered
+      // success, so the operator believed the URL was saved while the next
+      // restart silently reverted to the old one.
       console.error('Failed to write .env:', err.message);
+      return res.status(500).json({ error: 'Failed to persist webhook URL' });
     }
+    setWebhookUrl(check.url);
     broadcastSSE({ type: 'config', n8nWebhookUrl: check.url });
     res.json({ success: true, webhookUrl: check.url });
   });
@@ -159,12 +180,14 @@ export function registerWhatsappOpsRoutes(app, state) {
 
     try {
       const startTime = Date.now();
-      const response = await fetch(check.url, {
-        method: 'POST',
+      // Pinned-DNS delivery (M14): connect to the address validated above,
+      // never a second resolution a rebinder could flip to a private IP.
+      const response = await httpsRequestWithPinnedDns(check, {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(testPayload),
-        redirect: 'error',
+        timeoutMs: 8000,
       });
+      response.__fetchTimeoutCleanup?.();
       const duration = Date.now() - startTime;
       const logEntry = {
         id: Date.now().toString(),
@@ -203,6 +226,16 @@ export function registerWhatsappOpsRoutes(app, state) {
     try {
       if (sock) {
         await sock.logout().catch(() => {});
+      }
+    } catch {}
+    // End the socket and await its close BEFORE wiping the auth dir, via the
+    // server-owned helper when available; the single-flight guard plus the
+    // single reconnect timer in server.js ensure the logged-out close event
+    // and this timer cannot double-initialize two sockets.
+    try {
+      if (typeof endSocket === 'function') {
+        await endSocket();
+      } else if (sock) {
         sock.end();
       }
     } catch {}
@@ -211,7 +244,11 @@ export function registerWhatsappOpsRoutes(app, state) {
     } catch {}
     clearSessionState();
     broadcastSSE({ type: 'status', status: 'disconnected', reason: 'manual_logout' });
-    setTimeout(() => initWhatsApp(), 1500);
+    if (typeof scheduleReconnect === 'function') {
+      scheduleReconnect(1500);
+    } else {
+      setTimeout(() => initWhatsApp(), 1500);
+    }
     res.json({ success: true, message: 'Logged out. Initializing new QR code...' });
   });
 
@@ -267,7 +304,10 @@ export function registerWhatsappOpsRoutes(app, state) {
     try {
       upsertRootEnv(rootEnvPath, updates);
     } catch (err) {
+      // Surface the failure (L9) instead of reporting a saved config that
+      // the next restart will lose.
       console.error('Failed to update .env:', err.message);
+      return res.status(500).json({ error: 'Failed to persist AI config' });
     }
 
     res.json({ success: true, ...currentAiSummary() });
@@ -302,19 +342,19 @@ export function registerWhatsappOpsRoutes(app, state) {
           sessionId: 'dukaan-ai-connectivity-test',
           reasoningEffort: 'low',
         });
-        response = await fetch(built.url, built.init);
+        response = await fetchWithTimeout(built.url, built.init, { timeoutMs: 30_000 });
       } else if (groqKey) {
         provider = 'Groq';
         model = groqModel;
-        response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        response = await fetchWithTimeout('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
           headers: { Authorization: `Bearer ${groqKey}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ model: groqModel, messages: testMessages, temperature: 0.6, max_completion_tokens: 100, top_p: 0.95 }),
-        });
+        }, { timeoutMs: 30_000 });
       } else if (openRouterKey) {
         provider = 'OpenRouter';
         model = openRouterModel;
-        response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        response = await fetchWithTimeout('https://openrouter.ai/api/v1/chat/completions', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${openRouterKey}`,
@@ -323,12 +363,13 @@ export function registerWhatsappOpsRoutes(app, state) {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({ model: openRouterModel, messages: testMessages, max_tokens: 60 }),
-        });
+        }, { timeoutMs: 30_000 });
       } else {
         return res.status(400).json({ success: false, error: 'No AI provider API key configured yet.' });
       }
 
       const data = await response.json();
+      response.__fetchTimeoutCleanup?.();
       const durationMs = Date.now() - startTime;
       if (!response.ok) {
         return res.status(response.status).json({

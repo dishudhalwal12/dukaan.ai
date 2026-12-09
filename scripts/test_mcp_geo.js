@@ -28,10 +28,16 @@ assert.strictEqual(matchTypeFromNominatim({ addresstype: 'suburb' }).matchType, 
 assert.strictEqual(matchTypeFromNominatim({ addresstype: 'postcode' }).matchType, 'area');
 assert.strictEqual(matchTypeFromNominatim({ addresstype: 'city' }).matchType, 'city');
 assert.strictEqual(matchTypeFromNominatim({ addresstype: 'unknown' }).matchType, 'area');
+// Batch 4 (M7): 'residential' is a built-up AREA class in Nominatim, not a
+// house; APPROXIMATE is street-level with a caveat, not a city centroid that
+// can never be quoted.
+assert.strictEqual(matchTypeFromNominatim({ addresstype: 'residential' }).matchType, 'area');
 assert.strictEqual(matchTypeFromGoogle('ROOFTOP').matchType, 'house');
 assert.strictEqual(matchTypeFromGoogle('RANGE_INTERPOLATED').matchType, 'street');
 assert.strictEqual(matchTypeFromGoogle('GEOMETRIC_CENTER').matchType, 'area');
-assert.strictEqual(matchTypeFromGoogle('APPROXIMATE').matchType, 'city');
+assert.strictEqual(matchTypeFromGoogle('APPROXIMATE').matchType, 'street');
+assert.strictEqual(matchTypeFromGoogle('APPROXIMATE').caveat, 'approximate', 'an approximate match must say so');
+assert.strictEqual(matchTypeFromGoogle('SOMETHING_ELSE').matchType, 'city');
 assert.strictEqual(needsExactAddress('city'), true);
 assert.strictEqual(needsExactAddress('area'), false);
 assert.strictEqual(needsExactAddress('street'), false);

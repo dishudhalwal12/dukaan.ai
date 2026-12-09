@@ -4,7 +4,7 @@ import { registerAppResource, registerAppTool } from '@modelcontextprotocol/ext-
 import { CHECKOUT_URI, checkoutResourceContents } from './apps/checkout.js';
 import { serviceability, roundedKm, isShopAvailable, MAX_DELIVERY_RADIUS_KM } from './geometry.js';
 import { searchCatalog, formatRupees, expandQueryTokens, parsePackSize } from './catalog.js';
-import { buildQuote, isQuoteExpired } from './orderRules.js';
+import { buildQuote, isQuoteExpired, QUOTE_TTL_MS } from './orderRules.js';
 import { geocodeAddress, formatAddress, mapsUrl, needsExactAddress } from './geo.js';
 import { describeAge, precisionForLocation, storedLocationFromProfile } from './location.js';
 import { evaluateOrderLimits, checkOrderTotal, allowRead } from './limits.js';
@@ -37,8 +37,16 @@ function escapeLike(value) {
  * the same two items in a different order still hits the same quote.
  */
 function quoteRequestHash({ shopId, addressId, items, addressText, note }) {
-  const normalised = (Array.isArray(items) ? items : [])
-    .map((item) => ({ id: String(item.product_id), qty: Number(item.quantity) }))
+  // Duplicate lines are merged BEFORE hashing, mirroring buildQuote: quoting
+  // [milk×1, milk×1] and [milk×2] is the same basket and must land on the same
+  // quote, or the retry reads as a new order and burns the preview budget.
+  const byId = new Map();
+  for (const item of Array.isArray(items) ? items : []) {
+    const id = String(item.product_id ?? item.productId ?? '').trim();
+    byId.set(id, (byId.get(id) || 0) + Number(item.quantity));
+  }
+  const normalised = [...byId.entries()]
+    .map(([id, qty]) => ({ id, qty }))
     .sort((a, b) => a.id.localeCompare(b.id));
   // The address TEXT and the note are part of the order, not decoration: if the
   // customer fixes a house number or adds "ring twice", reusing the old quote
@@ -109,6 +117,14 @@ async function resolveLocation(input, repo, deps) {
   if (input.address_id) {
     const row = await repo.getAddressRow(input.address_id);
     if (!row) return { ok: false, code: 'address_not_found', message: 'That saved address does not exist.' };
+    // (0, 0) is the Gulf of Guinea, never a delivery point: a row written with
+    // blank coordinates Number()-cast to 0 must not be searched from or quoted
+    // against. Checked before the cast can launder blanks into a position.
+    if (row.lat === null || row.lat === undefined || row.lat === '' ||
+        row.lng === null || row.lng === undefined || row.lng === '' ||
+        (Number(row.lat) === 0 && Number(row.lng) === 0)) {
+      return { ok: false, code: 'location_invalid', message: 'That saved address has no usable map position. Save the address again with a map pin.' };
+    }
     // Only a row a geocoder actually matched may describe itself as house-level.
     // Rows written by the old code carry `match_type: 'house'` from a GPS fix,
     // so the label alone is not evidence.
@@ -163,9 +179,13 @@ async function resolveLocation(input, repo, deps) {
       label: geo.displayName,
       source: 'geocoded',
       match_type: geo.matchType,
-      needs_exact_address: geo.needsExactAddress,
+      // An APPROXIMATE Google result is street-level but unverified: it still
+      // needs the exact-address conversation, exactly like a city result does
+      // not (fine) but this one does.
+      needs_exact_address: geo.needsExactAddress || Boolean(geo.caveat),
       precision_source: 'geocoded',
-      geocode_verified: true,
+      geocode_verified: !geo.caveat,
+      ...(geo.caveat ? { caveat: geo.caveat } : {}),
     };
   }
 
@@ -232,6 +252,7 @@ export function registerTools(server, { repo, config, deps }) {
   ]);
   const READ_HEAVY = new Set([
     'find_shops',
+    'find_products_nearby',
     'search_products',
     'get_shop',
     'get_customer_profile',
@@ -396,13 +417,18 @@ export function registerTools(server, { repo, config, deps }) {
       try {
         const shop = await repo.getShop(shop_id);
         if (!shop) return fail('shop_not_found', 'That shop is not taking AI orders.');
-        const catalog = await repo.getCatalog(shop.userId);
-        return ok(`${shop.name} — ${catalog.length} items, ${shop.deliveryRadiusKm} km delivery radius.`, {
+        // Count in SQL (head request) instead of downloading the whole catalog
+        // just to length it; older fakes without countCatalog keep the
+        // load-and-length behaviour.
+        const itemCount = typeof repo.countCatalog === 'function'
+          ? await repo.countCatalog(shop.userId)
+          : (await repo.getCatalog(shop.userId)).length;
+        return ok(`${shop.name} — ${itemCount} items, ${shop.deliveryRadiusKm} km delivery radius.`, {
           shop: {
             shop_id: shop.shopId,
             name: shop.name,
             delivery_radius_km: shop.deliveryRadiusKm,
-            item_count: catalog.length,
+            item_count: itemCount,
             accepting_orders: isShopAvailable(shop),
           },
         });
@@ -820,7 +846,9 @@ export function registerTools(server, { repo, config, deps }) {
           matchType = geo.matchType;
           source = 'geocoded';
           precisionSource = 'geocoded';
-          geocodeVerified = true;
+          // An approximate (caveated) match placed the pin but did not verify
+          // the typed text, so it must not unlock verified delivery language.
+          geocodeVerified = !geo.caveat;
           coordsCapturedAt = new Date(nowMs).toISOString();
         }
 
@@ -910,8 +938,9 @@ export function registerTools(server, { repo, config, deps }) {
         payment_method: z.enum(['COD']).optional(),
         customer_note: z.string().max(200).optional(),
       }),
-      // Retrying this call is safe: the same basket inside 60 seconds returns the
-      // same quote, and the database rejects a duplicate insert outright.
+      // Retrying this call is safe: the same basket re-quoted while the first
+      // quote is still live returns that quote, and the database rejects a
+      // duplicate insert outright.
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true },
     },
     async (input) => {
@@ -973,14 +1002,22 @@ export function registerTools(server, { repo, config, deps }) {
           addressText: formatAddress(address),
           note: input.customer_note,
         });
-        const sinceIso = new Date(deps.now() - 60_000).toISOString();
-        const recent = typeof repo.findRecentQuote === 'function'
+        // The reuse window is the quote's whole lifetime, not a minute: a
+        // customer who reads the confirmation for two minutes and re-quotes
+        // must land on the same quote_id, or the database's unique index
+        // turns the retry into a failure instead of a reuse.
+        const sinceIso = new Date(deps.now() - QUOTE_TTL_MS).toISOString();
+        const found = typeof repo.findRecentQuote === 'function'
           ? await repo.findRecentQuote(requestHash, sinceIso)
           : null;
+        // findRecentQuote already excludes expired rows; check again here so
+        // a repo implementation that only filters on age can never resurrect
+        // a dead quote. createQuote then expires the dead row and retries.
+        const recent = found && !isQuoteExpired(found, deps.now()) ? found : null;
 
         const saved = recent || await repo.createQuote({
           shopUserId: shop.userId,
-          address: addressSnapshot(address, profile),
+          address: addressSnapshot(address, profile, phone),
           items: quote.items,
           total: Number((quote.totalPaise / 100).toFixed(2)),
           paymentMethod: 'COD',

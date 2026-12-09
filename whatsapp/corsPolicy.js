@@ -45,13 +45,18 @@ export function originAllowed(origin, allowedOrigins = []) {
 
 const LOCALHOST = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
 
-export function corsOptionsFor({ allowedOrigins = [], allowLocalhost = true } = {}) {
+export function corsOptionsFor({ allowedOrigins = [], allowLocalhost } = {}) {
+  // Any-port localhost is a DEVELOPMENT convenience (the Vite dev server):
+  // in production a merchant's browser must not be able to reach the API
+  // from an arbitrary local page on any port. Callers may still pass an
+  // explicit boolean to override.
+  const allowLocal = allowLocalhost ?? process.env.NODE_ENV !== 'production';
   return {
     origin(origin, cb) {
       if (!origin) return cb(null, true);
       const o = String(origin).replace(/\/+$/, '');
       if (allowedOrigins.includes(o)) return cb(null, true);
-      if (allowLocalhost && LOCALHOST.test(o)) return cb(null, true);
+      if (allowLocal && LOCALHOST.test(o)) return cb(null, true);
       // No Access-Control-Allow-Origin header is sent, so the browser blocks the
       // response. Refusing here is not an error, it is the policy.
       return cb(null, false);
@@ -59,7 +64,7 @@ export function corsOptionsFor({ allowedOrigins = [], allowLocalhost = true } = 
     // The browser preflights the custom ngrok bypass header, and every /api call
     // carries the Supabase Bearer token, so both must be listed.
     allowedHeaders: ['Content-Type', 'Authorization', 'ngrok-skip-browser-warning', 'x-opencode-session'],
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     maxAge: 600,
   };
 }

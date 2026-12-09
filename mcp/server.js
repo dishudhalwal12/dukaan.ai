@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { McpServer, createMcpHandler, requireBearerAuth, getOAuthProtectedResourceMetadataUrl } from '@modelcontextprotocol/server';
 import { authUserId, createVerifier } from './auth.js';
 import { createAnonKeyResolver } from './keys.js';
-import { takeRetryCount } from './net.js';
+import { peekRetryCount, takeRetryCount } from './net.js';
 import { toolLogLine } from './logging.js';
 import { protectedResourceMetadata, requiresWriteScope, hasRequiredScopes } from './authConfig.js';
 import { serviceClient, userClient } from './supabase.js';
@@ -160,20 +160,17 @@ export function createFetchHandler(config, overrides = {}) {
     }
 
     if (path === '/health') {
-      // QA needs to see this without a client: a refused anon key is invisible
-      // until a customer opens a chat and every owned-row tool fails. The probe
-      // result is cached per instance, so repeated health checks stay cheap.
-      const supabaseKey = keyResolver ? await keyResolver.ensure().catch(() => 'unknown') : 'skipped';
+      // Deliberately minimal (Batch 4, L3): liveness and the kill-switch state
+      // only. The anon-key verdict used to ride along here so QA could see a
+      // broken deployment without a client; an unauthenticated endpoint naming
+      // which server credential is broken is worth less than the recon it
+      // hands out. The probe still runs on the MCP path, where a refused key
+      // fails the call as server_misconfigured (see below).
       return json(
         {
           ok: true,
           service: 'dukaan-mcp',
           enabled: Boolean(config.enabled),
-          auth: 'supabase',
-          supabaseKey,
-          ...(supabaseKey === 'invalid'
-            ? { warning: 'SUPABASE_ANON_KEY is not valid for this project: customer-owned tools will fail until it is updated.' }
-            : {}),
         },
         200,
         request,
@@ -239,16 +236,25 @@ export function createFetchHandler(config, overrides = {}) {
 
     try {
       const diagnostics = {};
+      // The retry tally lives in mcp/net.js because the resilient fetch is a
+      // module singleton shared by both Supabase clients. Record this
+      // request's delta into its own diagnostics bag (Batch 4, L5) instead of
+      // attributing the drained global to whichever request logs next; under
+      // concurrency the delta can still include a neighbour's retry, which is
+      // why the field stays a diagnostic, not a metric.
+      const retriesBefore = peekRetryCount();
       // Hand the bag to the tools through the auth object the SDK forwards.
       auth.extra = { ...(auth.extra || {}), diagnostics };
       const response = await mcp.fetch(request, { authInfo: auth });
+      diagnostics.retryCount = Math.max(0, peekRetryCount() - retriesBefore);
+      takeRetryCount();
       console.log(toolLogLine({
         tool: request.headers.get('mcp-method') || 'mcp',
         userId: authUserId(auth),
         durationMs: Date.now() - started,
         ok: response.status < 500,
         status: response.status,
-        retryCount: takeRetryCount(),
+        retryCount: diagnostics.retryCount,
         shopCount: diagnostics.shopCount,
         precision: diagnostics.precision,
       }));

@@ -1,5 +1,5 @@
 import assert from 'assert';
-import { findShopsNearby, searchNearbyProducts } from '../mcp/data.js';
+import { findShopsNearby, searchNearbyProducts, loadShopCatalog, countShopCatalog } from '../mcp/data.js';
 
 /**
  * The two scale functions are the only way the server should look at shops once
@@ -71,6 +71,79 @@ assert.strictEqual(rows[0].unit, 'unit', 'the unit vocabulary is normalised here
 assert.strictEqual(rows[0].price, '₹40');
 assert.strictEqual(rows[0].pricePaise, 4000);
 ok('searchNearbyProducts passes the token list and maps the joined rows');
+
+// ── Batch 4: a full page of unpriceable rows triggers ONE widened refetch ──
+{
+  const invalid = (id) => ({
+    shop_id: 'shop_one', user_id: 'u-shop', name: 'Ramu General Store',
+    latitude: 26.9092, longitude: 75.1846, distance_km: '0.12',
+    product_id: id, product_name: 'Mystery Soap', price: '₹40 for 2', unit: 'units', stock: 5,
+  });
+  const calls = [];
+  const client = {
+    rpc(name, args) {
+      calls.push({ name, args });
+      if (calls.length === 1) return Promise.resolve({ data: [invalid('p1'), invalid('p2')], error: null });
+      return Promise.resolve({ data: [productRows[0]], error: null });
+    },
+  };
+  const widened = await searchNearbyProducts(client, { lat: 26.9, lng: 75.18, radiusKm: 5, tokens: ['soap'], limit: 2 });
+  assert.strictEqual(calls.length, 2, 'one bounded refetch when the whole page was dropped');
+  assert.strictEqual(calls[1].args.p_limit, 100, 'the refetch uses the RPC cap');
+  assert.strictEqual(widened.length, 1);
+  assert.strictEqual(widened[0].productId, 'prod_soap');
+
+  const shortCalls = [];
+  const shortClient = {
+    rpc(name, args) {
+      shortCalls.push(args);
+      return Promise.resolve({ data: [invalid('p1')], error: null });
+    },
+  };
+  const none = await searchNearbyProducts(shortClient, { lat: 26.9, lng: 75.18, radiusKm: 5, tokens: ['soap'], limit: 40 });
+  assert.deepStrictEqual(none, []);
+  assert.strictEqual(shortCalls.length, 1, 'a short page is a genuine empty, not a refetch trigger');
+  ok('searchNearbyProducts refetches once at the cap only when a full page was all-invalid');
+}
+
+// ── Batch 4: catalog pagination past the 1,000-row PostgREST cap ───────────
+{
+  const all = Array.from({ length: 2500 }, (_, i) => ({
+    external_id: `p_${i}`, name: `Item ${i}`, price: '₹10', stock: 1, stock_unit: 'pcs', attributes: {}, image_url: null,
+  }));
+  const ranges = [];
+  const client = {
+    from() {
+      const api = {
+        select() { return api; },
+        eq() { return api; },
+        range(from, to) {
+          ranges.push([from, to]);
+          return Promise.resolve({ data: all.slice(from, to + 1), error: null });
+        },
+      };
+      return api;
+    },
+  };
+  const catalog = await loadShopCatalog(client, 'u-shop');
+  assert.strictEqual(catalog.length, 2500, 'every row past the cap is loaded');
+  assert.deepStrictEqual(ranges, [[0, 999], [1000, 1999], [2000, 2999]]);
+
+  const countClient = {
+    from() {
+      const seen = {};
+      const api = {
+        select(columns, options) { seen.columns = columns; seen.options = options; return api; },
+        eq(column, value) { seen.filter = [column, value]; return Promise.resolve({ count: 2500, error: null }); },
+      };
+      countClient.seen = seen;
+      return api;
+    },
+  };
+  assert.strictEqual(await countShopCatalog(countClient, 'u-shop'), 2500);
+  assert.deepStrictEqual(countClient.seen.options, { count: 'exact', head: true }, 'get_shop counts without downloading rows');
+  ok('loadShopCatalog paginates with .range() and countShopCatalog uses an exact head count');
+}
 
 const failing = { rpc: () => Promise.resolve({ data: null, error: { message: 'boom' } }) };
 await assert.rejects(() => findShopsNearby(failing, { lat: 1, lng: 1 }), (error) => error.code === 'registry_unavailable');

@@ -27,10 +27,16 @@ function fakeFetch(handler) {
   const calls = [];
   const impl = async (url, init) => {
     calls.push({ url, init });
-    const { status = 200, body = [] } = handler(url, init) || {};
+    const { status = 200, body = [], headers: hdrs = {} } = handler(url, init) || {};
     return {
       ok: status >= 200 && status < 300,
       status,
+      headers: {
+        get: (name) => {
+          const key = String(name).toLowerCase();
+          return key in hdrs ? hdrs[key] : null;
+        },
+      },
       json: async () => body,
       text: async () => JSON.stringify(body),
     };
@@ -57,7 +63,11 @@ process.env.SUPABASE_SERVICE_KEY = savedKey;
 // ── shops ─────────────────────────────────────────────────────────────────────
 const shopFetch = fakeFetch((url) => {
   if (url.includes('products')) {
-    return { body: [{ user_id: 'u1' }, { user_id: 'u1' }, { user_id: 'u2' }] };
+    // Per-owner exact counts (L8): answered via Content-Range, like PostgREST
+    // HEAD + Prefer: count=exact.
+    const owner = /user_id=eq\.([^&]+)/.exec(url)?.[1];
+    const count = owner === 'u1' ? 2 : owner === 'u2' ? 1 : 0;
+    return { headers: { 'content-range': `0-0/${count}` } };
   }
   return {
     body: [
@@ -69,14 +79,35 @@ const shopFetch = fakeFetch((url) => {
 const rows = await fetchShopRows({ fetchImpl: shopFetch });
 assert.strictEqual(rows.length, 2);
 assert.strictEqual(rows[0].product_count, 2, 'catalog size is tallied per owner for the tie-break');
+assert.strictEqual(rows[1].product_count, 1, 'the second owner gets its own exact count');
 assert(shopFetch.calls[0].url.includes('business_profiles'), 'the provider reads business_profiles');
 assert(shopFetch.calls[0].init.headers.apikey === 'test-service-key', 'the service key is sent');
-ok('fetchShopRows reads business_profiles and tallies catalog size');
+const productCalls = shopFetch.calls.filter((c) => c.url.includes('products'));
+assert.strictEqual(productCalls.length, 2, 'one count query per distinct owner, not a whole-table scan');
+assert.ok(productCalls.every((c) => /user_id=eq\./.test(c.url)), 'every products query is owner-scoped (no unfiltered select=user_id scan)');
+assert.ok(productCalls.every((c) => c.init.method === 'HEAD'), 'counts use HEAD requests (no product rows transferred)');
+assert.ok(productCalls.every((c) => /count=exact/.test(c.init.headers.Prefer || '')), 'counts ask PostgREST for count=exact');
+ok('fetchShopRows reads business_profiles and tallies exact per-owner counts via HEAD');
 
 const wired = await loadShops(async () => fetchShopRows({ fetchImpl: shopFetch }));
 assert.strictEqual(wired.length, 2, 'loadShops normalises the provider rows');
 assert.strictEqual(wired[0].userId, 'u1');
 ok('loadShops consumes the live provider');
+
+// rankShops fast path (L14): a canonical shop missing longitude must not
+// slip through on a finite latitude alone (its distance would be NaN).
+{
+  const near = { latitude: 26.91, longitude: 75.78 };
+  const missingLng = matchNearestShop(near, [
+    { shopId: 's9', userId: 'u9', shopName: 'NoLng', latitude: 26.91, catalogItemCount: 99 },
+  ]);
+  assert.strictEqual(missingLng.matched, false, 'a fast-path shop without a finite longitude is dropped');
+  const complete = matchNearestShop(near, [
+    { shopId: 's9', userId: 'u9', shopName: 'HasLng', latitude: 26.91, longitude: 75.78, catalogItemCount: 99 },
+  ]);
+  assert.strictEqual(complete.matched, true, 'a complete fast-path shop still matches');
+  ok('rankShops validates longitude as well as latitude on the fast path');
+}
 
 // A configured registry that fails must be a hard failure (fail closed).
 const brokenFetch = fakeFetch(() => ({ status: 500, body: { message: 'boom' } }));

@@ -135,6 +135,60 @@ const ContactSupportModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
     );
 };
 
+/**
+ * Confirmation before the logout/reset button wipes this device's local
+ * store (`clearLocalStore` in App's logout handler, which this dialog gates:
+ * it is the only caller of that handler, and it now only runs on confirm).
+ * Copy differs by account kind: a guest loses everything on this device,
+ * while a signed-in shopkeeper keeps the cloud copy and loses only unsynced
+ * local edits. Hardcoded English like the surrounding rows — no new t()
+ * keys, so no seven-locale parity obligation for a destructive-action guard.
+ */
+const ResetConfirmModal: React.FC<{ isOpen: boolean; isGuest: boolean; onClose: () => void; onConfirm: () => void }> = ({ isOpen, isGuest, onClose, onConfirm }) => {
+    useAndroidBackClose(isOpen, onClose);
+    return (
+        <>
+          <div
+            className={`fixed inset-0 bg-black bg-opacity-70 z-30 transition-opacity duration-300 ${isOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
+            onClick={onClose}
+            aria-hidden="true"
+          />
+          <div
+            className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-40 transform transition-transform duration-300 ease-in-out max-h-[calc(100dvh-env(safe-area-inset-top)-var(--kb-height,0px)-12px)] overflow-y-auto overscroll-contain pb-[calc(1.5rem+env(safe-area-inset-bottom))] ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reset-confirm-title"
+            onClick={e => e.stopPropagation()}
+          >
+            <h3 id="reset-confirm-title" className="text-lg font-bold text-white mb-2">
+              {isGuest ? 'Reset this device?' : 'Sign out?'}
+            </h3>
+            <p className="text-sm text-neutral-400 leading-relaxed mb-6">
+              {isGuest
+                ? 'You are using guest mode, so your products, orders and settings live only on this device. Resetting permanently deletes all of that local data. Sign in first if you want to keep it in the cloud.'
+                : 'Your cloud copy is kept, and signing back in restores it. Anything changed on this device that has not synced yet will be lost.'}
+            </p>
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={onConfirm}
+                className="w-full min-h-[44px] bg-red-500 hover:bg-red-400 text-white font-bold py-2.5 rounded-xl transition-colors text-sm"
+              >
+                {isGuest ? 'Reset & Sign In' : 'Sign Out'}
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="w-full min-h-[44px] bg-[#2D2D2D] hover:bg-neutral-700 text-white font-medium py-2.5 rounded-xl transition-colors text-sm"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </>
+    );
+};
+
 const MainSettings: React.FC<{
   onNavigate: (screen: string) => void;
   onModalStateChange: (isOpen: boolean) => void;
@@ -142,13 +196,16 @@ const MainSettings: React.FC<{
   currentUser?: User | null;
   onOpenAuth?: () => void;
   onStartWalkthrough?: () => void;
-}> = ({ onNavigate, onModalStateChange, onLogout, currentUser, onOpenAuth, onStartWalkthrough }) => {
+  /** True while the gateway is rejecting this session (401): never claim "Synced". */
+  syncAuthError?: boolean;
+}> = ({ onNavigate, onModalStateChange, onLogout, currentUser, onOpenAuth, onStartWalkthrough, syncAuthError = false }) => {
   const [isContactModalOpen, setIsContactModalOpen] = useState(false);
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
   const { t } = useLanguage();
 
   useEffect(() => {
-    onModalStateChange(isContactModalOpen);
-  }, [isContactModalOpen, onModalStateChange]);
+    onModalStateChange(isContactModalOpen || showResetConfirm);
+  }, [isContactModalOpen, showResetConfirm, onModalStateChange]);
 
   const handleContactSupport = () => {
     setIsContactModalOpen(true);
@@ -198,6 +255,18 @@ const MainSettings: React.FC<{
           
           <div className="p-4 pt-0 space-y-3">
             {currentUser ? (
+              syncAuthError ? (
+                <div className="p-3.5 bg-red-950/20 border border-red-800/40 rounded-xl">
+                  <div className="flex items-center justify-between mb-1">
+                    <div className="flex items-center space-x-2">
+                      <span className="w-2.5 h-2.5 rounded-full bg-red-400"></span>
+                      <p className="text-xs text-red-400 font-semibold">Session expired</p>
+                    </div>
+                    <span className="text-[10px] bg-red-900/60 text-red-300 px-2 py-0.5 rounded-full font-medium">Sign in again</span>
+                  </div>
+                  <p className="text-xs text-neutral-400 truncate">{currentUser.email || 'Google User'} — sync is paused until you sign in again below.</p>
+                </div>
+              ) : (
               <div className="p-3.5 bg-emerald-950/20 border border-emerald-800/40 rounded-xl">
                 <div className="flex items-center justify-between mb-1">
                   <div className="flex items-center space-x-2">
@@ -208,6 +277,7 @@ const MainSettings: React.FC<{
                 </div>
                 <p className="text-xs text-neutral-400 truncate">{currentUser.email || 'Google User'}</p>
               </div>
+              )
             ) : (
               <div className="p-4 bg-amber-950/20 border border-amber-800/40 rounded-xl">
                 <div className="flex items-center space-x-2 mb-1">
@@ -230,7 +300,7 @@ const MainSettings: React.FC<{
             )}
 
             <button
-              onClick={onLogout}
+              onClick={() => setShowResetConfirm(true)}
               className="w-full flex items-center justify-center p-3 bg-[#1A1A1A] rounded-xl text-left transition-colors active:bg-neutral-800 border border-neutral-800"
             >
               <span className="material-symbols-outlined text-red-400 mr-2 text-lg">logout</span>
@@ -240,6 +310,15 @@ const MainSettings: React.FC<{
         </div>
       </div>
       <ContactSupportModal isOpen={isContactModalOpen} onClose={() => setIsContactModalOpen(false)} />
+      <ResetConfirmModal
+        isOpen={showResetConfirm}
+        isGuest={!currentUser}
+        onClose={() => setShowResetConfirm(false)}
+        onConfirm={() => {
+          setShowResetConfirm(false);
+          onLogout();
+        }}
+      />
     </>
   );
 };
@@ -251,6 +330,7 @@ interface SettingsScreenProps {
   onOpenAuth?: () => void;
   onStartWalkthrough?: () => void;
   initialSubScreen?: string | null;
+  syncAuthError?: boolean;
 }
 
 const SettingsScreen: React.FC<SettingsScreenProps> = ({ 
@@ -260,6 +340,7 @@ const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onOpenAuth,
   onStartWalkthrough,
   initialSubScreen = null,
+  syncAuthError = false,
 }) => {
   const [activeSubScreen, setActiveSubScreen] = useState<string | null>(initialSubScreen);
   const [profileKey, setProfileKey] = useState(0);
@@ -302,6 +383,7 @@ const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 onModalStateChange={onModalStateChange}
                 onLogout={onLogout}
                 currentUser={currentUser}
+                syncAuthError={syncAuthError}
                 onOpenAuth={onOpenAuth}
                 onStartWalkthrough={onStartWalkthrough}
               />

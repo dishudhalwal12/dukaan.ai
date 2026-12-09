@@ -144,4 +144,22 @@ async function callFindShops(repo, args) {
   ok('a row that claimed house without verification reads as street');
 }
 
+// ── 4. Batch 4 (L7): a (0,0) saved address is not a position ────────────────
+{
+  const row = {
+    id: addressId,
+    line1: 'Nowhere',
+    lat: 0,
+    lng: 0,
+    match_type: 'area',
+    source: 'manual',
+    precision_source: 'typed',
+    geocode_verified: false,
+  };
+  const res = await callFindShops(makeRepo({ addressRow: row }), { address_id: addressId });
+  assert.strictEqual(res.isError, true);
+  assert.strictEqual(res.structuredContent.code, 'location_invalid', '(0,0) must never be searched from');
+  ok('a saved (0,0) address is rejected instead of resolving to the Gulf of Guinea');
+}
+
 console.log(`\nAll ${n} find-location precision checks passed.`);

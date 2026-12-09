@@ -22,6 +22,8 @@ export interface GenerateContentOptions {
     responseMimeType?: string;
   };
   timeoutMs?: number;
+  /** Caller-owned abort (e.g. a superseded insights generation). */
+  signal?: AbortSignal;
 }
 
 export interface StreamChunk {
@@ -81,17 +83,39 @@ function buildMessages(options: GenerateContentOptions): OpenRouterMessage[] {
   return messages;
 }
 
-async function fetchJsonWithTimeout(
+interface TimedFetch {
+  response: Response;
+  /** Disarm the timeout plus the external-signal link. Callers invoke this
+   * only after the response body has been fully consumed (or the stream has
+   * ended/errored) — that is the whole point: the timer used to be disarmed
+   * the moment the headers arrived, so a body that then hung spun the UI
+   * forever. */
+  cleanup: () => void;
+}
+
+async function startTimedFetch(
   url: string,
   init: RequestInit,
-  timeoutMs: number
-): Promise<Response> {
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): Promise<TimedFetch> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const cleanup = () => {
     clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  };
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    return { response, cleanup };
+  } catch (err) {
+    cleanup();
+    throw err;
   }
 }
 
@@ -103,21 +127,31 @@ export async function callOpenRouter(options: GenerateContentOptions): Promise<{
   let lastError: unknown = null;
 
   try {
-    const response = await fetchJsonWithTimeout(
+    // The timer stays armed until the JSON body below has been consumed:
+    // startTimedFetch's cleanup runs in the finally, after response.json().
+    const started = await startTimedFetch(
       apiUrl(AI_CHAT_ENDPOINT),
       {
         method: 'POST',
         headers: await authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ messages }),
       },
-      options.timeoutMs || 25000
+      options.timeoutMs || 25000,
+      options.signal
     );
-    if (!response.ok) {
-      throw new Error(`AI proxy error (${response.status}): ${await response.text()}`);
+    try {
+      const response = started.response;
+      if (!response.ok) {
+        throw new Error(`AI proxy error (${response.status}): ${await response.text()}`);
+      }
+      const data = await response.json();
+      return { text: cleanModelOutput(data.choices?.[0]?.message?.content || '') };
+    } finally {
+      started.cleanup();
     }
-    const data = await response.json();
-    return { text: cleanModelOutput(data.choices?.[0]?.message?.content || '') };
   } catch (err: any) {
+    // A caller abort is not a proxy failure: do not wander into the fallback.
+    if (options.signal?.aborted) throw err;
     lastError = err;
     console.warn(`[AI Proxy Failed]: ${err?.message || err}. Falling back to Local SLM...`);
   }
@@ -132,23 +166,27 @@ export async function callOpenRouter(options: GenerateContentOptions): Promise<{
     const localModel =
       (typeof process !== 'undefined' && process.env?.LLM_MODEL_NAME) ||
       'models/dukaan-qwen-1.5b-fused-4bit';
+    let localStarted: TimedFetch | null = null;
     try {
-      const localRes = await fetchJsonWithTimeout(
+      localStarted = await startTimedFetch(
         localUrl,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ model: localModel, messages }),
         },
-        10000
+        10000,
+        options.signal
       );
-      if (localRes.ok) {
-        const data = await localRes.json();
+      if (localStarted.response.ok) {
+        const data = await localStarted.response.json();
         const rawContent = data.choices?.[0]?.message?.content || '';
         if (rawContent) return { text: cleanModelOutput(rawContent) };
       }
     } catch (localErr: any) {
       console.warn(`[Local SLM Fallback Failed]: ${localErr?.message || localErr}`);
+    } finally {
+      localStarted?.cleanup();
     }
   }
 
@@ -174,54 +212,68 @@ function extractSseChunkText(payloadStr: string): { done: boolean; text?: string
  */
 export async function* streamOpenRouter(options: GenerateContentOptions): AsyncGenerator<StreamChunk> {
   const messages = buildMessages(options);
-  const streamResponse = await fetchJsonWithTimeout(
+  // The timeout covers the whole stream now (not just the headers), and a
+  // caller signal (a superseded insights generation) aborts it mid-read.
+  // Cleanup runs when this generator completes, errors, or is returned
+  // early by its consumer.
+  const started = await startTimedFetch(
     apiUrl(AI_CHAT_ENDPOINT),
     {
       method: 'POST',
       headers: await authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ stream: true, messages }),
     },
-    options.timeoutMs || 45000
+    options.timeoutMs || 45000,
+    options.signal
   );
 
-  if (!streamResponse.ok) {
-    throw new Error(`AI proxy stream error (${streamResponse.status}): ${await streamResponse.text()}`);
-  }
-  if (!streamResponse.body) {
-    throw new Error('AI proxy stream returned no body');
-  }
-
-  const contentType = streamResponse.headers.get('content-type') || '';
-  if (contentType.includes('application/json')) {
-    const jsonData = await streamResponse.json();
-    const content = jsonData?.choices?.[0]?.message?.content;
-    if (content) yield { text: cleanModelOutput(content) };
-    return;
-  }
-
-  const reader = streamResponse.body.getReader();
-  const decoder = new TextDecoder('utf-8');
-  let rest = '';
-
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const parsed = parseSseBuffer(rest + decoder.decode(value, { stream: true }));
-      rest = parsed.rest;
-      for (const msg of parsed.messages) {
+    const streamResponse = started.response;
+    if (!streamResponse.ok) {
+      throw new Error(`AI proxy stream error (${streamResponse.status}): ${await streamResponse.text()}`);
+    }
+    if (!streamResponse.body) {
+      throw new Error('AI proxy stream returned no body');
+    }
+
+    const contentType = streamResponse.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      const jsonData = await streamResponse.json();
+      const content = jsonData?.choices?.[0]?.message?.content;
+      if (content) yield { text: cleanModelOutput(content) };
+      return;
+    }
+
+    const reader = streamResponse.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let rest = '';
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const parsed = parseSseBuffer(rest + decoder.decode(value, { stream: true }));
+        rest = parsed.rest;
+        for (const msg of parsed.messages) {
+          const res = extractSseChunkText(msg);
+          if (res.text) yield { text: res.text };
+          if (res.done) return;
+        }
+      }
+      const trailing = parseSseBuffer(rest + decoder.decode() + '\n\n');
+      for (const msg of trailing.messages) {
         const res = extractSseChunkText(msg);
         if (res.text) yield { text: res.text };
         if (res.done) return;
       }
-    }
-    const trailing = parseSseBuffer(rest + decoder.decode() + '\n\n');
-    for (const msg of trailing.messages) {
-      const res = extractSseChunkText(msg);
-      if (res.text) yield { text: res.text };
-      if (res.done) return;
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Lock already released by an abort/error path.
+      }
     }
   } finally {
-    reader.releaseLock();
+    started.cleanup();
   }
 }

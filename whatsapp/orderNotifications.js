@@ -1,14 +1,15 @@
 /**
- * The four messages a shopkeeper action sends to the customer.
+ * The messages a shopkeeper action sends to the customer.
  */
 import {
   acceptedMessage,
   atPickupMessage,
+  cancelledMessage,
   deliveredMessage,
   rejectedMessage,
 } from './messages.js';
 
-export const NOTIFICATION_KINDS = ['accepted', 'atPickup', 'delivered', 'rejected'];
+export const NOTIFICATION_KINDS = ['accepted', 'atPickup', 'delivered', 'rejected', 'cancelled'];
 
 export function resolveCustomerWhatsappJid(order) {
   if (!order) return null;
@@ -38,6 +39,8 @@ export function orderNotificationText(kind, order, extra = {}) {
       return deliveredMessage(order);
     case 'rejected':
       return rejectedMessage(order, extra.reason);
+    case 'cancelled':
+      return cancelledMessage(order);
     default:
       return '';
   }

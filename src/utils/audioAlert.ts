@@ -1,5 +1,25 @@
 // Dual-tone doorbell chime synthesizer via Web Audio API (zero external assets)
 
+/**
+ * The Notifications screen's "Sales Alerts" switch, as the new-order sound
+ * reads it. Stored by that screen as JSON under `dukan-notif-sales-alerts`;
+ * default ON when unset or corrupt — an unreadable preference must not mute
+ * a shop's order chime.
+ */
+export const SALES_ALERTS_STORAGE_KEY = 'dukan-notif-sales-alerts';
+
+export function isSalesAlertSoundEnabled(
+  storage: { getItem: (key: string) => string | null } | null | undefined =
+    typeof window !== 'undefined' ? window.localStorage : null,
+): boolean {
+  try {
+    const raw = storage?.getItem(SALES_ALERTS_STORAGE_KEY);
+    return raw === null || raw === undefined ? true : JSON.parse(raw) !== false;
+  } catch {
+    return true;
+  }
+}
+
 let audioCtx: AudioContext | null = null;
 
 function getAudioContext(): AudioContext | null {

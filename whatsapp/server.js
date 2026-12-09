@@ -31,12 +31,14 @@ import {
   sanitizeAiRawText,
   sanitizeAiSseLine,
   createDailyAiQuotaLimiter,
+  AI_UPSTREAM_TIMEOUT_MS,
 } from './aiProxy.js';
 import { resolveLocation } from './locationFetcher.js';
 import { transcribeAudioMessage } from './audioTranscriber.js';
 import {
   securityHeadersMiddleware,
   resolveAndValidateWebhookUrl,
+  httpsRequestWithPinnedDns,
   createRateLimiter,
 } from './security.js';
 import { registerDukanOrderRoutes } from './routes/dukanOrders.js';
@@ -76,7 +78,13 @@ let n8nWebhookUrl = process.env.N8N_WEBHOOK_URL || '';
 app.use(securityHeadersMiddleware);
 const corsOrigins = [...new Set([...FIRST_PARTY_ORIGINS, ...parseOrigins(process.env.CORS_ORIGINS)])];
 app.use(cors(corsOptionsFor({ allowedOrigins: corsOrigins })));
-app.use(express.json({ limit: '10mb' }));
+// 2mb (L4, down from 10mb): the largest legitimate payloads are the POS
+// catalog sync (the whole products array — hundreds of KB for a few hundred
+// products with URL image refs) and AI proxy turns with base64 bill photos.
+// Parsing still happens before auth on /api; moving the parser behind
+// apiAuth would be the fuller fix and is deliberately deferred (route
+// ordering churn) — the tighter limit bounds unauthenticated parse cost.
+app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 const apiAuth = createApiAuth({
@@ -149,6 +157,74 @@ let lastDisconnectCode = null;
 let userInfo = null;
 let sseClients = new Set();
 let webhookLogs = []; // recent 50 logs of webhook deliveries
+let httpServer = null; // captured from app.listen() below, for graceful shutdown
+let bridgeInterval = null; // cloud status-bridge poll interval, cleared on shutdown
+let shuttingDown = false; // guards reconnect timers + makes shutdown idempotent
+
+// --- Single-flight socket lifecycle (H-B1) -----------------------------------
+// Baileys must never have two live sockets sharing one auth dir: double
+// refresh-qr/logout calls used to race initWhatsApp() into credential
+// corruption and kicks. Design:
+//   * socketGeneration is bumped whenever the current socket is invalidated
+//     (restart, logout, shutdown). Event handlers capture their generation
+//     and ignore events once stale, so a dying socket's close handler can
+//     never schedule a competing init.
+//   * socketInitInFlight coalesces concurrent initWhatsApp() calls: a call
+//     made while an init is running only marks socketReinitPending, and the
+//     running init re-queues itself if it ends up with no socket.
+//   * Every reconnect goes through scheduleSocketReconnect(), the ONE
+//     cancellable timer (a new schedule replaces the old), replacing the
+//     scattered setTimeout(init) calls. Logout's timer and the logged-out
+//     close handler therefore collapse into a single init.
+//   * endCurrentSocket() always sock.end()s and awaits a close-ish wait
+//     (the underlying ws reaching CLOSED, bounded) before callers wipe
+//     AUTH_DIR or re-init, so files are never pulled from under a live socket.
+let socketGeneration = 0;
+let socketInitInFlight = false;
+let socketReinitPending = false;
+let socketRestartInFlight = false;
+let socketRestartWipePending = false;
+let reconnectTimer = null;
+
+function cancelScheduledReconnect() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function scheduleSocketReconnect(delayMs) {
+  if (shuttingDown) return;
+  cancelScheduledReconnect();
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void initWhatsApp();
+  }, delayMs);
+  reconnectTimer.unref?.();
+}
+
+async function waitForSocketClose(oldSock, timeoutMs = 1200) {
+  if (!oldSock) return;
+  const deadline = Date.now() + timeoutMs;
+  // Baileys exposes the live ws as sock.ws; readyState 3 is CLOSED. Sockets
+  // without a ws (or already ended) are given a short grace poll only.
+  while (Date.now() < deadline) {
+    const ws = oldSock.ws;
+    if (!ws || ws.readyState === 3) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+async function endCurrentSocket() {
+  socketGeneration += 1;
+  const oldSock = sock;
+  sock = null;
+  if (!oldSock) return;
+  try {
+    oldSock.end?.();
+  } catch {}
+  await waitForSocketClose(oldSock);
+}
 
 const WORK_DIR = path.resolve(__dirname, '..', '.work');
 const LIVE_QR_JSON_PATH = path.join(WORK_DIR, 'whatsapp-live-qr.json');
@@ -195,32 +271,54 @@ function persistLocalQrSnapshot() {
 }
 
 async function restartWhatsAppPairing({ wipeAuth = false } = {}) {
-  if (sock && connectionStatus !== 'connected') {
-    try {
-      sock.end();
-    } catch {}
+  // Coalesce concurrent restarts (double refresh-qr): a second call while one
+  // is running only records that a wipe was asked for, then we re-run once.
+  if (socketRestartInFlight) {
+    if (wipeAuth) socketRestartWipePending = true;
+    return;
   }
-  if (wipeAuth) {
-    userInfo = null;
-    currentQR = null;
-    currentQRDataUrl = null;
-    currentQrUpdatedAt = null;
-    try {
-      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-    } catch {}
-  } else {
-    try {
-      const credsPath = path.join(AUTH_DIR, 'creds.json');
-      if (fs.existsSync(credsPath)) {
-        const credsData = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
-        if (!credsData.registered) {
-          fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+  socketRestartInFlight = true;
+  try {
+    cancelScheduledReconnect();
+    // Always end the current socket and await its close before touching
+    // AUTH_DIR — even a connected socket, which the old code left running
+    // while its credential files were deleted underneath it.
+    await endCurrentSocket();
+    // An init that is still between awaits holds no `sock` yet but captured
+    // the pre-bump generation and will abort; wait for it to settle so its
+    // auth-state read can't race the wipe below.
+    const initDeadline = Date.now() + 3000;
+    while (socketInitInFlight && Date.now() < initDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    if (wipeAuth) {
+      userInfo = null;
+      currentQR = null;
+      currentQRDataUrl = null;
+      currentQrUpdatedAt = null;
+      try {
+        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+      } catch {}
+    } else {
+      try {
+        const credsPath = path.join(AUTH_DIR, 'creds.json');
+        if (fs.existsSync(credsPath)) {
+          const credsData = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+          if (!credsData.registered) {
+            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+          }
         }
-      }
-    } catch {}
+      } catch {}
+    }
+    persistLocalQrSnapshot();
+  } finally {
+    socketRestartInFlight = false;
   }
-  persistLocalQrSnapshot();
-  initWhatsApp();
+  void initWhatsApp();
+  if (socketRestartWipePending) {
+    socketRestartWipePending = false;
+    void restartWhatsAppPairing({ wipeAuth: true });
+  }
 }
 
 if (OPS_ENABLED) {
@@ -341,6 +439,7 @@ function broadcastSSE(data) {
       client.res.write(serializeSseForClient(client, data));
     } catch (e) {
       sseClients.delete(client);
+      if (client.heartbeat) { try { clearInterval(client.heartbeat); } catch {} }
     }
   }
 }
@@ -368,6 +467,47 @@ function formatJid(number) {
   clean = clean.replace(/\D/g, '');
   if (!clean) return null;
   return `${clean}@s.whatsapp.net`;
+}
+
+/**
+ * Canonical customer JID for one inbound key (H-B3).
+ *
+ * Baileys v7 delivers the same conversation alternately as `<phone>@s.whatsapp.net`
+ * and as an opaque `<id>@lid`; keying carts/sessions by the raw remoteJid lost
+ * the cart whenever the form flipped mid-conversation. The key carries the
+ * other form as remoteJidAlt (and participantAlt for group senders), so the
+ * canonical JID is: the first @s.whatsapp.net candidate in
+ * [remoteJidAlt, participantAlt, remoteJid, participant] order — Alt forms are
+ * preferred when they are the phone form, but a phone remoteJid always beats a
+ * lid Alt. Device suffixes (`:12`) are stripped. Failing a phone form, a
+ * mapped lid resolves through resolvePhoneNumber's auth-dir mapping; groups
+ * keep their @g.us JID; otherwise the raw remoteJid is the fallback (lid-only
+ * world, still consistent within itself).
+ */
+export function resolveCanonicalJid(key, authDir = AUTH_DIR) {
+  if (!key) return null;
+  const stripDevice = (jid) => {
+    const s = String(jid || '').trim();
+    const at = s.indexOf('@');
+    if (at === -1) return s;
+    return `${s.slice(0, at).split(':')[0]}${s.slice(at)}`;
+  };
+  const candidates = [key.remoteJidAlt, key.participantAlt, key.remoteJid, key.participant]
+    .filter(Boolean)
+    .map(stripDevice);
+  const phoneJid = candidates.find((jid) => jid.endsWith('@s.whatsapp.net'));
+  if (phoneJid) return phoneJid;
+  const remote = stripDevice(key.remoteJid || '');
+  if (remote.endsWith('@g.us')) return remote;
+  for (const candidate of candidates) {
+    if (!candidate.endsWith('@lid')) continue;
+    const resolved = resolvePhoneNumber(candidate, authDir);
+    const lidLocal = candidate.replace(/@.*$/, '');
+    if (resolved && resolved !== lidLocal && /^\d{8,}$/.test(resolved)) {
+      return `${resolved}@s.whatsapp.net`;
+    }
+  }
+  return remote || candidates[0] || null;
 }
 
 // Recursively unwrap ephemeral, view-once, and edited message wrappers
@@ -436,8 +576,10 @@ async function forwardToN8n(messageData) {
   };
 
   try {
-    const response = await fetch(check.url, {
-      method: 'POST',
+    // Pinned-DNS delivery (M14): the connection goes to the exact address
+    // resolveAndValidateWebhookUrl just approved, so a rebinding resolver
+    // cannot answer public for validation and loopback for the fetch.
+    const response = await httpsRequestWithPinnedDns(check, {
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': 'Baileys-n8n-Bridge/1.0',
@@ -446,8 +588,9 @@ async function forwardToN8n(messageData) {
         event: 'message.received',
         ...messageData,
       }),
-      redirect: 'error',
+      timeoutMs: 8000,
     });
+    response.__fetchTimeoutCleanup?.();
 
     logEntry.status = response.ok ? 'success' : 'failed';
     logEntry.responseCode = response.status;
@@ -463,8 +606,21 @@ async function forwardToN8n(messageData) {
   broadcastSSE({ type: 'webhook_log', log: logEntry });
 }
 
-// Initialize WhatsApp Socket
+// Initialize WhatsApp Socket (single-flight, H-B1: see the lifecycle block
+// near the top of this file). A call while an init is already running only
+// marks a re-init pending; the running init re-queues if it finishes with no
+// socket, and drops the request if it produced one — either way exactly one
+// socket is ever created per generation.
 async function initWhatsApp() {
+  if (shuttingDown) return;
+  if (socketInitInFlight) {
+    socketReinitPending = true;
+    return;
+  }
+  cancelScheduledReconnect();
+  socketInitInFlight = true;
+  const generation = ++socketGeneration;
+  let mySock = null;
   try {
     if (!fs.existsSync(AUTH_DIR)) {
       fs.mkdirSync(AUTH_DIR, { recursive: true });
@@ -474,10 +630,12 @@ async function initWhatsApp() {
     broadcastSSE({ type: 'status', status: connectionStatus });
 
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    if (generation !== socketGeneration || shuttingDown) return;
     const { version, isLatest } = await fetchLatestBaileysVersion();
+    if (generation !== socketGeneration || shuttingDown) return;
     console.log(`[Baileys] Connecting using WhatsApp Web v${version.join('.')} (isLatest: ${isLatest})`);
 
-    sock = makeWASocket({
+    mySock = makeWASocket({
       version,
       logger,
       browser: Browsers.ubuntu('Chrome'),
@@ -493,7 +651,16 @@ async function initWhatsApp() {
       },
     });
 
-    sock.ev.process(async (events) => {
+    if (generation !== socketGeneration || shuttingDown) {
+      try { mySock.end?.(); } catch {}
+      return;
+    }
+    sock = mySock;
+
+    mySock.ev.process(async (events) => {
+      // A superseded socket (restart/logout bumped the generation) must not
+      // touch shared state or schedule reconnects.
+      if (generation !== socketGeneration || shuttingDown) return;
       // Credentials updated
       if (events['creds.update']) {
         await saveCreds();
@@ -537,9 +704,9 @@ async function initWhatsApp() {
           lastDisconnectCode = null;
 
           userInfo = {
-            id: sock.user?.id || '',
-            phone: (sock.user?.id || '').replace(/@.*$/, '').replace(/:\d+/, ''),
-            name: sock.user?.name || sock.user?.notify || 'WhatsApp User',
+            id: mySock.user?.id || '',
+            phone: (mySock.user?.id || '').replace(/@.*$/, '').replace(/:\d+/, ''),
+            name: mySock.user?.name || mySock.user?.notify || 'WhatsApp User',
           };
           persistLocalQrSnapshot();
 
@@ -559,6 +726,12 @@ async function initWhatsApp() {
           lastDisconnectCode = statusCode || null;
           console.log(`[Baileys] Connection closed. Status Code: ${statusCode}`);
 
+          // This socket is done: detach it and invalidate its generation so
+          // no second close event (e.g. from our own end() call) re-enters.
+          if (sock === mySock) sock = null;
+          socketGeneration += 1;
+          try { mySock.end?.(); } catch {}
+
           if (statusCode === DisconnectReason.loggedOut) {
             console.log('[Baileys] Logged out. Clearing credentials...');
             connectionStatus = 'disconnected';
@@ -570,13 +743,13 @@ async function initWhatsApp() {
               fs.rmSync(AUTH_DIR, { recursive: true, force: true });
             } catch (e) {}
             broadcastSSE({ type: 'status', status: 'disconnected', reason: 'logged_out' });
-            setTimeout(() => initWhatsApp(), 2000);
+            scheduleSocketReconnect(2000);
           } else {
             connectionStatus = 'connecting';
             persistLocalQrSnapshot();
             broadcastSSE({ type: 'status', status: 'connecting' });
             console.log('[Baileys] Reconnecting in 3 seconds...');
-            setTimeout(() => initWhatsApp(), 3000);
+            scheduleSocketReconnect(3000);
           }
         }
       }
@@ -603,23 +776,35 @@ async function initWhatsApp() {
 
           const remoteJid = msg.key.remoteJid;
           if (!remoteJid || isJidBroadcast(remoteJid) || isJidNewsletter(remoteJid)) continue;
+          // Canonical phone JID (H-B3): prefer the Alt forms Baileys carries
+          // so @lid and @s.whatsapp.net turns of one conversation key alike.
+          const canonicalJid = resolveCanonicalJid(msg.key, AUTH_DIR);
 
           const unwrappedMsg = unwrapMessage(msg.message);
           let text = extractMessageText(unwrappedMsg);
           let locationData = null;
           let isVoiceNote = false;
 
-          // 1. Process Voice Note / Audio Message
+          // 1. Process Voice Note / Audio Message — live inbound INDIVIDUAL
+          // messages only (M16): history-sync replays and the shopkeeper's own
+          // fromMe audio must never burn a transcription (seconds of CPU/API
+          // each) nor inject text into chats the bot does not serve; group
+          // audio is likewise left alone here since the bot only engages in
+          // individual chats. isVoiceNote still records what arrived.
           if (unwrappedMsg?.audioMessage) {
             isVoiceNote = true;
-            try {
-              const transcribed = await transcribeAudioMessage(unwrappedMsg.audioMessage);
-              if (transcribed) {
-                text = transcribed;
-                console.log(`[Voice Note -> Text]: "${transcribed}"`);
+            const needsTranscription =
+              !isHistorySync && !msg.key.fromMe && !remoteJid.endsWith('@g.us') && !text;
+            if (needsTranscription) {
+              try {
+                const transcribed = await transcribeAudioMessage(unwrappedMsg.audioMessage);
+                if (transcribed) {
+                  text = transcribed;
+                  console.log(`[Voice Note -> Text]: "${transcribed}"`);
+                }
+              } catch (audioErr) {
+                console.error('[Voice Note Error]:', audioErr.message);
               }
-            } catch (audioErr) {
-              console.error('[Voice Note Error]:', audioErr.message);
             }
           }
 
@@ -641,11 +826,16 @@ async function initWhatsApp() {
           const isGroup = remoteJid.endsWith('@g.us');
           const pushName = msg.pushName || '';
           const timestamp = Number(msg.messageTimestamp) * 1000 || Date.now();
-          const customerPhone = resolvePhoneNumber(remoteJid, AUTH_DIR);
+          const customerPhone =
+            resolvePhoneNumber(canonicalJid || remoteJid, AUTH_DIR) ||
+            resolvePhoneNumber(remoteJid, AUTH_DIR);
 
           const messageRecord = {
             id: msg.key.id,
             remoteJid,
+            // Passed through to dukanBot.handleMessage, which keys all
+            // cart/session/shop state by this instead of the raw remoteJid.
+            canonicalJid: canonicalJid || remoteJid,
             from: customerPhone || remoteJid.replace(/@.*$/, ''),
             fromMe,
             senderJid: msg.key.participant || remoteJid,
@@ -680,7 +870,7 @@ async function initWhatsApp() {
 
             // Dukan AI Bot order automation (for individual customer chats)
             if (!isGroup) {
-              const turnKey = customerPhone || remoteJid;
+              const turnKey = canonicalJid || customerPhone || remoteJid;
               void enqueueCustomerTurn(turnKey, async () => {
                 // Guard against Baileys delivering an identical /hey trigger twice across @lid and @s.whatsapp.net
                 const normText = String(text || '').trim().toLowerCase();
@@ -693,19 +883,35 @@ async function initWhatsApp() {
                   recentTriggerReplies.set(turnKey, Date.now());
                 }
 
-                if (!dukanBot.shouldEngage(remoteJid, text)) {
+                // A location pin is itself an engagement signal (L2 partial):
+                // a customer who pinned their address means to order there,
+                // even if they never sent "/hey". The idle session sweeper in
+                // dukanBot remains deferred to the 3B follow-up.
+                if (!locationData && !dukanBot.shouldEngage(canonicalJid || remoteJid, text)) {
                   // Not engaged: the bot only answers after the customer sends "/hey".
                   // Personal contacts messaging the shopkeeper's number are left untouched.
                   console.log(`[Dukan Bot] Ignored (no "/hey" trigger): ${remoteJid}`);
                   return;
                 }
+                // Order-path isolation (M13): the bot reply, the cloud mirror,
+                // the FCM push and the SSE broadcast each get their own
+                // try/catch, so a failed WhatsApp reply send can no longer
+                // skip mirroring/pushing an order that was already created.
+                let botResult = null;
                 try {
-                  const botResult = await dukanBot.handleMessage(messageRecord, sock, locationData);
-                  if (botResult?.reply) {
-                    const replyResult = await sock.sendMessage(remoteJid, { text: botResult.reply });
+                  botResult = await dukanBot.handleMessage(messageRecord, mySock, locationData);
+                } catch (botErr) {
+                  console.error('[Dukan Bot Error]:', botErr);
+                  return;
+                }
+
+                if (botResult?.reply) {
+                  try {
+                    const replyResult = await mySock.sendMessage(remoteJid, { text: botResult.reply });
                     const botReplyRecord = {
                       id: replyResult?.key?.id || ('bot-' + Date.now()),
                       remoteJid,
+                      canonicalJid: canonicalJid || remoteJid,
                       from: customerPhone || remoteJid.replace(/@.*$/, ''),
                       fromMe: true,
                       pushName: 'Dukan Assistant',
@@ -717,32 +923,46 @@ async function initWhatsApp() {
                     };
                     store.addMessage(botReplyRecord);
                     broadcastSSE({ type: 'new_message', message: botReplyRecord });
+                  } catch (replyErr) {
+                    console.error('[Dukan Bot] Failed to send bot reply:', replyErr?.message || replyErr);
                   }
+                }
 
-                  if (botResult?.newOrder) {
-                    console.log(`\n🛎️ [Dukan] NEW ORDER CREATED & BROADCAST!`);
-                    console.log(`   Order ID: #${botResult.newOrder.id}`);
-                    console.log(`   Customer: ${botResult.newOrder.customerName} (${botResult.newOrder.customerPhone})`);
-                    console.log(`   Address:  ${botResult.newOrder.deliveryAddress}`);
-                    console.log(`   Items:    ${(botResult.newOrder.items || []).map(it => `${it.quantity}x ${it.name} (₹${it.price || 0})`).join(', ')}`);
-                    console.log(`   Total:    ₹${botResult.newOrder.totalAmount}\n`);
+                if (botResult?.newOrder) {
+                  console.log(`\n🛎️ [Dukan] NEW ORDER CREATED & BROADCAST!`);
+                  console.log(`   Order ID: #${botResult.newOrder.id}`);
+                  console.log(`   Customer: ${botResult.newOrder.customerName} (${botResult.newOrder.customerPhone})`);
+                  console.log(`   Address:  ${botResult.newOrder.deliveryAddress}`);
+                  console.log(`   Items:    ${(botResult.newOrder.items || []).map(it => `${it.quantity}x ${it.name} (₹${it.price || 0})`).join(', ')}`);
+                  console.log(`   Total:    ₹${botResult.newOrder.totalAmount}\n`);
+                  try {
                     // Mirror into Supabase so the shopkeeper's app sees it too.
                     const mirror = await mirrorOrder(botResult.newOrder);
                     if (mirror.ok) console.log(`   Mirrored to Supabase (shop ${botResult.newOrder.userId}).`);
                     else if (!mirror.skipped) console.warn(`   ⚠️ Supabase mirror failed: ${mirror.error}`);
+                  } catch (mirrorErr) {
+                    console.error('[Dukan Bot] Order mirror failed:', mirrorErr?.message || mirrorErr);
+                  }
+                  try {
                     // Trigger real high-priority FCM push alert to the shopkeeper's phone(s).
-                    void sendNewOrderPush(botResult.newOrder).then((pushRes) => {
-                      if (pushRes.sent > 0) {
-                        console.log(`   📲 FCM Push sent to ${pushRes.sent} device(s) for Order #${botResult.newOrder.id}`);
-                      }
-                    });
+                    void sendNewOrderPush(botResult.newOrder)
+                      .then((pushRes) => {
+                        if (pushRes.sent > 0) {
+                          console.log(`   📲 FCM Push sent to ${pushRes.sent} device(s) for Order #${botResult.newOrder.id}`);
+                        }
+                      })
+                      .catch((pushErr) => console.error('[Dukan Bot] New-order push failed:', pushErr?.message || pushErr));
+                  } catch (pushErr) {
+                    console.error('[Dukan Bot] New-order push failed:', pushErr?.message || pushErr);
+                  }
+                  try {
                     broadcastSSE({
                       type: 'dukan_new_order',
                       order: botResult.newOrder,
                     });
+                  } catch (sseErr) {
+                    console.error('[Dukan Bot] New-order SSE broadcast failed:', sseErr?.message || sseErr);
                   }
-                } catch (botErr) {
-                  console.error('[Dukan Bot Error]:', botErr);
                 }
               });
             }
@@ -752,9 +972,20 @@ async function initWhatsApp() {
     });
   } catch (err) {
     console.error('[Baileys] Error starting socket:', err);
-    connectionStatus = 'disconnected';
-    broadcastSSE({ type: 'status', status: connectionStatus, error: err.message });
-    setTimeout(() => initWhatsApp(), 5000);
+    if (generation === socketGeneration) {
+      if (sock === mySock) sock = null;
+      connectionStatus = 'disconnected';
+      broadcastSSE({ type: 'status', status: connectionStatus, error: err.message });
+      scheduleSocketReconnect(5000);
+    }
+  } finally {
+    socketInitInFlight = false;
+    if (socketReinitPending) {
+      socketReinitPending = false;
+      // A re-init was requested mid-flight: drop it if this init produced a
+      // socket (that init IS the request), otherwise re-queue immediately.
+      if (!sock && !reconnectTimer && !shuttingDown) scheduleSocketReconnect(0);
+    }
   }
 }
 
@@ -797,10 +1028,17 @@ const checkDailyAiQuota = createDailyAiQuotaLimiter({
   isVerifiedAccount: (userId) => verifyOwnerHasBusinessProfile(userId),
 });
 
-function createSseRedactionStream() {
+// How long a streamed AI response may go quiet before the proxy aborts the
+// upstream and ends the client response (L18). The 3A per-candidate deadline
+// is cleared once headers arrive; without an idle bound a trickling or
+// stalled upstream body could hold the client (and the quota slot) forever.
+export const AI_SSE_IDLE_TIMEOUT_MS = 30_000;
+
+function createSseRedactionStream(onChunk = null) {
   let buf = '';
   return new Transform({
     transform(chunk, _enc, cb) {
+      if (typeof onChunk === 'function') { try { onChunk(); } catch {} }
       buf += chunk.toString('utf8');
       const lines = buf.split('\n');
       buf = lines.pop() || '';
@@ -835,15 +1073,22 @@ app.post('/api/ai/chat/completions', async (req, res) => {
     return res.status(503).json({ error: 'ai_not_configured' });
   }
   const sessionId = req.auth?.userId ? `pos-${req.auth.userId}` : 'dukaan-pos-proxy';
+  // Client disconnect aborts whichever upstream attempt is in flight,
+  // including a streaming response body (H-B6).
+  const clientCtrl = new AbortController();
+  const onClientClose = () => { try { clientCtrl.abort(); } catch {} };
+  res.once('close', onClientClose);
   const candidates = buildAiCandidateRequests({
     body: sanitized.body,
     env: process.env,
     referer: `${req.protocol}://${req.get('host')}`,
     title: 'Dukaan.AI',
     sessionId,
+    signal: clientCtrl.signal,
   });
 
   if (candidates.length === 0) {
+    res.off('close', onClientClose);
     return res.status(503).json({ error: 'ai_not_configured' });
   }
 
@@ -852,8 +1097,18 @@ app.post('/api/ai/chat/completions', async (req, res) => {
   let lastContentType = 'application/json';
 
   for (const candidate of candidates) {
+    if (clientCtrl.signal.aborted) break;
+    // Per-candidate deadline (AbortController+timer, restRequest pattern),
+    // linked to the client-disconnect signal above.
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new Error('AI upstream timeout')), AI_UPSTREAM_TIMEOUT_MS);
+    timer.unref?.();
+    const onClientAbort = () => { try { ctrl.abort(clientCtrl.signal.reason); } catch {} };
+    if (clientCtrl.signal.aborted) onClientAbort();
+    else clientCtrl.signal.addEventListener('abort', onClientAbort, { once: true });
+    let streamingHandedOff = false;
     try {
-      const upstream = await fetch(candidate.url, candidate.init);
+      const upstream = await fetch(candidate.url, { ...candidate.init, signal: ctrl.signal });
       const contentType = upstream.headers.get('content-type') || 'application/json';
 
       if (sanitized.body.stream && upstream.ok && upstream.body) {
@@ -861,7 +1116,61 @@ app.post('/api/ai/chat/completions', async (req, res) => {
         res.setHeader('Content-Type', contentType);
         res.setHeader('Cache-Control', 'no-cache');
         res.setHeader('X-Accel-Buffering', 'no');
-        Readable.fromWeb(upstream.body).pipe(createSseRedactionStream()).pipe(res);
+        // Headers arrived inside the deadline; the body is now bounded by
+        // the client-disconnect abort, the idle timer armed below (L18),
+        // and the stream error handlers.
+        clearTimeout(timer);
+        const upstreamStream = Readable.fromWeb(upstream.body);
+        // Idle bound on the body stream (L18): reset on every upstream chunk
+        // (via the redaction transform); on expiry abort the upstream fetch
+        // and end the client response. The 3A error handlers below are
+        // preserved — a destroy may surface through them, which is fine.
+        let idleTimer = null;
+        let redactionStream;
+        const armIdleTimer = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) stream idle for ${AI_SSE_IDLE_TIMEOUT_MS}ms; aborting upstream`);
+            try { ctrl.abort(new Error('AI upstream stream idle timeout')); } catch {}
+            try { upstreamStream.destroy(); } catch {}
+            try { redactionStream?.destroy(); } catch {}
+            if (!res.writableEnded && !res.destroyed) { try { res.end(); } catch {} }
+          }, AI_SSE_IDLE_TIMEOUT_MS);
+          idleTimer.unref?.();
+        };
+        redactionStream = createSseRedactionStream(armIdleTimer);
+        let streamCleaned = false;
+        const cleanupStream = () => {
+          if (streamCleaned) return;
+          streamCleaned = true;
+          clearTimeout(timer);
+          if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+          clientCtrl.signal.removeEventListener?.('abort', onClientAbort);
+          res.off('error', onStreamError);
+        };
+        const onStreamError = (streamErr) => {
+          console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) stream error:`, streamErr?.message || streamErr);
+          cleanupStream();
+          try { upstreamStream.destroy(); } catch {}
+          try { redactionStream.destroy(); } catch {}
+          if (!res.writableEnded && !res.destroyed) { try { res.end(); } catch {} }
+        };
+        upstreamStream.on('error', onStreamError);
+        redactionStream.on('error', onStreamError);
+        res.on('error', onStreamError);
+        const onResClose = () => {
+          cleanupStream();
+          try { ctrl.abort(); } catch {}
+          try { upstreamStream.destroy(); } catch {}
+        };
+        res.once('close', onResClose);
+        res.once('finish', () => {
+          cleanupStream();
+          res.off('close', onResClose);
+        });
+        armIdleTimer();
+        upstreamStream.pipe(redactionStream).pipe(res);
+        streamingHandedOff = true;
         return;
       }
 
@@ -896,9 +1205,16 @@ app.post('/api/ai/chat/completions', async (req, res) => {
       lastContentType = contentType;
     } catch (err) {
       console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) failed:`, err?.message || err);
+      if (clientCtrl.signal.aborted) break;
+    } finally {
+      if (!streamingHandedOff) {
+        clearTimeout(timer);
+        clientCtrl.signal.removeEventListener?.('abort', onClientAbort);
+      }
     }
   }
 
+  res.off('close', onClientClose);
   if (!res.headersSent) {
     res.status(lastStatus);
     if (lastText) {
@@ -931,6 +1247,8 @@ registerWhatsappOpsRoutes(app, {
   formatJid,
   broadcastSSE,
   evictAuthToken: apiAuth.evict,
+  scheduleReconnect: scheduleSocketReconnect,
+  endSocket: endCurrentSocket,
 });
 
 registerDukanOrderRoutes(app, {
@@ -938,6 +1256,24 @@ registerDukanOrderRoutes(app, {
   broadcastSSE,
   mirrorOrderQuietly,
 });
+
+// Max simultaneous SSE connections per user (L3). Browsers/tabs reconnect;
+// without a cap a buggy client (or a leaked tab farm) accumulates unbounded
+// sockets + heartbeat intervals. Over the cap the OLDEST connection for
+// that user is dropped (it reconnects and re-inits) rather than refusing
+// the newest tab outright.
+export const MAX_SSE_CLIENTS_PER_USER = 5;
+
+function dropOldestSseClientFor(userKey) {
+  for (const candidate of sseClients) {
+    if (String(candidate.userId || 'anon') !== userKey) continue;
+    sseClients.delete(candidate);
+    if (candidate.heartbeat) { try { clearInterval(candidate.heartbeat); } catch {} }
+    try { candidate.res?.end?.(); } catch {}
+    return true;
+  }
+  return false;
+}
 
 // Server-Sent Events (SSE) for Real-Time Updates
 app.get('/events', apiAuth.run, (req, res) => {
@@ -950,7 +1286,16 @@ app.get('/events', apiAuth.run, (req, res) => {
     res,
     userId: req.auth?.userId || null,
     isOperator: Boolean(req.auth?.isOperator),
+    heartbeat: null,
   };
+  const clientKey = String(client.userId || 'anon');
+  let sameUserCount = 0;
+  for (const other of sseClients) {
+    if (String(other.userId || 'anon') === clientKey) sameUserCount += 1;
+  }
+  while (sameUserCount >= MAX_SSE_CLIENTS_PER_USER && dropOldestSseClientFor(clientKey)) {
+    sameUserCount -= 1;
+  }
   sseClients.add(client);
 
   // Only operators receive the linked WhatsApp user details, QR code, and webhook config.
@@ -965,14 +1310,20 @@ app.get('/events', apiAuth.run, (req, res) => {
     })}\n\n`
   );
 
-  // Heartbeat ping every 25s
+  // Heartbeat ping every 25s. A failed write means the socket is gone:
+  // clear the interval (stored on the client so the L3 cap-drop can clear
+  // it too), drop the client, and end the response.
   const heartbeat = setInterval(() => {
     try {
       res.write(': ping\n\n');
     } catch (e) {
       clearInterval(heartbeat);
+      if (client.heartbeat === heartbeat) client.heartbeat = null;
+      sseClients.delete(client);
+      try { res.end(); } catch {}
     }
   }, 25000);
+  client.heartbeat = heartbeat;
 
   req.on('close', () => {
     clearInterval(heartbeat);
@@ -984,7 +1335,7 @@ app.get('/events', apiAuth.run, (req, res) => {
 installPosRoutes(app, DIST_DIR);
 
 // Start Server & WhatsApp Socket
-app.listen(PORT, () => {
+httpServer = app.listen(PORT, () => {
   console.log(`\n======================================================`);
   console.log(`🚀 WhatsApp Baileys + n8n Bridge running!`);
   console.log(`📱 POS app:       http://localhost:${PORT}`);
@@ -1011,7 +1362,7 @@ app.listen(PORT, () => {
     });
     let bridgeBusy = false;
     const pollBridge = async () => {
-      if (bridgeBusy || connectionStatus !== 'connected' || !sock) return;
+      if (shuttingDown || bridgeBusy || connectionStatus !== 'connected' || !sock) return;
       bridgeBusy = true;
       try {
         const rows = await fetchRecentOrdersForBridge(80);
@@ -1028,6 +1379,63 @@ app.listen(PORT, () => {
       }
     };
     setTimeout(() => void pollBridge(), 3000);
-    setInterval(() => void pollBridge(), 5000);
+    bridgeInterval = setInterval(() => void pollBridge(), 5000);
   }
 });
+
+// Graceful shutdown on SIGTERM/SIGINT: flush the stores (the chat/message
+// store's flush forces its debounced write), stop the status bridge, end
+// the Baileys socket, close HTTP (ending SSE clients first so close() can
+// complete), then exit. Idempotent — a second signal is ignored — and a
+// forced exit after 3s guarantees the process goes away even if a socket
+// or timer refuses to drain.
+async function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  cancelScheduledReconnect();
+  socketGeneration += 1;
+  console.log(`\n[Shutdown] ${signal} received — flushing stores and closing...`);
+  const forceExit = setTimeout(() => {
+    console.warn('[Shutdown] Graceful close timed out; forcing exit.');
+    process.exit(0);
+  }, 3000);
+
+  for (const flushStore of [store, dukanOrders, dukanCatalog]) {
+    try {
+      flushStore.flush?.();
+    } catch (err) {
+      console.warn('[Shutdown] Store flush failed:', err?.message || err);
+    }
+  }
+
+  if (bridgeInterval) {
+    clearInterval(bridgeInterval);
+    bridgeInterval = null;
+  }
+
+  try {
+    const closingSock = sock;
+    sock = null;
+    closingSock?.end?.();
+  } catch {}
+
+  for (const client of [...sseClients]) {
+    try { client.res.end(); } catch {}
+  }
+  sseClients.clear();
+
+  if (!httpServer) {
+    clearTimeout(forceExit);
+    process.exit(0);
+    return;
+  }
+  httpServer.close(() => {
+    clearTimeout(forceExit);
+    process.exit(0);
+  });
+  try {
+    httpServer.closeIdleConnections?.();
+  } catch {}
+}
+process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => void gracefulShutdown('SIGINT'));

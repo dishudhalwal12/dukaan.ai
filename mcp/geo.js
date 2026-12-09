@@ -14,11 +14,20 @@ const CACHE_MAX = 500;
 
 const defaultCache = new Map();
 let lastNominatimAt = 0;
+// Serializes the throttle: two concurrent callers must not both read
+// `lastNominatimAt`, sleep the same gap, and fire together (the usage policy
+// Nominatim asks for is a maximum request rate, not an average).
+let nominatimChain = Promise.resolve();
 
-async function throttleNominatim(minIntervalMs) {
-  const wait = Math.max(0, lastNominatimAt + minIntervalMs - Date.now());
-  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-  lastNominatimAt = Date.now();
+function throttleNominatim(minIntervalMs) {
+  const run = async () => {
+    const wait = Math.max(0, lastNominatimAt + minIntervalMs - Date.now());
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    lastNominatimAt = Date.now();
+  };
+  const task = nominatimChain.then(run, run);
+  nominatimChain = task.catch(() => {});
+  return task;
 }
 
 const clean = (value) => String(value ?? '').trim();
@@ -58,13 +67,16 @@ export function mapsUrl(lat, lng) {
 /** Maps Nominatim's place classification to our four-level accuracy model. */
 export function matchTypeFromNominatim(result = {}) {
   const kind = String(result.addresstype || result.type || '').toLowerCase();
-  if (['house', 'building', 'apartments', 'residential', 'house_number'].includes(kind)) {
+  if (['house', 'building', 'apartments', 'house_number'].includes(kind)) {
     return { matchType: 'house', accuracyM: 25 };
   }
   if (['road', 'street', 'footway', 'pedestrian', 'path', 'lane'].includes(kind)) {
     return { matchType: 'street', accuracyM: 100 };
   }
-  if (['suburb', 'neighbourhood', 'quarter', 'city_district', 'postcode', 'postal_code'].includes(kind)) {
+  // 'residential' is Nominatim's class for a built-up AREA (a housing block, a
+  // colony), not a single house: labelling it 'house' claimed a verified
+  // rooftop the geocoder never resolved.
+  if (['suburb', 'neighbourhood', 'quarter', 'city_district', 'postcode', 'postal_code', 'residential'].includes(kind)) {
     return { matchType: 'area', accuracyM: 500 };
   }
   if (['city', 'town', 'village', 'municipality', 'administrative'].includes(kind)) {
@@ -83,6 +95,12 @@ export function matchTypeFromGoogle(locationType) {
     case 'GEOMETRIC_CENTER':
       return { matchType: 'area', accuracyM: 400 };
     case 'APPROXIMATE':
+      // Google is saying "somewhere around here", which can still place the
+      // pin on the right street but not a plot. 'city' (the old mapping) made
+      // needsExactAddress() refuse every such address outright, including the
+      // house line the customer actually typed; 'street' + caveat is honest
+      // about both halves, and the caveat is what keeps it unverified.
+      return { matchType: 'street', accuracyM: 1500, caveat: 'approximate' };
     default:
       return { matchType: 'city', accuracyM: 3000 };
   }
@@ -238,6 +256,10 @@ export async function geocodeAddress(fields, options = {}) {
     needsExactAddress: needsExactAddress(result.matchType),
     mapsUrl: mapsUrl(result.lat, result.lng),
   };
-  writeCache(cache, key, value, now());
+  // Cache under the provider that actually answered. When Google fails and
+  // Nominatim supplies the fallback result, the value is a Nominatim answer;
+  // filing it under the Google key would serve Nominatim data to the next
+  // Google call (and re-serve the stale fallback after the key is fixed).
+  writeCache(cache, `${result.provider}:${query.toLowerCase()}`, value, now());
   return value;
 }

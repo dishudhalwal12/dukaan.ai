@@ -9,13 +9,46 @@
  * URLs at them. One command, no build step inside the app bundle.
  *
  *   node scripts/build-static-pages.mjs
+ *
+ * Pages are still written to public/ (tracked source that Vite copies into
+ * dist/); moving generation into dist/ is deferred — see the build-static
+ * notes in the fix report. The support contacts are read from the root .env
+ * when the variables are not already in process.env.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const out = resolve(root, 'public');
+
+// This script runs BEFORE Vite in `npm run build`, so Vite's own .env
+// loading never reaches it: without this, VITE_SUPPORT_EMAIL /
+// VITE_SUPPORT_WHATSAPP from the root .env silently never reach the static
+// support page. Parse the root .env for just those two keys, and only fill
+// values that are missing from process.env (an exported shell variable or
+// Vercel's build env always wins, matching dotenv precedence). Runs at
+// import time because supportHtml() is evaluated for the pages below;
+// importing this module in a test therefore also sees the local contacts,
+// which is the same behaviour the already-exported supportHtml() had
+// whenever the variables were set by the caller.
+function loadSupportContactsFromRootEnv() {
+  const envPath = resolve(root, '.env');
+  if (!existsSync(envPath)) return;
+  for (const line of readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+    const m = /^\s*(VITE_SUPPORT_EMAIL|VITE_SUPPORT_WHATSAPP)\s*=\s*(.*)$/.exec(line);
+    if (!m || process.env[m[1]] !== undefined) continue;
+    let value = m[2].trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    process.env[m[1]] = value;
+  }
+}
+loadSupportContactsFromRootEnv();
 
 const shell = ({ title, description, heading, intro, updated, body }) => `<!doctype html>
 <html lang="en">

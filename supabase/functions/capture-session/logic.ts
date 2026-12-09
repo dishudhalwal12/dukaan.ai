@@ -109,7 +109,39 @@ export function pickSessionColumns(payload: unknown): Record<string, unknown> {
     const value = source[column];
     if (value !== undefined) picked[column] = value;
   }
+
+  // An out-of-range or half-written coordinate pair is dropped, not stored:
+  // lat 999 would poison every "shops near the store" derivation downstream,
+  // and a lat with no lng reads as a real position in half-written readers.
+  // Dropping (not failing the write) matches the rest of the collector: a bad
+  // optional signal must not cost the session row.
+  if (('geo_lat' in picked || 'geo_lng' in picked) && !isValidCoordinatePair(picked.geo_lat, picked.geo_lng)) {
+    delete picked.geo_lat;
+    delete picked.geo_lng;
+  }
   return picked;
+}
+
+/**
+ * Per-user sliding-window limiter for this endpoint (Batch 4, audit M8):
+ * capture-session previously had NO throttle, so one compromised token could
+ * flood device_sessions (and the ip-api lookup) at full speed. The map is
+ * capped with oldest-first eviction, same pattern as mcp/limits.js. Returns
+ * true when the user is over the limit.
+ */
+export function createUserWindowLimiter(
+  { maxPerWindow = 30, windowMs = 60_000, maxKeys = 5000 }: { maxPerWindow?: number; windowMs?: number; maxKeys?: number } = {},
+  nowFn: () => number = () => Date.now(),
+): (userId: string) => boolean {
+  const hits = new Map<string, number[]>();
+  return (userId: string): boolean => {
+    const now = nowFn();
+    const recent = (hits.get(userId) ?? []).filter((at) => now - at < windowMs);
+    recent.push(now);
+    hits.set(userId, recent);
+    while (hits.size > maxKeys) hits.delete(hits.keys().next().value!);
+    return recent.length > maxPerWindow;
+  };
 }
 
 function isIpv4(value: string): boolean {

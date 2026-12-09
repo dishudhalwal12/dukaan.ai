@@ -10,7 +10,12 @@
  *      definition, so a key named VITE_*_API_KEY is a leak waiting to happen;
  *   2. no server-only value from `.env` appears anywhere under dist/;
  *   3. no key-shaped string and no hardcoded loopback backend appears in dist/
- *      or in any tracked file.
+ *      or in any tracked file;
+ *   4. no JWT whose `role` claim is present and not `anon` (e.g. a service_role
+ *      key) appears in dist/ or a tracked file, and a JWT pinned in
+ *      vercel.json build.env must prove `role: anon` — a role-less or
+ *      undecodable JWT there is rejected because it cannot prove it is the
+ *      public key. New-format `sb_publishable_` keys are not JWTs and pass.
  *
  * Nothing here ever prints a secret value — only the variable name and the file
  * it was found in.
@@ -60,6 +65,35 @@ const TRACKED_SHAPES = FORBIDDEN_SHAPES.filter((s) => s.label !== 'hardcoded loo
 
 const findings = [];
 const add = (check, detail) => findings.push({ check, detail });
+
+// ── JWT role inspection (never prints the token, only its role claim) ───────
+const JWT_RE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+
+function decodeJwtPayload(token) {
+  const parts = String(token).split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    return payload && typeof payload === 'object' ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+// General rule: a decodable JWT carrying a role other than `anon` is a leaked
+// credential shape (service_role, authenticated user tokens, ...). A JWT with
+// no role claim cannot be a Supabase service key, so it passes here; the
+// vercel.json build.env pin below is stricter and rejects it there.
+function scanJwtInText(text, fileLabel) {
+  for (const match of text.matchAll(JWT_RE)) {
+    const payload = decodeJwtPayload(match[0]);
+    if (!payload || payload.role === undefined || payload.role === null) continue;
+    const role = String(payload.role);
+    if (role !== 'anon') {
+      add('non-anon JWT', `role=${role} → ${fileLabel}`);
+    }
+  }
+}
 
 function parseEnv(text) {
   const out = new Map();
@@ -132,7 +166,7 @@ if (!existsSync(envFile)) {
   }
 }
 
-// ── 3: forbidden shapes in dist/ and in tracked files ────────────────────────
+// ── 3: forbidden shapes + JWT roles in dist/ and in tracked files ───────────
 {
   const distFiles = walk(distDir);
   for (const file of distFiles) {
@@ -140,22 +174,62 @@ if (!existsSync(envFile)) {
     for (const { label, re } of FORBIDDEN_SHAPES) {
       if (re.test(text)) add('forbidden shape in dist/', `${label} → ${relative(root, file)}`);
     }
+    scanJwtInText(text, relative(root, file));
   }
 
   let tracked = [];
   try {
-    tracked = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' })
+    tracked = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
       .split('\n')
       .filter(Boolean)
       .map((f) => join(root, f));
   } catch {
-    // not a git checkout (e.g. a tarball) — the dist scan still ran
+    tracked = [];
+  }
+  if (tracked.length === 0) {
+    // No .git (Docker build context excludes it, a tarball export, ...). The
+    // tracked scan must not silently no-op there — postbuild runs in Docker,
+    // which is exactly where a pinned service_role JWT would otherwise pass.
+    // Fall back to the critical config files that can pin a public key.
+    tracked = ['vercel.json', 'package.json', 'Dockerfile', 'docker-compose.yml']
+      .map((f) => join(root, f))
+      .filter((f) => existsSync(f));
+    if (!quiet) {
+      console.log('(no git tracked-file list — scanning critical config files: vercel.json, package.json, Dockerfile, docker-compose.yml)');
+    }
   }
 
   for (const file of tracked) {
     const text = readText(file);
     for (const { label, re } of TRACKED_SHAPES) {
       if (re.test(text)) add('forbidden shape in a tracked file', `${label} → ${relative(root, file)}`);
+    }
+    scanJwtInText(text, relative(root, file));
+  }
+
+  // Stricter pin check: a JWT in vercel.json build.env ships to every browser
+  // by design, so it must prove role=anon. Role-present non-anon values are
+  // already reported by scanJwtInText above; this adds the role-less and
+  // undecodable cases. `sb_publishable_` values are not JWTs and are allowed.
+  const vercelPath = join(root, 'vercel.json');
+  if (existsSync(vercelPath)) {
+    try {
+      const vercel = JSON.parse(readText(vercelPath));
+      const buildEnv = vercel.build?.env || {};
+      for (const [name, value] of Object.entries(buildEnv)) {
+        const text = String(value || '');
+        if (!/^\s*eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\s*$/.test(text)) continue;
+        const payload = decodeJwtPayload(text.trim());
+        if (!payload || String(payload.role ?? '') !== 'anon') {
+          if (payload && payload.role !== undefined && payload.role !== null && String(payload.role) !== 'anon') {
+            continue; // already reported by the general scan above
+          }
+          add('non-anon JWT in vercel.json build.env', `${name} → vercel.json (role is not anon)`);
+        }
+      }
+    } catch {
+      // Malformed vercel.json is Vercel's/build's problem to report; the
+      // shape/JWT text scans above already covered its raw content.
     }
   }
 }

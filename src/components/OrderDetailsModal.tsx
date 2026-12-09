@@ -6,6 +6,8 @@ import { isTauri, openExternalUrl } from '../utils/nativeBridge.ts';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
 import { useSwipeToAccept } from '../hooks/useSwipeToAccept.ts';
 import { useAndroidBackClose } from '../utils/mobileViewport.ts';
+import { isNewOrder } from '../utils/orderStatus.ts';
+import { isPlausibleWhatsAppNumber, toWhatsAppDigits } from '../utils/phone.ts';
 import UpiQrCodeModal from './UpiQrCodeModal.tsx';
 
 interface OrderDetailsModalProps {
@@ -13,9 +15,12 @@ interface OrderDetailsModalProps {
   onClose: () => void;
   order: Order;
   onUpdateStatus: (orderId: string, status: OrderStatus) => void;
+  /** The shop's own UPI ID for the payment QR; falls back to the device-stored value in the QR modal. */
+  shopUpiId?: string | null;
+  shopUpiPayeeName?: string | null;
 }
 
-const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, order, onUpdateStatus }) => {
+const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, order, onUpdateStatus, shopUpiId, shopUpiPayeeName }) => {
   const [timeLeft, setTimeLeft] = useState(600); 
   const [showQrModal, setShowQrModal] = useState(false);
   useAndroidBackClose(isOpen && !showQrModal, onClose);
@@ -26,6 +31,14 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
   useEffect(() => {
     onUpdateStatusRef.current = onUpdateStatus;
   }, [onUpdateStatus]);
+
+  // The live order as last rendered. The auto-reject timer re-checks this
+  // at fire time: the order may have been accepted (here or remotely)
+  // after the interval was armed, and a stale NEW must never reject it.
+  const orderRef = useRef(order);
+  useEffect(() => {
+    orderRef.current = order;
+  }, [order]);
 
   const { sliderRef, handleRef, handleSwipeStart } = useSwipeToAccept({
     enabled: Boolean(isOpen && order.status === OrderStatus.NEW),
@@ -58,7 +71,9 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
         setTimeLeft(prev => {
           if (prev <= 1) {
             clearInterval(timerIntervalRef.current!);
-            onUpdateStatusRef.current(order.id, OrderStatus.REJECTED);
+            if (isNewOrder(orderRef.current?.status)) {
+              onUpdateStatusRef.current(orderRef.current.id, OrderStatus.REJECTED);
+            }
             return 0;
           }
           return prev - 1;
@@ -80,11 +95,11 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
 
   if (!isOpen) return null;
 
-  const getWhatsAppUrl = () => {
-      const number = (order.customer?.whatsappNumber ?? '').replace(/[^0-9]/g, '');
-      if (!number) return 'https://wa.me/'; // no number, link won't open
-      return `https://wa.me/${number}`;
-  };
+  // Walk-in/imported orders carry no real number ('') and short junk is not
+  // diallable either: the chat action is hidden rather than linking a stranger.
+  const customerWhatsappDigits = toWhatsAppDigits(order.customer?.whatsappNumber);
+  const hasCustomerWhatsapp = isPlausibleWhatsAppNumber(customerWhatsappDigits);
+  const getWhatsAppUrl = () => `https://wa.me/${customerWhatsappDigits}`;
 
   const getMapsUrl = () => {
     if (order.customer?.mapsUrl) return order.customer.mapsUrl;
@@ -214,19 +229,21 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
                           <p className="text-sm text-neutral-300 mt-1">{order.customer?.address ?? '—'}</p>
                         )}
 
-                        <div className="mt-3">
-                          <a href={getWhatsAppUrl()} target="_blank" rel="noopener noreferrer" onClick={(e) => { if (isTauri()) { e.preventDefault(); void openExternalUrl(getWhatsAppUrl()); } }} className="inline-flex items-center gap-2 bg-[#25D366] text-white text-sm font-bold py-1.5 px-3 rounded-full hover:bg-opacity-90">
-                              <WhatsAppIcon className="w-4 h-4" />
-                              Chat on WhatsApp
-                          </a>
-                        </div>
+                        {hasCustomerWhatsapp && (
+                          <div className="mt-3">
+                            <a href={getWhatsAppUrl()} target="_blank" rel="noopener noreferrer" onClick={(e) => { if (isTauri()) { e.preventDefault(); void openExternalUrl(getWhatsAppUrl()); } }} className="inline-flex items-center gap-2 bg-[#25D366] text-white text-sm font-bold py-1.5 px-3 rounded-full hover:bg-opacity-90">
+                                <WhatsAppIcon className="w-4 h-4" />
+                                Chat on WhatsApp
+                            </a>
+                          </div>
+                        )}
                     </div>
 
                     {/* Items List */}
                     <div>
                         <p className="text-sm font-medium text-neutral-400 px-1 mb-2">Items</p>
                         <div className="space-y-2">
-                            {order.items.map((item, index) => (
+                            {(Array.isArray(order.items) ? order.items : []).map((item, index) => (
                                 <div key={index} className="flex justify-between items-center bg-[#2D2D2D] p-2.5 rounded-lg">
                                     <div>
                                         <p className="font-semibold text-white">{item.name}</p>
@@ -260,6 +277,8 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
         onClose={() => setShowQrModal(false)}
         onDone={handlePaymentDone}
         order={order}
+        shopUpiId={shopUpiId}
+        shopUpiPayeeName={shopUpiPayeeName}
       />
     </>
   );

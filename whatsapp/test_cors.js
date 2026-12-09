@@ -73,6 +73,36 @@ assert.strictEqual(opts.credentials, undefined,
   'no cookie credentials are used, so credential support stays off');
 ok('credentials are not enabled: the app authenticates with a Bearer token, not cookies');
 
+assert.ok(opts.methods.includes('PATCH'), 'PATCH must be an allowed method (order/catalog partial updates)');
+assert.ok(opts.methods.includes('POST') && opts.methods.includes('PUT') && opts.methods.includes('DELETE'));
+ok('PATCH is in the allowed methods alongside GET/POST/PUT/DELETE');
+
+// ── any-port localhost is dev-only ───────────────────────────────────────────
+{
+  const prevNodeEnv = process.env.NODE_ENV;
+  const decideWith = (options, origin) => {
+    let result;
+    corsOptionsFor(options).origin(origin, (err, allow) => { result = { err, allow }; });
+    return result;
+  };
+  try {
+    process.env.NODE_ENV = 'production';
+    assert.deepStrictEqual(decideWith({ allowedOrigins: PROD }, 'http://localhost:3000'), { err: null, allow: false },
+      'in production an arbitrary localhost port must NOT pass CORS');
+    assert.deepStrictEqual(decideWith({ allowedOrigins: PROD }, 'https://dukaan-ai-beta.vercel.app'), { err: null, allow: true },
+      'production allowlist origins still pass');
+    assert.deepStrictEqual(decideWith({ allowedOrigins: PROD, allowLocalhost: true }, 'http://localhost:3000'), { err: null, allow: true },
+      'an explicit allowLocalhost:true still overrides (deliberate opt-in)');
+
+    process.env.NODE_ENV = 'test';
+    assert.deepStrictEqual(decideWith({ allowedOrigins: PROD }, 'http://127.0.0.1:5173'), { err: null, allow: true },
+      'outside production the Vite dev server on an arbitrary port still works');
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prevNodeEnv;
+  }
+  ok('any-port localhost CORS is development-only; production requires the explicit allowlist');
+}
+
 console.log('\n========================================');
 console.log(`🎉 ALL ${n} CORS POLICY TESTS PASSED 🎉`);
 console.log('========================================');

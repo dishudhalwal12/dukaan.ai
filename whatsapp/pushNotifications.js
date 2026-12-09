@@ -8,14 +8,36 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 
 let cachedMessaging = undefined;
+// After a real initialization failure (file present but unusable) don't
+// re-attempt and re-warn on every order: back off briefly, then allow the
+// next push to retry. A merely *missing* file gets no backoff at all.
+let firebaseRetryAfterMs = 0;
+let firebaseWarnedMissing = false;
+
+function firebaseServiceAccountPath(env = process.env) {
+  const saRaw = (env.FIREBASE_SERVICE_ACCOUNT_PATH || './.secrets/firebase-admin.json').trim();
+  return path.isAbsolute(saRaw) ? saRaw : path.resolve(ROOT_DIR, saRaw);
+}
 
 async function getFirebaseMessaging() {
-  if (cachedMessaging !== undefined) return cachedMessaging;
+  // Success is cached forever, as before.
+  if (cachedMessaging) return cachedMessaging;
+  const saPath = firebaseServiceAccountPath();
+  if (cachedMessaging === null) {
+    // A previous attempt failed/was missing (L7): it used to poison the
+    // cache for the life of the process, so installing the service-account
+    // file after boot never enabled push. Re-check existence cheaply on
+    // every call and retry init when the file has appeared.
+    if (!fs.existsSync(saPath)) return null;
+    if (Date.now() < firebaseRetryAfterMs) return null;
+  }
   try {
-    const saRaw = (process.env.FIREBASE_SERVICE_ACCOUNT_PATH || './.secrets/firebase-admin.json').trim();
-    const saPath = path.isAbsolute(saRaw) ? saRaw : path.resolve(ROOT_DIR, saRaw);
     if (!fs.existsSync(saPath)) {
       cachedMessaging = null;
+      if (!firebaseWarnedMissing) {
+        firebaseWarnedMissing = true;
+        console.warn(`[Push] Firebase service account not found at ${saPath}; push disabled until it appears.`);
+      }
       return null;
     }
     const serviceAccount = JSON.parse(fs.readFileSync(saPath, 'utf8'));
@@ -25,10 +47,12 @@ async function getFirebaseMessaging() {
     ]);
     const app = getApps().length > 0 ? getApps()[0] : initializeApp({ credential: cert(serviceAccount) });
     cachedMessaging = getMessaging(app);
+    firebaseRetryAfterMs = 0;
     return cachedMessaging;
   } catch (err) {
     console.warn('[Push] Firebase Admin initialization skipped:', err?.message || err);
     cachedMessaging = null;
+    firebaseRetryAfterMs = Date.now() + 60_000;
     return null;
   }
 }

@@ -251,6 +251,20 @@ export const MESSAGE_TEMPLATES = {
     `I am sorry, order #{id} could not be taken. 😔\n\nReason: {reason}.\n\nNo payment was taken. Send /hey if you want to retry.`,
     `That order was declined, #{id}. 😔\n\nReason: {reason}.\n\nNothing was charged. Happy to try again whenever you are ready.`,
   ],
+
+  // --- Order cancelled ---------------------------------------------------------
+  cancelled: [
+    `Order #{id} has been cancelled. 😔\n\nNothing will be dispatched and no payment is due. Message us whenever you would like to order again.`,
+    `Sorry, order #{id} was cancelled.\n\nNo payment is due and nothing is being sent out. Send /hey if you would like to start a fresh order.`,
+    `Order #{id} is cancelled now.\n\nNothing was charged. You are welcome to try again whenever it suits you.`,
+    `That order, #{id}, has been cancelled.\n\nPlease do not worry about payment, as nothing will be delivered for it.`,
+    `We have cancelled order #{id}. 😔\n\nNo amount is payable for this order. Message us again if you would like to place a new one.`,
+    `Order #{id} was cancelled, so we will not be sending it out.\n\nNothing has been charged. Send /hey whenever you are ready to order again.`,
+    `Cancelled, order #{id}.\n\nNothing is due from you for this order. Happy to help again whenever you need.`,
+    `Your order #{id} has been called off.\n\nNo payment needs to be made. Message us if you would like to try a fresh order.`,
+    `Order #{id} will not be going ahead.\n\nIt has been cancelled and no charge applies. You can place a new order anytime.`,
+    `Unfortunately order #{id} has been cancelled.\n\nNothing will be delivered and nothing is payable. Send /hey to start again when you like.`,
+  ],
 };
 
 /** Family names, for tests and tooling. */
@@ -345,3 +359,6 @@ export const deliveredMessage = (order) =>
 
 export const rejectedMessage = (order, reason) =>
   pickTemplate('rejected', { id: order.id, reason: reason || 'item temporarily unavailable' });
+
+export const cancelledMessage = (order) =>
+  pickTemplate('cancelled', { id: order.id });

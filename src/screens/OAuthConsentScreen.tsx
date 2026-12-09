@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createIsolatedSupabaseClient, isSupabaseConfigured } from '../supabase.ts';
 import { GoogleIcon } from '../components/Icons.tsx';
 import LocationModal from '../components/LocationModal.tsx';
@@ -222,7 +222,15 @@ const OAuthConsentScreen: React.FC = () => {
   const [locationNote, setLocationNote] = useState<string | null>(null);
   const [showPrivacy, setShowPrivacy] = useState(false);
 
+  // Generation token for `load`: every load (auth change, retry, account
+  // switch, unmount) invalidates the previous one, and each await point
+  // re-checks it — a slow load for the *previous* account must never paint
+  // its details/location over the current one.
+  const loadGenerationRef = useRef(0);
+
   const load = useCallback(async () => {
+    const generation = ++loadGenerationRef.current;
+    const isStale = () => generation !== loadGenerationRef.current;
     setChecking(true);
 
     if (!authorizationId) {
@@ -244,6 +252,8 @@ const OAuthConsentScreen: React.FC = () => {
 
     try {
       const { data: sessionData, error: sessionError } = await consentSupabase.auth.getSession();
+
+      if (isStale()) return;
 
       if (sessionError) {
         setError(sessionError.message);
@@ -274,6 +284,8 @@ const OAuthConsentScreen: React.FC = () => {
         consentSupabase.auth.oauth.getAuthorizationDetails(authorizationId),
       ]);
 
+      if (isStale()) return;
+
       if (saved) setLocation(saved);
 
       if (detailsError) {
@@ -291,12 +303,13 @@ const OAuthConsentScreen: React.FC = () => {
       setDetails(data);
       setNotice(null);
     } catch (caught: any) {
+      if (isStale()) return;
       // A thrown (not returned) Supabase/network error used to leave the page
       // on "Checking your session…" forever.
       setDetails(null);
       setError(caught?.message || 'Could not reach Dukaan sign-in. Check your connection and try again.');
     } finally {
-      setChecking(false);
+      if (!isStale()) setChecking(false);
     }
   }, [authorizationId]);
 
@@ -307,7 +320,10 @@ const OAuthConsentScreen: React.FC = () => {
     const { data } = consentSupabase.auth.onAuthStateChange(() => {
       void load();
     });
-    return () => data.subscription.unsubscribe();
+    return () => {
+      loadGenerationRef.current += 1;
+      data.subscription.unsubscribe();
+    };
   }, [load, reloadKey]);
 
   // Ask for the position once, after sign-in, when nothing is saved yet. The tab
@@ -473,6 +489,9 @@ const OAuthConsentScreen: React.FC = () => {
 
   const switchAccount = async () => {
     if (busy) return;
+    // Invalidate any in-flight load for the outgoing account before the
+    // sign-out await, so it cannot repaint this account's state afterwards.
+    loadGenerationRef.current += 1;
     setBusy('switch');
     try {
       await consentSupabase.auth.signOut();
