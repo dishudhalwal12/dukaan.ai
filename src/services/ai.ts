@@ -94,7 +94,10 @@ export async function* generateDynamicInsights(
       ? template.replace(/\{(\w+)\}/g, (match, name) => (name in options ? String(options[name]) : match))
       : template;
   },
+  options: { signal?: AbortSignal } = {},
 ): AsyncGenerator<Insight> {
+  const signal = options.signal;
+  if (signal?.aborted) return;
   if (!products || products.length === 0) {
     yield {
       icon: 'add_shopping_cart',
@@ -154,6 +157,7 @@ INSIGHT RULES:
     const responseStream = streamOpenRouter({
       contents: `INVENTORY\n${inventoryLines}\n\nWrite the five JSON objects now, starting with "{".`,
       config: { systemInstruction },
+      signal,
     });
 
     let buffer = '';
@@ -190,6 +194,9 @@ INSIGHT RULES:
     }
 
   } catch (error) {
+    // A superseded generation aborting is not an outage: end quietly rather
+    // than yielding an error card the caller has already moved past.
+    if (signal?.aborted) return;
     console.error("Error generating AI insights:", error);
     const detail = String((error as { message?: string })?.message || error || 'unknown error')
       .replace(/\s+/g, ' ')

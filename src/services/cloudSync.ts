@@ -474,7 +474,9 @@ export const syncOrdersToCloud = async (orders: Order[], explicitUserId?: string
 const orderFromCloudRow = (item: any): Order => ({
   id: item.external_id,
   customer: item.customer,
-  items: item.items,
+  // Cloud JSON can hold a non-array here (legacy/corrupt rows); every
+  // downstream `.items.map` assumes an array, so normalize at the boundary.
+  items: Array.isArray(item.items) ? item.items : [],
   total: Number(item.total),
   paymentMethod: item.payment_method,
   status: item.status,

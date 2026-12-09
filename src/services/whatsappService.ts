@@ -1,5 +1,5 @@
 import { Product } from '../types.ts';
-import { parseSseBuffer } from './apiClient.ts';
+import { parseSseBuffer, sseReconnectDelayMs } from './apiClient.ts';
 import { apiUrl, authHeaders } from './apiSession.ts';
 
 export interface WhatsAppStatus {
@@ -211,8 +211,10 @@ export const whatsappService = {
   },
 
   /**
-   * Subscribes to real-time events (SSE). Reconnects after 3 s if the stream
-   * drops, and returns a cleanup function.
+   * Subscribes to real-time events (SSE). Reconnects with exponential
+   * backoff (3 s base, capped at 30 s, plus jitter) if the stream drops —
+   * the attempt counter resets on a successful connect — and returns a
+   * cleanup function.
    *
    * This uses fetch + a stream reader rather than EventSource because the
    * request has to carry the Bearer token and the ngrok bypass header, and
@@ -222,9 +224,12 @@ export const whatsappService = {
     let disposed = false;
     let controller: AbortController | null = null;
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+    let reconnectAttempt = 0;
 
-    const scheduleReconnect = (delayMs: number) => {
+    const scheduleReconnect = () => {
       if (disposed) return;
+      const delayMs = sseReconnectDelayMs(reconnectAttempt);
+      reconnectAttempt += 1;
       reconnectTimeout = setTimeout(connect, delayMs);
     };
 
@@ -237,6 +242,8 @@ export const whatsappService = {
           signal: controller.signal,
         });
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+        // A successful connect re-arms the backoff from the base delay.
+        reconnectAttempt = 0;
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -257,11 +264,11 @@ export const whatsappService = {
           }
         }
         // The stream ended without an error: treat it as a drop and reconnect.
-        scheduleReconnect(3000);
+        scheduleReconnect();
       } catch (err) {
         if (!disposed && (err as any)?.name !== 'AbortError') {
           console.warn('[WhatsAppService] Event stream error:', err);
-          scheduleReconnect(3000);
+          scheduleReconnect();
         }
       }
     };

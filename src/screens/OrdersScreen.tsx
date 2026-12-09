@@ -85,7 +85,7 @@ const OrderCard: React.FC<{ order: Order; onClick: () => void }> = ({ order, onC
                 </div>
                 <p className="text-neutral-300 font-semibold">{order.customer?.name ?? 'Walk-in Customer'}</p>
                 <p className="text-neutral-400 text-sm mt-1 truncate">
-                    {order.items.map(i => `${i.quantity}x ${i.name}`).join(', ')}
+                    {(Array.isArray(order.items) ? order.items : []).map(i => `${i.quantity}x ${i.name}`).join(', ')}
                 </p>
                 <div className="flex justify-between items-end mt-3">
                     <div>

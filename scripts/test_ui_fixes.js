@@ -19,7 +19,18 @@ import {
   shouldAdoptRemoteLanguage,
 } from '../src/data/languages.ts';
 import { languageInstruction, languageName } from '../src/utils/languageName.ts';
-import { normalizeStock, normalizeQuantity, isValidStockInput } from '../src/utils/stock.ts';
+import { normalizeStock, normalizeQuantity, isValidStockInput, validateProductFormInput } from '../src/utils/stock.ts';
+import { toWhatsAppDigits, isPlausibleWhatsAppNumber } from '../src/utils/phone.ts';
+import {
+  makeImportOrderId,
+  normalizeImportOrderId,
+  prependOrdersUnique,
+  parseImportDate,
+  parseImportPrice,
+  validateAiNormalizedOrders,
+} from '../src/utils/importOrders.ts';
+import { sseReconnectDelayMs, SSE_RECONNECT_BASE_MS, SSE_RECONNECT_MAX_MS } from '../src/services/apiClient.ts';
+import { isSalesAlertSoundEnabled } from '../src/utils/audioAlert.ts';
 import { resolveTabsFromBusinessType } from '../src/utils/tabResolver.ts';
 import { localizedFallbackQuestions } from '../src/data/onboardingQuestions.ts';
 
@@ -250,6 +261,202 @@ console.log('\nTest 7: navigation labels');
   assert.strictEqual(resolveTabsFromBusinessType('Kirana / General Store', null)[0].label, 'nav_dashboard');
   assert.ok(seen.length > 0);
   ok('nav labels come from translation keys, per business type');
+}
+
+// ── 8. Phone normalization: one rule for supplier numbers and wa.me links ────
+console.log('\nTest 8: WhatsApp digit normalization');
+{
+  assert.strictEqual(toWhatsAppDigits('+91 98765 43210'), '919876543210', '+ and spaces stripped');
+  assert.strictEqual(toWhatsAppDigits('9876543210'), '919876543210', 'bare 10-digit Indian number gains 91');
+  assert.strictEqual(toWhatsAppDigits('09876543210'), '919876543210', 'trunk 0 dropped');
+  assert.strictEqual(toWhatsAppDigits('0091 98765 43210'), '919876543210', '00 international prefix dropped');
+  assert.strictEqual(toWhatsAppDigits('(91)-98765-43210'), '919876543210');
+  assert.strictEqual(toWhatsAppDigits(''), '', 'empty stays empty (walk-in/imported orders)');
+  assert.strictEqual(toWhatsAppDigits(null), '');
+  assert.strictEqual(toWhatsAppDigits(undefined), '');
+  assert.strictEqual(toWhatsAppDigits('12345'), '12345', 'short junk passes through digits-only');
+
+  assert.strictEqual(isPlausibleWhatsAppNumber('9876543210'), true);
+  assert.strictEqual(isPlausibleWhatsAppNumber('+91 98765 43210'), true);
+  assert.strictEqual(isPlausibleWhatsAppNumber(''), false, 'a walk-in order has no chat target');
+  assert.strictEqual(isPlausibleWhatsAppNumber('12345'), false, 'too short to dial');
+  assert.strictEqual(isPlausibleWhatsAppNumber(null), false);
+  ok('10-digit numbers normalize to 91…, empty/short are not plausible');
+}
+
+// ── 9. Import ids, dedup, CSV dates and prices ───────────────────────────────
+console.log('\nTest 9: import order helpers');
+{
+  const ids = new Set(Array.from({ length: 200 }, () => makeImportOrderId(1700000000000, () => 0.5)));
+  assert.strictEqual(ids.size, 200, 'ids minted in the same millisecond with the same random still differ (counter)');
+  assert.ok(!/^B2C-\d{4}$/.test(makeImportOrderId()), 'no more 4-digit B2C ids');
+  assert.strictEqual(normalizeImportOrderId('ORD-7'), 'B2C-ORD-7');
+  assert.strictEqual(normalizeImportOrderId('B2C-ORD-7'), 'B2C-ORD-7', 'already-prefixed id kept verbatim');
+  assert.ok(normalizeImportOrderId('').startsWith('B2C-'), 'blank gets a generated id');
+
+  const prev = [{ id: 'B2C-1' }, { id: 'B2C-2' }];
+  const merged = prependOrdersUnique(prev, [{ id: 'B2C-2' }, { id: 'B2C-3' }, { id: 'B2C-3' }, { id: 'B2C-4' }]);
+  assert.deepStrictEqual(merged.map((o) => o.id), ['B2C-3', 'B2C-4', 'B2C-1', 'B2C-2'],
+    'incoming prepended, existing ids and intra-batch dupes dropped');
+  assert.deepStrictEqual(prependOrdersUnique(null, null), [], 'null sides merge to empty');
+
+  // Dates: day-first Indian sheets, explicit shapes, invalid calendar dates.
+  assert.ok(parseImportDate('05/01/2026').startsWith('2026-01-05'), 'DD/MM/YYYY is day-first, not US');
+  assert.ok(parseImportDate('05-01-2026 14:30').startsWith('2026-01-05T14:30'), 'DD-MM-YYYY with time kept');
+  assert.ok(parseImportDate('2026-01-05').startsWith('2026-01-05'), 'ISO date kept');
+  assert.ok(parseImportDate('2026-01-05T14:30:00.000Z').startsWith('2026-01-05T14:30'), 'ISO timestamp kept');
+  assert.ok(parseImportDate('20260105').startsWith('2026-01-05'), 'compact YYYYMMDD string kept');
+  assert.ok(parseImportDate(20260105).startsWith('2026-01-05'), 'compact YYYYMMDD number kept, not epoch seconds');
+  assert.strictEqual(parseImportDate('31/02/2026'), null, 'nonexistent calendar date refused');
+  assert.strictEqual(parseImportDate(''), null);
+  assert.strictEqual(parseImportDate('not a date'), null, 'unusable cell falls back to now at the caller');
+  const timeOnly = parseImportDate('14:30');
+  assert.ok(timeOnly && timeOnly.includes('T14:30'), 'bare time lands on today at that time');
+
+  assert.strictEqual(parseImportPrice('₹1,250.50'), 1250.5);
+  assert.strictEqual(parseImportPrice('-5'), 0, 'a negative price is not laundered into +5 by stripping the minus');
+  assert.strictEqual(parseImportPrice(''), 0);
+  assert.strictEqual(parseImportPrice('abc'), 0);
+  ok('collision-resistant ids, dedup-on-prepend, preserved day-first dates, signed prices');
+}
+
+// ── 10. AI normalization of a CSV import: validate-or-drop ───────────────────
+console.log('\nTest 10: validateAiNormalizedOrders');
+{
+  const originals = [{
+    id: 'B2C-ORD-1',
+    customer: { name: 'Walk-in Customer', whatsappNumber: '', address: 'Local Store' },
+    items: [
+      { productId: 'csv-1', name: 'Milk 500ml', quantity: 2, price: '30' },
+      { productId: 'csv-2', name: 'Bread', quantity: 1, price: '40' },
+    ],
+    total: 100,
+    paymentMethod: 'COD',
+    status: 'COMPLETED',
+    timestamp: '2026-01-05T00:00:00.000Z',
+  }];
+  const clone = () => JSON.parse(JSON.stringify(originals));
+
+  // A pure rename (typos fixed) validates; quantity/price tampering that
+  // still recomputes to the parsed total is the only accepted change class.
+  const renamed = clone();
+  renamed[0].items[0].name = 'Milk 500 ml';
+  renamed[0].customer = { name: 'Forged', whatsappNumber: '+910000000000', address: 'Elsewhere' };
+  renamed[0].timestamp = '2030-01-01T00:00:00.000Z';
+  const accepted = validateAiNormalizedOrders(originals, renamed);
+  assert.ok(accepted, 'rename-only normalization validates');
+  assert.strictEqual(accepted[0].items[0].name, 'Milk 500 ml');
+  assert.strictEqual(accepted[0].customer.name, 'Walk-in Customer', 'customer always from the parsed original');
+  assert.strictEqual(accepted[0].timestamp, '2026-01-05T00:00:00.000Z', 'timestamp always from the parsed original');
+  assert.strictEqual(accepted[0].total, 100);
+
+  const tamperedTotal = clone();
+  tamperedTotal[0].items[0].price = '999';
+  assert.strictEqual(validateAiNormalizedOrders(originals, tamperedTotal), null,
+    'a total that no longer matches the parsed order drops the whole AI pass');
+
+  const negativeQty = clone();
+  negativeQty[0].items[0].quantity = -5;
+  assert.strictEqual(validateAiNormalizedOrders(originals, negativeQty), null,
+    'normalizeQuantity turns -5 into 1, the recomputed total then mismatches, and the pass is dropped');
+
+  const missingId = clone();
+  delete missingId[0].id;
+  assert.strictEqual(validateAiNormalizedOrders(originals, missingId), null, 'missing id rejected (no .replace throw)');
+
+  const numericId = clone();
+  numericId[0].id = 123;
+  assert.strictEqual(validateAiNormalizedOrders(originals, numericId), null, 'non-string id rejected');
+
+  const wrongCount = clone();
+  wrongCount[0].items = wrongCount[0].items.slice(1);
+  assert.strictEqual(validateAiNormalizedOrders(originals, wrongCount), null, 'item count must match the parsed order');
+
+  assert.strictEqual(validateAiNormalizedOrders(originals, []), null, 'empty output rejected');
+  assert.strictEqual(validateAiNormalizedOrders(originals, 'nope'), null, 'non-array output rejected');
+  assert.strictEqual(validateAiNormalizedOrders(originals, [...clone(), ...clone()]), null, 'invented extra order rejected');
+  ok('ids/counts/totals must match the parsed original, or the originals are kept');
+}
+
+// ── 11. Product form validation (name / price / stock) ───────────────────────
+console.log('\nTest 11: validateProductFormInput');
+{
+  assert.strictEqual(validateProductFormInput({ name: 'Milk', price: '30', stock: '5' }), null);
+  assert.strictEqual(validateProductFormInput({ name: '  Milk  ', price: '30.50', stock: '0' }), null, 'padded name and zero stock are fine');
+  assert.ok(/name/i.test(validateProductFormInput({ name: '   ', price: '30', stock: '5' })), 'whitespace-only name refused');
+  assert.ok(/name/i.test(validateProductFormInput({ name: '', price: '30', stock: '5' })));
+  assert.ok(/price/i.test(validateProductFormInput({ name: 'Milk', price: '0', stock: '5' })), 'zero price refused');
+  assert.ok(/price/i.test(validateProductFormInput({ name: 'Milk', price: '-5', stock: '5' })), 'negative price refused');
+  assert.ok(/price/i.test(validateProductFormInput({ name: 'Milk', price: 'abc', stock: '5' })), 'non-numeric price refused');
+  assert.ok(/price/i.test(validateProductFormInput({ name: 'Milk', price: '', stock: '5' })));
+  assert.ok(/stock/i.test(validateProductFormInput({ name: 'Milk', price: '30', stock: '-1' })), 'negative stock refused as before');
+  ok('name/price/stock each refuse visibly instead of saving garbage');
+}
+
+// ── 12. SSE reconnect backoff + the sales-alert chime gate ───────────────────
+console.log('\nTest 12: sseReconnectDelayMs + sales alerts gate');
+{
+  const noJitter = () => 0;
+  assert.strictEqual(sseReconnectDelayMs(0, noJitter), SSE_RECONNECT_BASE_MS, 'first retry at the 3s base');
+  assert.strictEqual(sseReconnectDelayMs(1, noJitter), 6000);
+  assert.strictEqual(sseReconnectDelayMs(2, noJitter), 12000);
+  assert.strictEqual(sseReconnectDelayMs(3, noJitter), 24000);
+  assert.strictEqual(sseReconnectDelayMs(10, noJitter), SSE_RECONNECT_MAX_MS, 'capped at 30s');
+  assert.ok(sseReconnectDelayMs(0, () => 0.999) >= 3000 && sseReconnectDelayMs(0, () => 0.999) <= 3999, 'jitter is bounded');
+  assert.strictEqual(sseReconnectDelayMs(-3, noJitter), SSE_RECONNECT_BASE_MS, 'negative attempts clamp to the base');
+
+  const storageFrom = (value) => ({ getItem: () => value });
+  assert.strictEqual(isSalesAlertSoundEnabled(storageFrom('true')), true);
+  assert.strictEqual(isSalesAlertSoundEnabled(storageFrom('false')), false, 'sales-alerts off mutes the chime');
+  assert.strictEqual(isSalesAlertSoundEnabled(storageFrom(null)), true, 'unset defaults on');
+  assert.strictEqual(isSalesAlertSoundEnabled(storageFrom('{corrupt')), true, 'corrupt stored value defaults on, never throws');
+  assert.strictEqual(isSalesAlertSoundEnabled(null), true);
+  ok('backoff doubles 3s→30s with jitter; the sales toggle gates the chime');
+}
+
+// ── 13. Source-level guards for the Batch 6 sweep ────────────────────────────
+console.log('\nTest 13: Batch 6 source guards');
+{
+  const read = (rel) => fs.readFileSync(join(root, rel), 'utf8');
+
+  const parsers = read('src/utils/parsers.ts');
+  const upload = read('src/services/uploadService.ts');
+  assert.ok(!parsers.includes('generateRandomPhoneNumber') && !upload.includes('generateRandomPhoneNumber'),
+    'no fabricated walk-in numbers anywhere in the import paths');
+  assert.ok(parsers.includes("whatsappNumber: ''") && upload.includes("whatsappNumber: ''"),
+    'imported orders carry an empty number');
+  assert.ok(upload.includes('validateAiNormalizedOrders(distinctOrders, normalizedOrders)'),
+    'CSV AI pass is validated before it may replace the parsed orders');
+  assert.ok(upload.includes("parseImportDate(dateRaw)"), 'CSV date column is parsed and preserved');
+
+  const orderDetails = read('src/components/OrderDetailsModal.tsx');
+  assert.ok(orderDetails.includes('isPlausibleWhatsAppNumber'), 'WhatsApp action is gated on a plausible number');
+
+  const manageStore = read('src/screens/settings/ManageStoreScreen.tsx');
+  const onlineStore = read('src/screens/OnlineStoreScreen.tsx');
+  assert.ok(!manageStore.includes('sunil-kirana') && !onlineStore.includes('sunil-kirana'),
+    'the hardcoded shop URL is gone from both screens');
+
+  const notifications = read('src/screens/settings/NotificationsScreen.tsx');
+  assert.ok(!notifications.includes('id="inventory-alerts"') && !notifications.includes('id="ai-insights"') && !notifications.includes('id="promotions"'),
+    'dead notification toggles removed');
+  assert.ok(notifications.includes('readStoredToggle'), 'stored toggle parse is guarded');
+
+  const language = read('src/contexts/LanguageContext.tsx');
+  assert.ok(language.includes('loadGenerationRef'), 'language loader ignores stale generations');
+  assert.ok(language.includes('LOADER_RETRY_TEXT'), 'failed language load offers a retry instead of a blank app');
+
+  const authModal = read('src/components/AuthModal.tsx');
+  assert.ok(authModal.includes('CONFIRMATION_POLL_MAX_ATTEMPTS'), 'confirmation polling is capped');
+  assert.ok(authModal.includes("I've confirmed my email"), 'manual confirmed button exists');
+  assert.ok(authModal.includes('getEmailConfirmationStatus'), 'panel prefers the status endpoint');
+
+  const productContext = read('src/contexts/ProductContext.tsx');
+  assert.ok(productContext.includes('insightsAbortRef.current?.abort()'), 'a new insights generation aborts the previous stream');
+
+  const settings = read('src/screens/SettingsScreen.tsx');
+  assert.ok(settings.includes('ResetConfirmModal'), 'logout/reset goes through a confirmation dialog');
+  ok('imported numbers, fake URL, dead toggles, loader and poll guards are in place');
 }
 
 console.log('\n========================================');

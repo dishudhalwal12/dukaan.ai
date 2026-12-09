@@ -619,6 +619,13 @@ export const confirmEmail = async (
  * session the link created lives only in the browser that opened it, so a device
  * still waiting has to ask. A failure to ask is reported as "not confirmed yet"
  * and simply polled again — it is never surfaced as an error.
+ *
+ * Deliberately tokenless (Batch 4 restored the endpoint to an unauthenticated
+ * one-bit answer: `{ confirmed: boolean }`): the device polling here has NO
+ * session by definition — an unconfirmed user cannot sign in — so requiring a
+ * bearer token made the intended caller always get false. supabase-js still
+ * attaches the anon key/apikey header itself; the endpoint ignores identity
+ * and answers only the one bit, throttled server-side.
  */
 export const getEmailConfirmationStatus = async (email: string): Promise<boolean> => {
   try {
@@ -626,13 +633,8 @@ export const getEmailConfirmationStatus = async (email: string): Promise<boolean
     const normalized = email?.trim().toLowerCase() || '';
     if (!normalized || !normalized.includes('@')) return false;
 
-    const { data: sessionData } = await supabase.auth.getSession();
-    const accessToken = sessionData?.session?.access_token;
-    if (!accessToken) return false;
-
     const { data, error } = await supabase.functions.invoke('email-confirmation-status', {
       body: { email: normalized },
-      headers: { Authorization: `Bearer ${accessToken}` },
     });
 
     if (error) {

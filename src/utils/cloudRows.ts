@@ -247,7 +247,14 @@ export const mergeCloudAndLocalOrders = <T extends Order>(
       ...winner,
       status: resolveMonotonicOrderStatus(localRow.status, cloudRow.status) as T['status'],
       total: winner.total > 0 ? winner.total : loser.total,
-      items: winner.items && winner.items.length > 0 ? winner.items : loser.items,
+      // A non-array `items` (legacy/corrupt JSON on either side) never wins;
+      // the merged row always carries an array.
+      items:
+        Array.isArray(winner.items) && winner.items.length > 0
+          ? winner.items
+          : Array.isArray(loser.items)
+            ? loser.items
+            : [],
       updatedAt: rawUpdatedAt(winner) ?? rawUpdatedAt(loser),
     };
   });
@@ -257,9 +264,16 @@ export const mergeCloudAndLocalOrders = <T extends Order>(
     if (!cloudIds.has(localRow.id)) merged.push(localRow);
   }
 
+  // Solo rows (cloud-only or local-only) skip the winner/loser items pick
+  // above, so normalize any non-array `items` they carried in here: the
+  // merged list always honors the Order shape.
+  const normalized = merged.map((row) =>
+    Array.isArray(row.items) ? row : { ...row, items: [] as T['items'] },
+  );
+
   // Newest first, matching the cloud query's ordering; unparseable
   // timestamps sink to the end, and ties keep the union order above.
-  return merged
+  return normalized
     .map((row, index) => ({ row, index, ts: Date.parse(String(row.timestamp ?? '')) }))
     .sort((a, b) => {
       const aTs = Number.isFinite(a.ts) ? a.ts : -Infinity;

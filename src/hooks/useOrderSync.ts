@@ -4,10 +4,10 @@ import { Order, OrderItem, OrderStatus, Screen } from '../types.ts';
 import type { User } from '../services/auth.ts';
 import { fetchOrdersFromCloud } from '../services/cloudSync.ts';
 import { whatsappService, WhatsAppEvent } from '../services/whatsappService.ts';
-import { playOrderChime } from '../utils/audioAlert.ts';
+import { isSalesAlertSoundEnabled, playOrderChime } from '../utils/audioAlert.ts';
 import { notifyNewOrder } from '../utils/nativeBridge.ts';
 import { orderBelongsTo, ownedOrdersOnly } from '../utils/orderOwnership.ts';
-import { electPopupCandidates, mergePolledOrders } from '../utils/orderPolling.ts';
+import { electPopupCandidates, mergePolledOrders, selectPersistedSeenIds } from '../utils/orderPolling.ts';
 import { resolveMonotonicOrderStatus } from '../utils/stockTransitions.ts';
 import { normalizeQuantity } from '../utils/stock.ts';
 
@@ -150,9 +150,29 @@ export function useOrderSync({
     syncAuthCbRef.current?.(hasAuthError);
   }, []);
 
+  // Persist only the seen ids still among the recent orders (capped), so
+  // the stored set tracks the visible history instead of growing forever.
+  const persistSeenOrderIds = useCallback(
+    (recentOrders: Order[]) => {
+      const persisted = selectPersistedSeenIds(
+        seenOrderIds.current,
+        (Array.isArray(recentOrders) ? recentOrders : []).map((o) => o?.id),
+      );
+      seenOrderIds.current = new Set(persisted);
+      try {
+        localStorage.setItem('dukan-seen-order-ids', JSON.stringify(persisted));
+      } catch {
+        // Storage unavailable/full: the in-memory set stays pruned anyway.
+      }
+    },
+    [seenOrderIds],
+  );
+
   const alertOrder = useCallback(
     (order: Order) => {
-      playOrderChime();
+      // The one wired notification toggle: "Sales Alerts" gates the chime.
+      // The native notification still fires either way.
+      if (isSalesAlertSoundEnabled()) playOrderChime();
       void notifyNewOrder(order);
       if (activeScreenRef.current === Screen.SETTINGS || isOtherModalShowingRef.current) {
         console.log('[WhatsApp Order] Received new order, but popup suppressed due to active modal/screen.');
@@ -240,7 +260,7 @@ export function useOrderSync({
           if (cancelled || currentUserRef.current?.id !== activeUserId) return prevOrders;
           if (prevOrders.some((o) => o.id === incomingOrder.id)) return prevOrders;
           seenOrderIds.current.add(incomingOrder.id);
-          localStorage.setItem('dukan-seen-order-ids', JSON.stringify([...seenOrderIds.current]));
+          persistSeenOrderIds([incomingOrder, ...prevOrders]);
           return [incomingOrder, ...prevOrders];
         });
       } else if (event.type === 'dukan_order_updated' && event.order) {
@@ -304,7 +324,7 @@ export function useOrderSync({
 
       if (electedIds.length > 0) {
         for (const id of electedIds) seenOrderIds.current.add(id);
-        localStorage.setItem('dukan-seen-order-ids', JSON.stringify([...seenOrderIds.current]));
+        persistSeenOrderIds(snapshotMerge.orders);
         const first = snapshotMerge.appeared.find((o) => electedIds.includes(o.id));
         if (first) alertOrder(first);
       }
@@ -334,5 +354,5 @@ export function useOrderSync({
         syncAuthCbRef.current?.(false);
       }
     };
-  }, [activeScreenRef, alertOrder, currentUser?.id, currentUserRef, isOtherModalShowingRef, ordersRef, reportSyncAuthError, seenOrderIds, setOrders]);
+  }, [activeScreenRef, alertOrder, currentUser?.id, currentUserRef, isOtherModalShowingRef, ordersRef, persistSeenOrderIds, reportSyncAuthError, seenOrderIds, setOrders]);
 }

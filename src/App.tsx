@@ -28,6 +28,8 @@ import { installMobileViewport } from './utils/mobileViewport.ts';
 import { getNativeNotificationStatus, isTauri, triggerHaptic } from './utils/nativeBridge.ts';
 import { isMcpOrderId } from './utils/orderOwnership.ts';
 import { isFinalOrderStatus, isNewOrder } from './utils/orderStatus.ts';
+import { prependOrdersUnique } from './utils/importOrders.ts';
+import { parseSeenOrderIds } from './utils/orderPolling.ts';
 import { normalizeQuantity } from './utils/stock.ts';
 import { canonicalOrderStatus, stockDeltaForTransition } from './utils/stockTransitions.ts';
 import { resolveTabsFromBusinessType, TabConfig } from './utils/tabResolver.ts';
@@ -115,8 +117,10 @@ const AppContent: React.FC = () => {
   useEffect(() => { activeScreenRef.current = activeScreen; }, [activeScreen]);
   useEffect(() => { isOtherModalShowingRef.current = isOtherModalShowing; }, [isOtherModalShowing]);
 
+  // Guarded parse: a corrupt/legacy payload (non-array, non-string entries)
+  // must boot to an empty set, not crash the shell on the first render.
   const seenOrderIds = useRef<Set<string>>(
-    new Set(JSON.parse(localStorage.getItem('dukan-seen-order-ids') ?? '[]') as string[])
+    new Set(parseSeenOrderIds(localStorage.getItem('dukan-seen-order-ids')))
   );
 
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -209,7 +213,7 @@ const AppContent: React.FC = () => {
   const applyStockDelta = useCallback(
     (items: OrderItem[], direction: 1 | -1) => {
       const perProduct = new Map<string, { product: Product; total: number }>();
-      for (const item of items) {
+      for (const item of Array.isArray(items) ? items : []) {
         const product = productsRef.current.find(
           (p) => p.id === item.productId || p.name.toLowerCase() === item.name.toLowerCase()
         );
@@ -300,7 +304,12 @@ const AppContent: React.FC = () => {
   const newOrderCount = orders.filter((o) => isNewOrder(o.status)).length;
   const handleNavigation = useCallback((screen: Screen) => setActiveScreen(screen), []);
   const handleModalStateChange = useCallback((isOpen: boolean) => setIsOtherModalShowing(isOpen), []);
-  const handleAddOrders = useCallback((newOrders: Order[]) => setOrders((prev) => [...newOrders, ...prev]), []);
+  // Imports prepend, deduped by id: re-importing a file (or an id collision)
+  // can never double-count a sale or render duplicate keys.
+  const handleAddOrders = useCallback(
+    (newOrders: Order[]) => setOrders((prev) => prependOrdersUnique(prev, newOrders)),
+    [],
+  );
 
   /**
    * Await-then-mutate status transition.

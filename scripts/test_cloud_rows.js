@@ -267,6 +267,30 @@ console.log('\nTest 8: mergeCloudAndLocalProducts unions by id, newer updated_at
 }
 console.log('✓ Test 8 Passed');
 
+// ── Test 9: a non-array `items` never wins a merge (Batch 6, L6) ─────────────
+console.log('\nTest 9: mergeCloudAndLocalOrders normalizes non-array items');
+{
+  const good = [{ name: 'Tea', quantity: 1, price: '10' }];
+  const merged = mergeCloudAndLocalOrders(
+    [{ id: 'A', status: 'NEW', total: 10, timestamp: '2026-10-16T10:00:00Z', items: good, updatedAt: '2026-10-16T00:00:00Z' }],
+    [{ id: 'A', status: 'NEW', total: 10, timestamp: '2026-10-16T10:00:00Z', items: 'oops-not-an-array', updatedAt: '2026-10-17T00:00:00Z' }],
+  );
+  assert.ok(Array.isArray(merged[0].items), 'merged items are always an array');
+  assert.deepStrictEqual(merged[0].items, good, 'the good side wins over corrupt cloud items');
+
+  const bothBad = mergeCloudAndLocalOrders(
+    [{ id: 'B', status: 'NEW', total: 0, timestamp: '2026-10-16T10:00:00Z', items: null }],
+    [{ id: 'B', status: 'NEW', total: 0, timestamp: '2026-10-16T10:00:00Z', items: { length: 2 } }],
+  );
+  assert.deepStrictEqual(bothBad[0].items, [], 'non-arrays on both sides settle to an empty array');
+
+  const solo = mergeCloudAndLocalOrders(null, [
+    { id: 'C', status: 'NEW', total: 5, timestamp: '2026-10-16T10:00:00Z', items: 'broken' },
+  ]);
+  assert.deepStrictEqual(solo.map((o) => o.items), [[]], 'a solo corrupt row is normalized on the way through');
+}
+console.log('✓ Test 9 Passed');
+
 console.log('\n========================================');
 console.log('🎉 ALL CLOUD ROW TESTS PASSED 🎉');
 console.log('========================================');

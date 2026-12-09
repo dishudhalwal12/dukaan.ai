@@ -1,5 +1,11 @@
 import assert from 'assert';
-import { mergePolledOrders, electPopupCandidates } from '../src/utils/orderPolling.ts';
+import {
+  mergePolledOrders,
+  electPopupCandidates,
+  parseSeenOrderIds,
+  selectPersistedSeenIds,
+  MAX_PERSISTED_SEEN_ORDER_IDS,
+} from '../src/utils/orderPolling.ts';
 
 console.log('--- RUNNING ORDER-POLLING TESTS ---');
 
@@ -182,6 +188,48 @@ console.log('\nTest 11: mergePolledOrders reports transitions only when the stat
   assert.strictEqual(result.transitions[0].order.status, 'PREPARING', 'transition carries the merged order');
 }
 console.log('✓ Test 11 Passed');
+
+// ── Test 12: a non-array fresh `items` never destroys the stored list ────────
+console.log('\nTest 12: mergePolledOrders guards non-array items');
+{
+  const prev = [order({ id: 'A', items: [{ name: 'Maggi', quantity: 1 }] })];
+  const corrupt = mergePolledOrders(prev, [order({ id: 'A', items: 'broken-items' })]);
+  assert.deepStrictEqual(corrupt.orders[0].items, prev[0].items, 'stored items survive a corrupt fresh payload');
+
+  const bothBad = mergePolledOrders(
+    [order({ id: 'A', items: null })],
+    [order({ id: 'A', items: 42 })],
+  );
+  assert.deepStrictEqual(bothBad.orders[0].items, [], 'non-arrays on both sides settle to []');
+}
+console.log('✓ Test 12 Passed');
+
+// ── Test 13: seen-id persistence parse guard + prune to recent orders ────────
+console.log('\nTest 13: parseSeenOrderIds + selectPersistedSeenIds');
+{
+  assert.deepStrictEqual(parseSeenOrderIds(null), []);
+  assert.deepStrictEqual(parseSeenOrderIds(undefined), []);
+  assert.deepStrictEqual(parseSeenOrderIds(''), []);
+  assert.deepStrictEqual(parseSeenOrderIds('{corrupt json'), [], 'corrupt JSON settles to empty, never throws');
+  assert.deepStrictEqual(parseSeenOrderIds('{"a":1}'), [], 'non-array payload settles to empty');
+  assert.deepStrictEqual(parseSeenOrderIds('["a", 42, "", null, "b"]'), ['a', 'b'], 'only non-empty strings survive');
+  assert.strictEqual(parseSeenOrderIds(JSON.stringify(Array.from({ length: 900 }, (_, i) => `id-${i}`))).length,
+    MAX_PERSISTED_SEEN_ORDER_IDS, 'parse caps at the persisted bound');
+
+  const seen = new Set(['old-1', 'A', 'B', 'C', 'gone']);
+  assert.deepStrictEqual(
+    selectPersistedSeenIds(seen, ['C', 'B', 'A', 'unseen']),
+    ['C', 'B', 'A'],
+    'persisted ids follow recent-order order and drop ids no longer recent',
+  );
+  assert.deepStrictEqual(selectPersistedSeenIds(seen, ['A', 'A', 'B']), ['A', 'B'], 'duplicates collapse');
+  assert.deepStrictEqual(selectPersistedSeenIds(seen, [], 2), [], 'no recent orders → nothing persisted');
+  const bigSeen = new Set(Array.from({ length: 600 }, (_, i) => `o-${i}`));
+  const bigRecent = Array.from({ length: 600 }, (_, i) => `o-${i}`);
+  assert.strictEqual(selectPersistedSeenIds(bigSeen, bigRecent).length, MAX_PERSISTED_SEEN_ORDER_IDS,
+    'persisted set is capped even when history is longer');
+}
+console.log('✓ Test 13 Passed');
 
 console.log('\n========================================');
 console.log('🎉 ALL ORDER-POLLING TESTS PASSED 🎉');

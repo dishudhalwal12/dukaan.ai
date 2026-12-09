@@ -12,6 +12,7 @@ import {
     SHOP_UPI_ID_KEY,
     SHOP_UPI_PAYEE_NAME_KEY,
 } from '../../utils/upi.ts';
+import { isPlausibleWhatsAppNumber, toWhatsAppDigits } from '../../utils/phone.ts';
 
 const FormField: React.FC<{ label: string; value: string; onChange: (value: string) => void; placeholder?: string }> = 
 ({ label, value, onChange, placeholder }) => (
@@ -46,6 +47,7 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     const [upiPayeeName, setUpiPayeeName] = useState(() => getStoredShopUpiDetails().upiPayeeName);
     const [upiIdError, setUpiIdError] = useState('');
     const [upiPayeeNameError, setUpiPayeeNameError] = useState('');
+    const [supplierWhatsappError, setSupplierWhatsappError] = useState('');
 
     const [isSaving, setIsSaving] = useState(false);
     const [isProcessingImage, setIsProcessingImage] = useState(false);
@@ -85,8 +87,16 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             setUpiPayeeNameError(t('manage_store_upi_payee_name_invalid'));
             return;
         }
+        // A supplier number that was typed must be diallable; blank stays
+        // allowed (the supplier row is optional here).
+        const supplierWhatsappDigits = toWhatsAppDigits(supplierWhatsapp);
+        if (supplierWhatsapp.trim() && !isPlausibleWhatsAppNumber(supplierWhatsappDigits)) {
+            setSupplierWhatsappError('Please enter a valid supplier WhatsApp number (a 10-digit mobile works).');
+            return;
+        }
         setUpiIdError('');
         setUpiPayeeNameError('');
+        setSupplierWhatsappError('');
         setIsSaving(true);
         try {
             localStorage.setItem('dukan-store-name', storeName);
@@ -107,8 +117,8 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 localStorage.removeItem('dukan-store-banner');
             }
 
-            // Save supplier details
-            const whatsappDigits = supplierWhatsapp.replace(/[^0-9]/g, '');
+            // Save supplier details (normalized: bare 10-digit gains its 91)
+            const whatsappDigits = supplierWhatsappDigits;
             localStorage.setItem('dukan-supplier-name', supplierName);
             localStorage.setItem('dukan-supplier-whatsapp', whatsappDigits);
             localStorage.setItem('dukan-supplier-whatsapp-display', supplierWhatsapp); // Save display version too
@@ -157,11 +167,6 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             setIsSaving(false);
         }
     };
-
-    const handleCopyUrl = () => {
-        navigator.clipboard.writeText("sunil-kirana.dukan.ai");
-        alert("Store URL copied to clipboard!");
-    }
 
     return (
         <div>
@@ -217,20 +222,9 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                         </button>
                     </div>
 
-                    <div>
-                        <label className="block text-sm font-medium text-neutral-400 mb-1.5 px-1">{t('label_online_store_url')}</label>
-                        <div className="relative">
-                            <input 
-                                type="text"
-                                value="sunil-kirana.dukan.ai"
-                                readOnly
-                                className="w-full bg-transparent border-b-2 border-neutral-600 text-neutral-300 text-lg py-2 pr-12"
-                            />
-                            <button onClick={handleCopyUrl} className="absolute inset-y-0 right-0 flex items-center justify-center w-12 text-[#E6E6FA]">
-                                <span className="material-symbols-outlined">content_copy</span>
-                            </button>
-                        </div>
-                    </div>
+                    {/* No online-store URL field: no real shop domain/slug exists
+                        on the profile to show, so the old hardcoded shop URL
+                        affordance was removed rather than shown for every shop. */}
 
                     <div>
                         <label className="block text-sm font-medium text-neutral-400 mb-1.5 px-1">{t('label_shop_upi_id')}</label>
@@ -280,10 +274,14 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                             inputMode="tel"
                             value={supplierWhatsapp}
                             placeholder="+91 9876543210"
-                            onChange={(e) => setSupplierWhatsapp(e.target.value)}
+                            onChange={(e) => { setSupplierWhatsapp(e.target.value); if (supplierWhatsappError) setSupplierWhatsappError(''); }}
                             className="w-full bg-transparent border-b-2 border-neutral-600 text-white text-lg py-2 focus:outline-none focus:border-[#E6E6FA] placeholder-neutral-400 transition-colors duration-300"
                         />
-                        <p className="text-xs text-neutral-500 mt-1.5 px-1">{t('manage_store_whatsapp_hint')}</p>
+                        {supplierWhatsappError ? (
+                            <p role="alert" className="text-xs text-red-400 mt-1.5 px-1">{supplierWhatsappError}</p>
+                        ) : (
+                            <p className="text-xs text-neutral-500 mt-1.5 px-1">{t('manage_store_whatsapp_hint')}</p>
+                        )}
                     </div>
                 </div>
             </div>

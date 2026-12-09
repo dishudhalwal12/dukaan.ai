@@ -22,6 +22,26 @@ export const classifyAuthOutcome = ({ user, session }: { user?: unknown; session
 export const isUnconfirmedEmailError = (message?: string | null): boolean =>
   typeof message === 'string' && message.toLowerCase().includes('not confirmed');
 
+/**
+ * Bounds for the confirmation panel's polling: at most this many attempts,
+ * with the gap between attempts backing off from the base interval up to a
+ * cap. The panel used to poll a real sign-in every 3 s forever; the cap is
+ * what stops a forgotten tab from hammering the auth endpoint indefinitely,
+ * after which the manual "I've confirmed" button is the way forward.
+ */
+export const CONFIRMATION_POLL_MAX_ATTEMPTS = 40;
+export const CONFIRMATION_POLL_BASE_MS = 3000;
+export const CONFIRMATION_POLL_MAX_MS = 15000;
+
+/** Delay before the next poll, given how many attempts have already run. */
+export const confirmationPollDelayMs = (attemptsMade: number): number => {
+  const attempt = Math.max(0, Math.floor(Number(attemptsMade) || 0));
+  return Math.min(
+    CONFIRMATION_POLL_MAX_MS,
+    Math.round(CONFIRMATION_POLL_BASE_MS * 1.5 ** attempt),
+  );
+};
+
 export const FRESH_SIGNIN_KEY = 'dukan-fresh-signin';
 
 /** Records that the current auth came from an interactive sign-in. */

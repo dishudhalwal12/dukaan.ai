@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Card from '../components/Card.tsx';
 import { WhatsAppIcon } from '../components/Icons.tsx';
 import { fetchMcpSettingsFromCloud, saveMcpSettingsToCloud, McpSettings } from '../services/cloudSync.ts';
@@ -15,6 +15,11 @@ const OnlineStoreScreen: React.FC<OnlineStoreScreenProps> = ({ onBack }) => {
   const [loadingSettings, setLoadingSettings] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<string | null>(null);
+  // The last settings known to be saved (loaded, or a save that succeeded).
+  // A failed save rolls the controls back to this snapshot instead of
+  // leaving the optimistic value on screen as if it had persisted.
+  const confirmedSettingsRef = useRef<McpSettings>(DEFAULT_SETTINGS);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -24,6 +29,7 @@ const OnlineStoreScreen: React.FC<OnlineStoreScreenProps> = ({ onBack }) => {
         // AI ordering is a product default, not a shopkeeper task. If an older
         // row still says false, show it as on and repair the row once.
         const next = { ...value, mcpEnabled: true };
+        confirmedSettingsRef.current = next;
         setSettings(next);
         if (!value.mcpEnabled) void saveMcpSettingsToCloud(next);
       })
@@ -32,17 +38,43 @@ const OnlineStoreScreen: React.FC<OnlineStoreScreenProps> = ({ onBack }) => {
       });
     return () => {
       alive = false;
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     };
   }, []);
 
   const save = async (next: McpSettings) => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
     const enabled = { ...next, mcpEnabled: true };
     setSettings(enabled);
     setSaving(true);
     setSaved(null);
     const ok = await saveMcpSettingsToCloud(enabled);
     setSaving(false);
-    setSaved(ok ? 'Saved.' : 'Could not save. Sign in and try again.');
+    if (ok) {
+      confirmedSettingsRef.current = enabled;
+      setSaved('Saved.');
+    } else {
+      // Roll back to the last confirmed snapshot (re-fetching would only
+      // hand back this same row, or nothing while offline).
+      setSettings(confirmedSettingsRef.current);
+      setSaved('Could not save. Sign in and try again.');
+    }
+  };
+
+  // Debounced save for continuous input (slider drags, keyboard arrows):
+  // updates coalesce into one save shortly after the last change, and a
+  // pointer-release save cancels any pending debounce.
+  const scheduleSave = (next: McpSettings) => {
+    const enabled = { ...next, mcpEnabled: true };
+    setSettings(enabled);
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
+      void save(enabled);
+    }, 600);
   };
 
   const AiOrderingCard = (
@@ -76,11 +108,13 @@ const OnlineStoreScreen: React.FC<OnlineStoreScreenProps> = ({ onBack }) => {
               min={1}
               max={10}
               step={1}
+              disabled={saving}
               value={settings.deliveryRadiusKm}
-              onChange={(event) => setSettings({ ...settings, deliveryRadiusKm: Number(event.target.value) })}
+              onChange={(event) => scheduleSave({ ...settings, deliveryRadiusKm: Number(event.target.value) })}
+              onKeyUp={(event) => scheduleSave({ ...settings, deliveryRadiusKm: Number((event.target as HTMLInputElement).value) })}
               onMouseUp={(event) => save({ ...settings, deliveryRadiusKm: Number((event.target as HTMLInputElement).value) })}
               onTouchEnd={(event) => save({ ...settings, deliveryRadiusKm: Number((event.target as HTMLInputElement).value) })}
-              className="mt-2 w-full accent-[#3A3E98]"
+              className="mt-2 w-full accent-[#3A3E98] disabled:opacity-50"
             />
             <span className="text-xs text-gray-500">Applies to AI orders only. WhatsApp orders are unaffected.</span>
           </label>
@@ -89,7 +123,8 @@ const OnlineStoreScreen: React.FC<OnlineStoreScreenProps> = ({ onBack }) => {
             <span className="text-sm font-medium text-gray-700">Pause AI orders</span>
             <input
               type="checkbox"
-              className="h-5 w-5 accent-[#3A3E98]"
+              className="h-5 w-5 accent-[#3A3E98] disabled:opacity-50"
+              disabled={saving}
               checked={settings.ordersPaused}
               onChange={(event) => save({ ...settings, ordersPaused: event.target.checked })}
             />
@@ -124,12 +159,8 @@ const OnlineStoreScreen: React.FC<OnlineStoreScreenProps> = ({ onBack }) => {
 
   const ActiveState: React.FC = () => (
     <div className="p-4 space-y-5">
-      <Card>
-        <p className="text-sm text-gray-500 mb-1">Your store is live at:</p>
-        <a href="#" className="font-semibold text-lg text-[#3A3E98] break-all">
-          sunil-kirana.dukaan.ai
-        </a>
-      </Card>
+      {/* No fake store URL: no real shop domain/slug exists to display, so
+          the old hardcoded shop-URL card was removed. */}
 
       <button className="w-full bg-[#27AE60] text-white font-bold py-3 px-4 rounded-lg flex items-center justify-center text-lg shadow-md hover:opacity-90 transition-opacity active:scale-95 transform">
         <WhatsAppIcon className="w-6 h-6 mr-3" />

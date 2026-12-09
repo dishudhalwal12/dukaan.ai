@@ -53,3 +53,29 @@ export const isValidStockInput = (value: string): boolean => {
   if (!/^-?\d+$/.test(trimmed)) return false;
   return Number(trimmed) >= MIN_STOCK;
 };
+
+/**
+ * The product form's pre-save checks, in one place with the stock rule:
+ * a trimmed non-empty name, a finite price strictly above zero, and the
+ * stock input above. Returns the first problem as a plain message for the
+ * form to show inline, or null when the form may save. Mirrors the stock
+ * validation's "say it plainly instead of saving a corrected number"
+ * approach — a `-5` or `0` price, or a whitespace-only name, is refused.
+ */
+export const validateProductFormInput = (input: {
+  name: string;
+  price: string;
+  stock: string;
+}): string | null => {
+  if (!String(input.name ?? '').trim()) {
+    return 'Product name is required.';
+  }
+  const price = Number(String(input.price ?? '').trim());
+  if (!String(input.price ?? '').trim() || !Number.isFinite(price) || price <= 0) {
+    return 'Price has to be a number greater than 0.';
+  }
+  if (!isValidStockInput(input.stock)) {
+    return 'Stock has to be a whole number, 0 or more.';
+  }
+  return null;
+};

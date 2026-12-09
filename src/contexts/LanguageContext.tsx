@@ -1,5 +1,5 @@
 
-import React, { createContext, useState, useContext, useEffect, ReactNode, useCallback } from 'react';
+import React, { createContext, useState, useContext, useEffect, useRef, ReactNode, useCallback } from 'react';
 import { isSupportedLanguage, shouldAdoptRemoteLanguage } from '../data/languages.ts';
 import { saveMerchantPreferencesToCloud } from '../services/cloudSync.ts';
 
@@ -65,37 +65,70 @@ const hasLocalChoice = (): boolean => {
   }
 };
 
+// Hardcoded fallback copy for the loader states below. Deliberately NOT
+// t() keys: a missing bundle is exactly when no translation can be trusted to
+// render, and adding keys would require all seven locales for two strings
+// that only ever show on a network failure. Tradeoff accepted.
+const LOADER_LOADING_TEXT = 'Loading Dukaan…';
+const LOADER_ERROR_TEXT = 'Could not load the app language. Check your connection and try again.';
+const LOADER_RETRY_TEXT = 'Retry';
+
 // The provider component
 export const LanguageProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [language, setLanguageState] = useState<string>(readStoredLanguage);
   const [languageReady, setLanguageReady] = useState(false);
   const [translations, setTranslations] = useState<Translations>({});
   const [translationsLanguage, setTranslationsLanguage] = useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+  // Generation counter: a slow fetch for a language the user has already
+  // switched away from must not overwrite the newer bundle when it lands.
+  const loadGenerationRef = useRef(0);
 
   useEffect(() => {
+    const generation = ++loadGenerationRef.current;
+    const isCurrent = () => generation === loadGenerationRef.current;
+    setLoadFailed(false);
+
+    const fetchBundle = async (lang: string): Promise<Translations> => {
+      const response = await fetch(`./i18n/locales/${lang}.json`);
+      if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`);
+      }
+      return (await response.json()) as Translations;
+    };
+
     const fetchTranslations = async (lang: string) => {
       try {
-        const response = await fetch(`./i18n/locales/${lang}.json`);
-        if (!response.ok) {
-            throw new Error(`HTTP error! status: ${response.status}`);
-        }
-        const data = await response.json();
+        const data = await fetchBundle(lang);
+        if (!isCurrent()) return;
         setTranslations(data);
         setTranslationsLanguage(lang);
       } catch (error) {
+        if (!isCurrent()) return;
         console.error(`Could not load translations for ${lang}`, error);
         // Fallback to English if fetch fails
         if (lang !== 'en') {
-            await fetchTranslations('en');
+          try {
+            const english = await fetchBundle('en');
+            if (!isCurrent()) return;
+            setTranslations(english);
             // The English bundle is the best text available; let language-bound
             // generation proceed rather than wait forever for a bundle that is
             // not coming.
             setTranslationsLanguage(lang);
+          } catch (englishError) {
+            if (!isCurrent()) return;
+            console.error('Could not load the English fallback bundle', englishError);
+            setLoadFailed(true);
+          }
+        } else {
+          setLoadFailed(true);
         }
       }
     };
-    fetchTranslations(language);
-  }, [language]);
+    void fetchTranslations(language);
+  }, [language, retryNonce]);
 
   const markLanguageResolved = useCallback(() => {
     setLanguageReady(true);
@@ -152,10 +185,41 @@ export const LanguageProvider: React.FC<{ children: ReactNode }> = ({ children }
 
   const value = { language, setLanguage, applyRemoteLanguage, languageReady, markLanguageResolved, translationsLanguage, t };
 
-  // Only render children when translations are loaded to avoid flicker
+  const hasBundle = Object.keys(translations).length > 0;
+
+  // Only render children when translations are loaded to avoid flicker.
+  // While the first bundle is in flight — and, crucially, when it failed —
+  // show a plain loader/error state instead of a blank app: a failed English
+  // fetch used to leave `null` on screen forever with no way forward.
+  if (!hasBundle) {
+    return (
+      <LanguageContext.Provider value={value}>
+        <div className="min-h-[100dvh] bg-black text-white flex flex-col items-center justify-center gap-4 p-6 text-center">
+          {loadFailed ? (
+            <>
+              <p className="text-sm text-neutral-300">{LOADER_ERROR_TEXT}</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoadFailed(false);
+                  setRetryNonce((n) => n + 1);
+                }}
+                className="min-h-[44px] px-5 bg-[#E6E6FA] text-black font-bold text-sm rounded-xl hover:opacity-90"
+              >
+                {LOADER_RETRY_TEXT}
+              </button>
+            </>
+          ) : (
+            <p className="text-sm text-neutral-400">{LOADER_LOADING_TEXT}</p>
+          )}
+        </div>
+      </LanguageContext.Provider>
+    );
+  }
+
   return (
     <LanguageContext.Provider value={value}>
-      {Object.keys(translations).length > 0 ? children : null}
+      {children}
     </LanguageContext.Provider>
   );
 };

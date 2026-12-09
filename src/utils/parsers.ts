@@ -1,26 +1,38 @@
 import { Order, OrderStatus, OrderItem, Customer } from '../types.ts';
-import { generateRandomPhoneNumber } from './phone.ts';
+import {
+    importOrderTotal,
+    makeImportOrderId,
+    normalizeImportItems,
+    parseImportDate,
+} from './importOrders.ts';
 
 const createDummyCustomer = (): Customer => ({
     name: "Walk-in Customer",
-    whatsappNumber: generateRandomPhoneNumber(),
+    // No fabricated customer: an imported/walk-in order has no real number,
+    // and the order modal hides its WhatsApp action for an empty one.
+    whatsappNumber: '',
     address: "Local Store",
 });
 
-export const createDummyOrder = (items: OrderItem[]): Order => {
-    const total = items.reduce((acc, item) => {
-        const itemPrice = parseFloat(item.price.replace(/[^0-9.]/g, '')) || 0;
-        return acc + (itemPrice * item.quantity);
-    }, 0);
+export interface ImportOrderOptions {
+    /** Preserved source timestamp (CSV date column); defaults to now. */
+    timestamp?: string | null;
+    /** Preserved source order id; defaults to a collision-resistant import id. */
+    id?: string;
+}
+
+export const createDummyOrder = (items: OrderItem[], options: ImportOrderOptions = {}): Order => {
+    const safeItems = normalizeImportItems(Array.isArray(items) ? items : []);
+    const total = importOrderTotal(safeItems);
 
     return {
-        id: `B2C-${Math.floor(1000 + Math.random() * 9000)}`,
+        id: options.id?.trim() ? options.id.trim() : makeImportOrderId(),
         customer: createDummyCustomer(),
-        items,
+        items: safeItems,
         total,
         paymentMethod: 'COD',
         status: OrderStatus.COMPLETED, // Automatically mark completed for historical generic uploads
-        timestamp: new Date().toISOString(),
+        timestamp: parseImportDate(options.timestamp) ?? new Date().toISOString(),
     };
 };
 

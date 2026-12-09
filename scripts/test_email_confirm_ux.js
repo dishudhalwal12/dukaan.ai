@@ -1,6 +1,12 @@
 import assert from 'assert';
 import { mailTargetFor, GMAIL_APP_URL, GMAIL_WEB_URL, MAIL_FALLBACK_MS, shouldCancelMailFallback } from '../src/utils/openMail.ts';
-import { isUnconfirmedEmailError } from '../src/utils/authOutcome.ts';
+import {
+  isUnconfirmedEmailError,
+  confirmationPollDelayMs,
+  CONFIRMATION_POLL_MAX_ATTEMPTS,
+  CONFIRMATION_POLL_BASE_MS,
+  CONFIRMATION_POLL_MAX_MS,
+} from '../src/utils/authOutcome.ts';
 
 console.log('--- RUNNING EMAIL-CONFIRM UX TESTS ---');
 
@@ -58,6 +64,23 @@ assert.strictEqual(shouldCancelMailFallback('hidden'), true, 'a backgrounded pag
 assert.strictEqual(shouldCancelMailFallback('visible'), false, 'a visible page must keep the fallback armed');
 assert.strictEqual(shouldCancelMailFallback(''), false, 'unknown state must keep the fallback armed');
 console.log('✓ Test 5 Passed: only hidden cancels the fallback');
+
+// ── Test 6: confirmation polling is capped with backoff ─────────────────────
+console.log('\nTest 6: confirmationPollDelayMs bounds');
+assert.strictEqual(CONFIRMATION_POLL_MAX_ATTEMPTS, 40, 'poll attempts are capped (~40), not forever');
+assert.strictEqual(confirmationPollDelayMs(0), CONFIRMATION_POLL_BASE_MS, 'first wait is the base interval');
+assert.strictEqual(confirmationPollDelayMs(1), CONFIRMATION_POLL_BASE_MS * 1.5, 'then ×1.5 backoff');
+assert.ok(confirmationPollDelayMs(20) <= CONFIRMATION_POLL_MAX_MS, 'delay never exceeds the cap');
+assert.strictEqual(confirmationPollDelayMs(1000), CONFIRMATION_POLL_MAX_MS, 'delay saturates at the cap');
+assert.strictEqual(confirmationPollDelayMs(-5), CONFIRMATION_POLL_BASE_MS, 'negative attempts clamp to the base');
+let previous = 0;
+for (let attempt = 0; attempt < CONFIRMATION_POLL_MAX_ATTEMPTS; attempt += 1) {
+  const delay = confirmationPollDelayMs(attempt);
+  assert.ok(delay >= previous, 'delays are monotonic while backing off');
+  assert.ok(delay >= CONFIRMATION_POLL_BASE_MS);
+  previous = delay;
+}
+console.log('✓ Test 6 Passed: capped attempts, exponential backoff, monotonic delays');
 
 console.log('\n========================================');
 console.log('🎉 ALL EMAIL-CONFIRM UX TESTS PASSED! 🎉');
