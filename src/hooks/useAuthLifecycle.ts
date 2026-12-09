@@ -33,6 +33,7 @@ import {
   registerNotificationTapListener,
 } from '../utils/nativeBridge.ts';
 import { hasCompletedOnboarding, ONBOARDING_COMPLETE_KEY } from '../utils/onboardingStatus.ts';
+import { SHOP_UPI_ID_KEY, SHOP_UPI_PAYEE_NAME_KEY } from '../utils/upi.ts';
 import { resolveTabsFromBusinessType, TabConfig } from '../utils/tabResolver.ts';
 
 function applyCloudProfileToStorage(profile: any): void {
@@ -47,6 +48,8 @@ function applyCloudProfileToStorage(profile: any): void {
   setIf('dukan-language', profile.preferredLanguage);
   setIf('dukan-store-name', profile.storeDetails?.storeName);
   setIf('dukan-store-category', profile.storeDetails?.category);
+  setIf(SHOP_UPI_ID_KEY, profile.upiId ?? profile.storeDetails?.upiId);
+  setIf(SHOP_UPI_PAYEE_NAME_KEY, profile.upiPayeeName ?? profile.storeDetails?.upiPayeeName);
   setIfEmpty('dukan-store-address', profile.storeDetails?.storeAddress);
   setIfEmpty('dukan-supplier-name', profile.storeDetails?.supplierName);
   if (profile.storeDetails?.supplierWhatsapp && !localStorage.getItem('dukan-supplier-whatsapp')) {

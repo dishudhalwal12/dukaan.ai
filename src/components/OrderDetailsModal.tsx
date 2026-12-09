@@ -13,9 +13,12 @@ interface OrderDetailsModalProps {
   onClose: () => void;
   order: Order;
   onUpdateStatus: (orderId: string, status: OrderStatus) => void;
+  /** The shop's own UPI ID for the payment QR; falls back to the device-stored value in the QR modal. */
+  shopUpiId?: string | null;
+  shopUpiPayeeName?: string | null;
 }
 
-const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, order, onUpdateStatus }) => {
+const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, order, onUpdateStatus, shopUpiId, shopUpiPayeeName }) => {
   const [timeLeft, setTimeLeft] = useState(600); 
   const [showQrModal, setShowQrModal] = useState(false);
   useAndroidBackClose(isOpen && !showQrModal, onClose);
@@ -260,6 +263,8 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
         onClose={() => setShowQrModal(false)}
         onDone={handlePaymentDone}
         order={order}
+        shopUpiId={shopUpiId}
+        shopUpiPayeeName={shopUpiPayeeName}
       />
     </>
   );

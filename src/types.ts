@@ -75,6 +75,21 @@ export interface Order {
   channel?: 'whatsapp' | 'mcp' | 'pos';
 }
 
+/**
+ * A shop's own UPI payment details, shown on the QR for its orders.
+ *
+ * `upiId` is the shop's UPI handle (e.g. `yourshop@okbank`); a shop that has
+ * not set one up has no value here and its orders show no payment QR.
+ * `upiPayeeName` is the optional name the customer's payment app displays
+ * for that account. Mirrored from the `upi_id` / `upi_payee_name` columns of
+ * `business_profiles` — see `saveBusinessProfileToCloud` /
+ * `fetchBusinessProfileStateFromCloud` in `src/services/cloudSync.ts`.
+ */
+export interface ShopUpiDetails {
+  upiId?: string | null;
+  upiPayeeName?: string | null;
+}
+
 export interface UnityDeal {
   id: string;
   productId: string;

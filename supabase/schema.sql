@@ -77,6 +77,28 @@ CREATE TABLE public.business_profiles (
     ),
     store_location_captured_at TIMESTAMPTZ,
 
+    -- The shop's OWN UPI account, paid by the QR shown on its orders. NULL
+    -- means "not set up yet" and the app shows no QR then — a payee must
+    -- never be invented or shared between shops. upi_payee_name is the name
+    -- the customer's payment app displays for this account (optional; the
+    -- app falls back to the store name). Checks mirror the client validation
+    -- in src/utils/upi.ts; see migrations/2026-12-10_shop_upi_id.sql.
+    upi_id         TEXT CHECK (
+        upi_id IS NULL
+        OR (
+            upi_id = trim(upi_id)
+            AND char_length(upi_id) BETWEEN 3 AND 64
+            AND upi_id ~ '^[^@\s]+@[^@\s]+$'
+        )
+    ),
+    upi_payee_name TEXT CHECK (
+        upi_payee_name IS NULL
+        OR (
+            upi_payee_name = trim(upi_payee_name)
+            AND char_length(upi_payee_name) BETWEEN 1 AND 64
+        )
+    ),
+
     created_at   TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );

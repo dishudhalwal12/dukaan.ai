@@ -6,9 +6,14 @@ import { playOrderChime } from '../../utils/audioAlert.ts';
 import { notifyNewOrder } from '../../utils/nativeBridge.ts';
 import { useLanguage } from '../../contexts/LanguageContext.tsx';
 import { WhatsAppIcon } from '../Icons.tsx';
-import { buildUpiQrUrl, STORE_UPI_ID } from '../../utils/upi.ts';
+import { buildUpiQrUrl, DEMO_UPI_ID, DEMO_UPI_NAME } from '../../utils/upi.ts';
 
-const DEMO_QR_URL = buildUpiQrUrl({ id: 'DKN-DEMO-0001', total: 580 });
+// Walkthrough only: the demo QR pays the clearly-demo account above, never a
+// real shop's UPI ID (live orders build their QR from the shop's own details).
+const DEMO_QR_URL = buildUpiQrUrl(
+  { id: 'DKN-DEMO-0001', total: 580 },
+  { upiId: DEMO_UPI_ID, upiPayeeName: DEMO_UPI_NAME },
+);
 
 export type DemoOrderStep = 'new_order' | 'order_details' | 'scan_to_pay' | 'completed';
 
@@ -296,7 +301,7 @@ export const VirtualDemoOrderCard: React.FC<VirtualDemoOrderCardProps> = ({
             <div className="text-center space-y-1">
               <p className="text-sm font-normal text-neutral-400">{t('tour_demo_amount')}</p>
               <p className="text-3xl font-extrabold text-white tracking-tight">₹580.00</p>
-              <p className="text-xs font-mono text-neutral-400">{t('tour_demo_upi')}: {STORE_UPI_ID}</p>
+              <p className="text-xs font-mono text-neutral-400">{t('tour_demo_upi')}: {DEMO_UPI_ID}</p>
             </div>
 
             <button

@@ -6,6 +6,7 @@ import Card from '../components/Card.tsx';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
 import { useBusinessLabel } from '../hooks/useBusinessLabel.ts';
 import VirtualDemoOrderCard, { DemoOrderStep } from '../components/Walkthrough/VirtualDemoOrderCard.tsx';
+import { getStoredShopUpiDetails } from '../utils/upi.ts';
 
 const OrdersHeader: React.FC = () => {
     const label = useBusinessLabel('ORDERS');
@@ -162,6 +163,9 @@ const OrdersScreen: React.FC<OrdersScreenProps> = ({
 
   const filters = [OrderStatus.NEW, OrderStatus.PREPARING, OrderStatus.COMPLETED];
   const demoVisible = isWalkthroughActive;
+  // This shop's own UPI details for the payment QR, as saved this session
+  // (the QR modal re-reads them when it opens, so a just-edited value applies).
+  const { upiId: shopUpiId, upiPayeeName: shopUpiPayeeName } = getStoredShopUpiDetails();
 
   return (
     <div>
@@ -230,11 +234,13 @@ const OrdersScreen: React.FC<OrdersScreenProps> = ({
       )}
 
        {selectedOrder && (
-          <OrderDetailsModal 
+          <OrderDetailsModal
             isOpen={!!selectedOrder}
             onClose={() => setSelectedOrder(null)}
             order={selectedOrder}
             onUpdateStatus={handleUpdateStatus}
+            shopUpiId={shopUpiId}
+            shopUpiPayeeName={shopUpiPayeeName}
           />
         )}
     </div>

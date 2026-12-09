@@ -6,6 +6,12 @@ import { useLanguage } from '../../contexts/LanguageContext.tsx';
 import LocationModal from '../../components/LocationModal.tsx';
 import { getStoredStoreLocation, saveStoreLocation } from '../../utils/location.ts';
 import { saveStoreLocationToCloud, saveBusinessProfileToCloud, saveSupplierToCloud } from '../../services/cloudSync.ts';
+import {
+    getStoredShopUpiDetails,
+    isValidUpiId,
+    SHOP_UPI_ID_KEY,
+    SHOP_UPI_PAYEE_NAME_KEY,
+} from '../../utils/upi.ts';
 
 const FormField: React.FC<{ label: string; value: string; onChange: (value: string) => void; placeholder?: string }> = 
 ({ label, value, onChange, placeholder }) => (
@@ -33,6 +39,13 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     
     const [supplierName, setSupplierName] = useState(() => localStorage.getItem('dukan-supplier-name') || '');
     const [supplierWhatsapp, setSupplierWhatsapp] = useState(() => localStorage.getItem('dukan-supplier-whatsapp-display') || '');
+
+    // The shop's own UPI account: payment QRs on its orders pay this handle,
+    // and a shop with none set shows no QR (cash instead). Blank is allowed.
+    const [upiId, setUpiId] = useState(() => getStoredShopUpiDetails().upiId);
+    const [upiPayeeName, setUpiPayeeName] = useState(() => getStoredShopUpiDetails().upiPayeeName);
+    const [upiIdError, setUpiIdError] = useState('');
+    const [upiPayeeNameError, setUpiPayeeNameError] = useState('');
 
     const [isSaving, setIsSaving] = useState(false);
     const [isProcessingImage, setIsProcessingImage] = useState(false);
@@ -62,10 +75,32 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     };
 
     const handleSave = () => {
+        const trimmedUpiId = upiId.trim();
+        const trimmedUpiPayeeName = upiPayeeName.trim();
+        if (trimmedUpiId && !isValidUpiId(trimmedUpiId)) {
+            setUpiIdError(t('manage_store_upi_id_invalid'));
+            return;
+        }
+        if (trimmedUpiPayeeName.length > 64) {
+            setUpiPayeeNameError(t('manage_store_upi_payee_name_invalid'));
+            return;
+        }
+        setUpiIdError('');
+        setUpiPayeeNameError('');
         setIsSaving(true);
         try {
             localStorage.setItem('dukan-store-name', storeName);
             localStorage.setItem('dukan-store-category', category);
+            if (trimmedUpiId) {
+                localStorage.setItem(SHOP_UPI_ID_KEY, trimmedUpiId);
+            } else {
+                localStorage.removeItem(SHOP_UPI_ID_KEY);
+            }
+            if (trimmedUpiPayeeName) {
+                localStorage.setItem(SHOP_UPI_PAYEE_NAME_KEY, trimmedUpiPayeeName);
+            } else {
+                localStorage.removeItem(SHOP_UPI_PAYEE_NAME_KEY);
+            }
             if (storeBanner) {
                 localStorage.setItem('dukan-store-banner', storeBanner);
             } else {
@@ -78,7 +113,7 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             localStorage.setItem('dukan-supplier-whatsapp', whatsappDigits);
             localStorage.setItem('dukan-supplier-whatsapp-display', supplierWhatsapp); // Save display version too
 
-            console.log('Saving store details:', { storeName, category, supplierName, supplierWhatsapp });
+            console.log('Saving store details:', { storeName, category, supplierName, supplierWhatsapp, upiId: trimmedUpiId, upiPayeeName: trimmedUpiPayeeName });
 
             // Persist updated store & supplier details to Supabase cloud profile
             const readJson = (key: string) => {
@@ -91,10 +126,17 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                     category,
                     supplierName,
                     supplierWhatsapp: whatsappDigits,
+                    upiId: trimmedUpiId || undefined,
+                    upiPayeeName: trimmedUpiPayeeName || undefined,
                 },
                 answers: readJson('dukan-store-context'),
                 ownerName: localStorage.getItem('dukan-profile-name') || undefined,
                 preferredLanguage: localStorage.getItem('dukan-language') || 'en',
+                // Explicit (even when '') so cloudSync clears the columns when
+                // the shop removes its UPI ID here, instead of carrying the
+                // device-stored value forward.
+                upiId: trimmedUpiId,
+                upiPayeeName: trimmedUpiPayeeName,
                 timestamp: new Date().toISOString(),
             }, undefined, readJson('dukan-business-intelligence-context'));
 
@@ -188,6 +230,41 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                 <span className="material-symbols-outlined">content_copy</span>
                             </button>
                         </div>
+                    </div>
+
+                    <div>
+                        <label className="block text-sm font-medium text-neutral-400 mb-1.5 px-1">{t('label_shop_upi_id')}</label>
+                        <input
+                            type="text"
+                            value={upiId}
+                            placeholder={t('placeholder_shop_upi_id_example')}
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
+                            onChange={(e) => { setUpiId(e.target.value); if (upiIdError) setUpiIdError(''); }}
+                            onBlur={() => setUpiId((value) => value.trim())}
+                            className="w-full bg-transparent border-b-2 border-neutral-600 text-white text-lg py-2 focus:outline-none focus:border-[#E6E6FA] placeholder-neutral-400 transition-colors duration-300"
+                        />
+                        {upiIdError ? (
+                            <p role="alert" className="text-xs text-red-400 mt-1.5 px-1">{upiIdError}</p>
+                        ) : (
+                            <p className="text-xs text-neutral-500 mt-1.5 px-1">{t('manage_store_upi_hint')}</p>
+                        )}
+                    </div>
+
+                    <div>
+                        <label className="block text-sm font-medium text-neutral-400 mb-1.5 px-1">{t('label_upi_payee_name')}</label>
+                        <input
+                            type="text"
+                            value={upiPayeeName}
+                            placeholder={t('placeholder_upi_payee_name_example')}
+                            onChange={(e) => { setUpiPayeeName(e.target.value); if (upiPayeeNameError) setUpiPayeeNameError(''); }}
+                            onBlur={() => setUpiPayeeName((value) => value.trim())}
+                            className="w-full bg-transparent border-b-2 border-neutral-600 text-white text-lg py-2 focus:outline-none focus:border-[#E6E6FA] placeholder-neutral-400 transition-colors duration-300"
+                        />
+                        {upiPayeeNameError && (
+                            <p role="alert" className="text-xs text-red-400 mt-1.5 px-1">{upiPayeeNameError}</p>
+                        )}
                     </div>
                 </div>
 

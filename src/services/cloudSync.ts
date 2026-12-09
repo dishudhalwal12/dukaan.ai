@@ -8,6 +8,12 @@ import {
   stripOptionalOrderColumns,
 } from '../utils/cloudRows.ts';
 import { getStoredStoreLocation, StoreLocation } from '../utils/location.ts';
+import {
+  getStoredShopUpiDetails,
+  isValidUpiId,
+  normalizeUpiId,
+  normalizeUpiPayeeName,
+} from '../utils/upi.ts';
 import { isMcpOrderId } from '../utils/orderOwnership.ts';
 import { noteSyncError } from '../utils/telemetry.ts';
 import { isSignupAfterCutoff } from '../utils/walkthroughGate.js';
@@ -81,33 +87,79 @@ export const saveBusinessProfileToCloud = async (
       authOwnerCols.owner_last_name = parts.length > 1 ? parts.slice(1).join(' ') : 'Owner';
     }
 
-    const { error } = await supabase
-      .from('business_profiles')
-      .upsert(
-        {
-          user_id: userId,
-          store_name: storeName,
-          category:
-            effectiveProfile?.storeDetails?.category ??
-            localStorage.getItem('dukan-store-category') ??
-            'Kirana / General Store',
-          profile_data: effectiveProfile,
-          onboarding: onboarding ?? {},
-          ...nonNullColumns(authOwnerCols),
-          preferred_language: localStorage.getItem('dukan-language') || effectiveProfile?.preferredLanguage || 'en',
-          ...(storeLocation
-            ? {
-                store_lat: storeLocation.lat,
-                store_lng: storeLocation.lng,
-                store_location_accuracy_m: storeLocation.accuracy_m,
-                store_location_source: storeLocation.source,
-                store_location_captured_at: storeLocation.captured_at,
-              }
-            : {}),
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'user_id' }
-      );
+    // The shop's own UPI details (`upi_id` / `upi_payee_name` columns, mirrored
+    // into `profile_data`). An explicit value from the caller wins — including
+    // '' from Manage Store, which means the shop cleared it. When the caller
+    // does not mention UPI at all (Edit Profile, supplier saves, …) the
+    // device-stored value is carried forward, so those saves never clear a
+    // UPI ID they know nothing about. An invalid handle is left out of the
+    // payload rather than failing the whole profile save.
+    const explicitUpiId =
+      effectiveProfile?.upiId !== undefined ? effectiveProfile.upiId : effectiveProfile?.storeDetails?.upiId;
+    const explicitUpiPayeeName =
+      effectiveProfile?.upiPayeeName !== undefined
+        ? effectiveProfile.upiPayeeName
+        : effectiveProfile?.storeDetails?.upiPayeeName;
+    const storedUpi = getStoredShopUpiDetails();
+    const resolvedUpiId = normalizeUpiId(explicitUpiId !== undefined ? explicitUpiId : storedUpi.upiId);
+    const upiIdUsable = !resolvedUpiId || isValidUpiId(resolvedUpiId);
+    if (resolvedUpiId && !upiIdUsable) {
+      console.warn('Not saving an invalid shop UPI ID:', resolvedUpiId);
+    }
+    const payeeNameSource = explicitUpiPayeeName !== undefined ? explicitUpiPayeeName : storedUpi.upiPayeeName;
+    const payeeNameTrimmed = typeof payeeNameSource === 'string' ? payeeNameSource.trim() : '';
+    const resolvedUpiPayeeName = normalizeUpiPayeeName(payeeNameSource);
+    const payeeNameUsable = !(payeeNameTrimmed && !resolvedUpiPayeeName);
+    if (payeeNameTrimmed && !payeeNameUsable) {
+      console.warn('Not saving an over-long shop UPI payee name.');
+    }
+    // Ride along in `profile_data` too, so the value survives even against a
+    // database that has not run the upi_id migration yet (see the retry below).
+    const profileDataForSave =
+      (resolvedUpiId && upiIdUsable) || resolvedUpiPayeeName
+        ? {
+            ...effectiveProfile,
+            ...(resolvedUpiId && upiIdUsable ? { upiId: resolvedUpiId } : {}),
+            ...(resolvedUpiPayeeName ? { upiPayeeName: resolvedUpiPayeeName } : {}),
+          }
+        : effectiveProfile;
+
+    const payload: Record<string, any> = {
+      user_id: userId,
+      store_name: storeName,
+      category:
+        effectiveProfile?.storeDetails?.category ??
+        localStorage.getItem('dukan-store-category') ??
+        'Kirana / General Store',
+      profile_data: profileDataForSave,
+      onboarding: onboarding ?? {},
+      ...nonNullColumns(authOwnerCols),
+      preferred_language: localStorage.getItem('dukan-language') || effectiveProfile?.preferredLanguage || 'en',
+      ...(storeLocation
+        ? {
+            store_lat: storeLocation.lat,
+            store_lng: storeLocation.lng,
+            store_location_accuracy_m: storeLocation.accuracy_m,
+            store_location_source: storeLocation.source,
+            store_location_captured_at: storeLocation.captured_at,
+          }
+        : {}),
+      updated_at: new Date().toISOString(),
+    };
+    if ((explicitUpiId !== undefined || storedUpi.upiId) && upiIdUsable) {
+      payload.upi_id = resolvedUpiId || null;
+    }
+    if ((explicitUpiPayeeName !== undefined || storedUpi.upiPayeeName) && payeeNameUsable) {
+      payload.upi_payee_name = resolvedUpiPayeeName || null;
+    }
+
+    let { error } = await supabase.from('business_profiles').upsert(payload, { onConflict: 'user_id' });
+    if (error && isMissingOptionalColumnError(error) && ('upi_id' in payload || 'upi_payee_name' in payload)) {
+      // Pre-migration database: retry without the new columns. The rest of
+      // the profile still saves, and the UPI details ride in `profile_data`.
+      const { upi_id, upi_payee_name, ...payloadWithoutUpi } = payload;
+      ({ error } = await supabase.from('business_profiles').upsert(payloadWithoutUpi, { onConflict: 'user_id' }));
+    }
 
     if (error) {
       console.warn('Supabase DB Error (saveBusinessProfileToCloud):', error.message);
@@ -191,24 +243,58 @@ export const fetchBusinessProfileStateFromCloud = async (
     const userId = await requireCloudUserId();
     if (!userId) return { profile: null, failed: false };
 
-    const { data, error } = await supabase
+    const profileColumns =
+      'profile_data, store_name, category, onboarding, owner_first_name, owner_last_name, preferred_language, store_lat, store_lng, store_location_accuracy_m, store_location_source, store_location_captured_at, upi_id, upi_payee_name';
+    let { data, error } = await supabase
       .from('business_profiles')
-      .select(
-        'profile_data, store_name, category, onboarding, owner_first_name, owner_last_name, preferred_language, store_lat, store_lng, store_location_accuracy_m, store_location_source, store_location_captured_at'
-      )
+      .select(profileColumns)
       .eq('user_id', userId)
       .maybeSingle();
+
+    // A missing column surfaces differently on a read (SQLSTATE 42703 /
+    // "column … does not exist") than on a write (PGRST204), so accept both.
+    const missingUpiColumnError =
+      error &&
+      (isMissingOptionalColumnError(error) ||
+        error.code === '42703' ||
+        /upi_id|upi_payee_name/.test(error.message || ''));
+    if (missingUpiColumnError) {
+      // Pre-migration database without the UPI columns: read the profile as
+      // before; any UPI details already saved ride in `profile_data` below.
+      ({ data, error } = await supabase
+        .from('business_profiles')
+        .select(
+          'profile_data, store_name, category, onboarding, owner_first_name, owner_last_name, preferred_language, store_lat, store_lng, store_location_accuracy_m, store_location_source, store_location_captured_at'
+        )
+        .eq('user_id', userId)
+        .maybeSingle());
+    }
 
     if (error) {
       console.warn('Supabase error fetching business profile:', error.message);
       return { profile: null, failed: true };
     }
 
-    if (data && (data.profile_data || data.store_name || data.category || data.owner_first_name || data.onboarding)) {
+    if (
+      data &&
+      (data.profile_data ||
+        data.store_name ||
+        data.category ||
+        data.owner_first_name ||
+        data.onboarding ||
+        data.upi_id ||
+        data.upi_payee_name)
+    ) {
       const pd = data.profile_data && typeof data.profile_data === 'object' ? data.profile_data : {};
       const preferredLanguage = data.preferred_language ?? pd.preferredLanguage ?? null;
       if (preferredLanguage) localStorage.setItem('dukan-language', preferredLanguage);
       const fallbackOwner = [data.owner_first_name, data.owner_last_name].filter(Boolean).join(' ').trim() || undefined;
+      // Shop UPI details: the dedicated columns win, then the `profile_data`
+      // copies older saves wrote. `upi_id` <-> `upiId`, `upi_payee_name` <-> `upiPayeeName`.
+      const firstUpiValue = (...values: unknown[]): string | null =>
+        values.map((value) => (typeof value === 'string' ? value.trim() : '')).find(Boolean) ?? null;
+      const upiId = firstUpiValue(data.upi_id, pd.upiId, pd.storeDetails?.upiId);
+      const upiPayeeName = firstUpiValue(data.upi_payee_name, pd.upiPayeeName, pd.storeDetails?.upiPayeeName);
       return {
         failed: false,
         profile: {
@@ -217,11 +303,15 @@ export const fetchBusinessProfileStateFromCloud = async (
             ...(pd.storeDetails || {}),
             ...(data.store_name ? { storeName: data.store_name } : {}),
             ...(data.category ? { category: data.category } : {}),
+            ...(upiId ? { upiId } : {}),
+            ...(upiPayeeName ? { upiPayeeName } : {}),
           },
           category: data.category ?? pd.category,
           onboarding: data.onboarding ?? pd.onboarding,
           ownerName: pd.ownerName || fallbackOwner,
           preferredLanguage,
+          upiId,
+          upiPayeeName,
           storeLocation:
             typeof data.store_lat === 'number' && typeof data.store_lng === 'number'
               ? {

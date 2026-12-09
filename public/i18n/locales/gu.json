@@ -183,5 +183,14 @@
   "tour_demo_replay": "ડેમો ફરી જુઓ",
   "tour_demo_close": "ડેમો બંધ કરો",
   "settings_walkthrough_section": "વોકથ્રુ",
-  "settings_walkthrough": "એપ ટૂર બતાવો"
+  "settings_walkthrough": "એપ ટૂર બતાવો",
+  "label_shop_upi_id": "Shop UPI ID",
+  "placeholder_shop_upi_id_example": "e.g. yourshop@okbank",
+  "label_upi_payee_name": "UPI Payee Name",
+  "placeholder_upi_payee_name_example": "e.g. Sunil's Kirana Store",
+  "manage_store_upi_hint": "Shown on the payment QR for your orders. Leave blank if you collect cash.",
+  "manage_store_upi_id_invalid": "Enter a valid UPI ID like yourshop@okbank, with no spaces.",
+  "manage_store_upi_payee_name_invalid": "UPI payee name must be 64 characters or fewer.",
+  "upi_qr_missing_title": "No UPI ID set up yet",
+  "upi_qr_missing_body": "Add your shop's UPI ID in Settings > Manage Store to show a payment QR. Until then, collect cash from the customer."
 }
