@@ -38,6 +38,12 @@ jobs:
         run: npx tsc --noEmit
       - name: Master stress test (Hermetic 10-checkpoint suite)
         run: npm run stress:hermetic
+      # JWT-aware secret guard (scripts/check-secrets.mjs): rejects non-anon
+      # JWTs in tracked files / dist and non-anon pins in vercel.json. Runs
+      # here on the tracked tree as well as via build's postbuild hook, so a
+      # service_role-shaped JWT fails CI even before the bundle exists.
+      - name: Secret guard (JWT-aware)
+        run: node scripts/check-secrets.mjs
       - name: Build production bundle & verify secrets
         run: npm run build
 

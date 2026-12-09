@@ -85,7 +85,7 @@ function pickAnonKey(env, supabaseUrl) {
 
 export function readConfig(env = process.env) {
   const supabaseUrl = trimUrl(env.SUPABASE_URL || env.VITE_SUPABASE_URL);
-  const serviceKey = String(env.SUPABASE_SERVICE_KEY || env.SUPABASE_SERVICE_ROLE_KEY || '');
+  const serviceKey = String(env.SUPABASE_SERVICE_KEY || env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SECRET_KEY || '');
   // Every copy of the public key, most-likely-correct first. `anonKey` stays the
   // single value the clients read; `anonKeys` is the fallback ladder that
   // mcp/keys.js walks when the preferred copy is refused by the project.

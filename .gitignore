@@ -50,6 +50,12 @@ scripts/local-ai/__pycache__/
 # WhatsApp engine runtime state (orders, chats, message log — contains customer PII)
 whatsapp/store/
 whatsapp/auth_info/
+# Legacy bot stores at the whatsapp/ root and atomic-write debris
+# (backup copies, the order-ID sequence counter, in-flight temp files).
+whatsapp/dukan_*.json
+whatsapp/store/*.bak
+*.seq
+*.tmp-*
 
 # Vercel CLI project link (machine-specific ids)
 .vercel
@@ -75,8 +81,13 @@ src-tauri/gen/apple/.tauri/
 keystore.properties
 .work/
 .secrets/
+firebase-admin.json
 *firebase-adminsdk*.json
 **/google-services.json
 google-services.json
+# Tooling/service output that must never be committed
+mcp-app-dist/
+.playwright/
+.shannon/
 src-tauri/dukaan-native/android/build/
 src-tauri/dukaan-native/target/

@@ -39,7 +39,6 @@ const LOCAL_PUSH_LOG_PATH = join(ROOT, '.work', 'admin-push-history.json');
 const WHATSAPP_QR_CACHE_PATH = join(ROOT, '.work', 'whatsapp-qr.png');
 const WHATSAPP_LIVE_QR_JSON_PATH = join(ROOT, '.work', 'whatsapp-live-qr.json');
 const LOCAL_OPS_TOKEN_PATH = join(ROOT, '.work', 'local-ops-token');
-const BOT_BASE = 'http://127.0.0.1:5001';
 
 function loadRootEnv() {
   const envPath = join(ROOT, '.env');
@@ -63,6 +62,16 @@ function getEnv(fileEnv, key) {
 }
 
 const fileEnv = loadRootEnv();
+// The bot's port comes from PORT (process env wins over .env, via getEnv),
+// NOT from this server's own fixed 5055 listen port above. In Docker,
+// PORT=5001 is the bot; standalone, a custom PORT in .env moves the bot and
+// the admin panel must follow it instead of probing a dead 5001.
+const BOT_PORT_RAW = getEnv(fileEnv, 'PORT');
+const BOT_PORT =
+  /^\d+$/.test(BOT_PORT_RAW) && Number(BOT_PORT_RAW) >= 1 && Number(BOT_PORT_RAW) <= 65535
+    ? Number(BOT_PORT_RAW)
+    : 5001;
+const BOT_BASE = `http://127.0.0.1:${BOT_PORT}`;
 const SUPABASE_URL = (getEnv(fileEnv, 'SUPABASE_URL') || getEnv(fileEnv, 'VITE_SUPABASE_URL')).replace(/\/+$/, '');
 const SUPABASE_SERVICE_KEY =
   getEnv(fileEnv, 'SUPABASE_SERVICE_KEY') ||

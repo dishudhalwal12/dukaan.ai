@@ -25,7 +25,10 @@ const SERVICES = [
     args: ['server.js'],
     cwd: join(ROOT, 'whatsapp'),
     env: {
-      ENABLE_OPS_CONSOLE: '1',
+      // Pass through the operator's choice; default OFF. The /ops console
+      // can re-pair the WhatsApp session, so the container must not
+      // force-enable it (ENABLE_OPS_CONSOLE=1 in the real environment only).
+      ENABLE_OPS_CONSOLE: process.env.ENABLE_OPS_CONSOLE || '0',
       PORT: process.env.PORT || '5001',
     },
   },

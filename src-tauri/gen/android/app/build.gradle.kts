@@ -42,7 +42,20 @@ android {
         getByName("release") {
             isMinifyEnabled = true
             isShrinkResources = true
-            if (!file("keystore.properties").exists() && !rootProject.file("keystore.properties").exists()) {
+            val hasKeystoreProperties = file("keystore.properties").exists() || rootProject.file("keystore.properties").exists()
+            // A release assemble/bundle must never silently fall back to debug
+            // signing (an uninstallable/mis-signed "release" that looks fine).
+            // Only fail when a release packaging task was actually requested,
+            // so debug builds, IDE sync and help tasks keep configuring.
+            val releaseTaskRequested = gradle.startParameter.taskNames.any { it.contains("Release") }
+            if (releaseTaskRequested && !hasKeystoreProperties) {
+                throw GradleException(
+                    "Release build requires keystore.properties (release signing) — refusing to fall back to debug signing. " +
+                    "Create keystore.properties next to this build file (see the Tauri Android signing docs) and retry. " +
+                    "Note: Firebase also needs google-services.json in this module for release builds."
+                )
+            }
+            if (!hasKeystoreProperties && !releaseTaskRequested) {
                 signingConfig = signingConfigs.getByName("debug")
             }
             optimization {

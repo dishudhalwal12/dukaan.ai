@@ -88,7 +88,11 @@ if [ ! -f ".secrets/firebase-admin.json" ]; then
 fi
 
 mkdir -p whatsapp/auth_info whatsapp/store .secrets .work
-chmod 755 whatsapp/auth_info whatsapp/store
+# The paired WhatsApp session and the secrets dir (Firebase service account)
+# are credentials, not world-readable state: owner-only. The order store
+# stays 755 so the container's dukaan user can traverse/mount it as before.
+chmod 700 whatsapp/auth_info .secrets
+chmod 755 whatsapp/store
 echo -e "  ${GREEN}✓ Preflight checks ready.${NC}"
 
 # ── GATE 2: Fail-Closed Multi-Stage Docker Build & Tests ───────────────────────

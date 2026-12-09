@@ -65,6 +65,13 @@ const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
     'vercel.json rewrites must stay on this deployment'
   );
   assert.strictEqual(vercel.outputDirectory, 'dist', 'Vercel serves the built static site');
+  // The MCP handler itself accepts /mcp/ (it strips trailing slashes), so the
+  // deployment must route it too — otherwise the trailing-slash URL 404s here
+  // while working against the handler directly.
+  assert.ok(
+    rewrites.some((rule) => rule.source === '/mcp/'),
+    'vercel.json must route the trailing-slash /mcp/ twin of the MCP endpoint'
+  );
   ok('vercel.json serves the static build and proxies nothing off-platform');
 }
 
@@ -136,6 +143,20 @@ const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
     `the confirmation link must be root-relative, because a static deploy serves only "/" — got "${link[1]}"`
   );
   ok('the documented confirmation link lands on a path the static deploy serves');
+}
+
+// ── 7. the production CSP grants no loopback origins ─────────────────────────
+{
+  // vercel.json headers apply to the PRODUCTION deployment. A loopback
+  // connect-src there only widens the policy (a shopkeeper's browser dialing
+  // its own machine is never the intended backend — see check-secrets.mjs);
+  // local development uses Vite's own server, which needs no entry here.
+  const vercel = JSON.parse(readFileSync(join(root, 'vercel.json'), 'utf8'));
+  const headers = (vercel.headers || []).flatMap((rule) => rule.headers || []);
+  const csp = headers.find((h) => h.key === 'Content-Security-Policy');
+  assert.ok(csp, 'vercel.json must set a Content-Security-Policy');
+  assert.ok(!/localhost|127\.0\.0\.1/.test(csp.value), 'production CSP must not allow loopback connect origins');
+  ok('the production CSP allows no loopback origins');
 }
 
 console.log('\n========================================');

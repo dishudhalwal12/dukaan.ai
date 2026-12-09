@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "WhatsApp AI Ordering Engine & Shopkeeper POS for Dukaan.ai",
   "type": "module",
+  "engines": {
+    "node": ">=22.9"
+  },
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
