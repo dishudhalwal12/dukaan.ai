@@ -257,14 +257,19 @@ export function resetAllContext() {
  * handleMessage (throttled) instead of by a timer, so importing this module
  * never starts background work in tests or tools. Returns entries removed.
  */
-export function sweepIdleBotState(now = Date.now()) {
+export function sweepIdleBotState(now = Date.now(), exceptJid = null) {
   let removed = 0;
   const drop = (map, jid) => { if (map.delete(jid)) removed += 1; };
+  // The JID currently being served is never swept mid-turn: its lazily-read
+  // state (location pin, session) expires through the getters as before,
+  // and its matched shop must survive the turn that is about to use it.
+  const skip = (jid) => jid === exceptJid;
 
   for (const [jid, at] of activeSessions) {
-    if (now - at > SESSION_IDLE_TTL_MS) drop(activeSessions, jid);
+    if (!skip(jid) && now - at > SESSION_IDLE_TTL_MS) drop(activeSessions, jid);
   }
   for (const jid of [...awaitingLocations]) {
+    if (skip(jid)) continue;
     const since = awaitingSince.get(jid);
     if (since === undefined) { awaitingSince.set(jid, now); continue; } // grace: stamp unknown-age entries once
     if (now - since > SESSION_IDLE_TTL_MS) {
@@ -275,10 +280,10 @@ export function sweepIdleBotState(now = Date.now()) {
     }
   }
   for (const [jid, entry] of customerLocations) {
-    if (now - (entry?.at || 0) > SESSION_IDLE_TTL_MS) drop(customerLocations, jid);
+    if (!skip(jid) && now - (entry?.at || 0) > SESSION_IDLE_TTL_MS) drop(customerLocations, jid);
   }
   for (const [jid, cart] of customerCarts) {
-    if (cart && now - (cart.updatedAt || 0) > SESSION_IDLE_TTL_MS) drop(customerCarts, jid);
+    if (!skip(jid) && cart && now - (cart.updatedAt || 0) > SESSION_IDLE_TTL_MS) drop(customerCarts, jid);
   }
   // Shop/history/offer state has no clock of its own: drop it once nothing
   // live (session, handshake, location, cart) remains for that JID.
@@ -288,6 +293,7 @@ export function sweepIdleBotState(now = Date.now()) {
     ...customerLocations.keys(),
     ...customerCarts.keys(),
   ]);
+  if (exceptJid) liveJids.add(exceptJid);
   for (const jid of [...activeShops.keys()]) {
     if (!liveJids.has(jid)) drop(activeShops, jid);
   }
@@ -301,10 +307,10 @@ export function sweepIdleBotState(now = Date.now()) {
 }
 
 let lastIdleSweepAt = 0;
-function maybeSweepIdleBotState(now = Date.now()) {
+function maybeSweepIdleBotState(now = Date.now(), exceptJid = null) {
   if (now - lastIdleSweepAt < 60_000) return;
   lastIdleSweepAt = now;
-  sweepIdleBotState(now);
+  sweepIdleBotState(now, exceptJid);
 }
 
 // Affirmative regex for explicit order confirmation
@@ -1926,10 +1932,11 @@ export const dukanBot = {
     const pushName = msg.pushName || '';
     const phone = msg.from || resolvePhoneNumber(jid);
 
-    // Opportunistically expire other customers' idle state (throttled), then
-    // keep this engaged chat warm (sliding idle window).
-    maybeSweepIdleBotState();
+    // Keep this engaged chat warm (sliding idle window), then
+    // opportunistically expire OTHER customers' idle state (throttled;
+    // this JID is exempt so its matched shop/cart survive this turn).
     activateSession(jid, Date.now());
+    maybeSweepIdleBotState(Date.now(), jid);
 
     // A pin on this turn is remembered for every later turn; `loc` is the
     // location to use for the rest of this message (explicit pin, else memory).
