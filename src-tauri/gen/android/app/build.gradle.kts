@@ -26,6 +26,19 @@ android {
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
+    signingConfigs {
+        create("release") {
+            val ksProps = Properties()
+            val ksFile = file("keystore.properties")
+            if (ksFile.exists()) {
+                ksFile.inputStream().use { ksProps.load(it) }
+                storeFile = file(ksProps.getProperty("storeFile"))
+                storePassword = ksProps.getProperty("storePassword")
+                keyAlias = ksProps.getProperty("keyAlias")
+                keyPassword = ksProps.getProperty("keyPassword")
+            }
+        }
+    }
     buildTypes {
         getByName("debug") {
             manifestPlaceholders["usesCleartextTraffic"] = "true"
@@ -57,6 +70,9 @@ android {
             }
             if (!hasKeystoreProperties && !releaseTaskRequested) {
                 signingConfig = signingConfigs.getByName("debug")
+            }
+            if (hasKeystoreProperties) {
+                signingConfig = signingConfigs.getByName("release")
             }
             optimization {
                enable = true
