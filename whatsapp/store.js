@@ -48,6 +48,44 @@ function saveMessages() {
   }
 }
 
+// --- Debounced persistence (H-B7) -------------------------------------------
+// Policy: keep ALL chats/messages in memory and on disk (no per-chat cap or
+// truncation). export_training_data.js and the ops chat readers consume the
+// full JSON files, so dropping history would silently change their input; a
+// JSONL append would change the on-disk format those readers expect. The cost
+// that actually hurt was rewriting both whole files synchronously on EVERY
+// message (O(n^2) over a burst, event-loop stalls inside messages.upsert).
+// Instead, mutations only mark their file dirty and schedule one coalesced
+// atomic write 250ms later; a burst of N messages costs one rewrite. The
+// trade-off is a <=250ms window where the newest messages exist only in
+// memory — flush() (wired into graceful shutdown in server.js) forces the
+// pending write immediately, so a clean shutdown loses nothing.
+export const STORE_SAVE_DEBOUNCE_MS = 250;
+let chatsDirty = false;
+let messagesDirty = false;
+let saveTimer = null;
+
+function flushPendingWrites() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (chatsDirty) {
+    chatsDirty = false;
+    saveChats();
+  }
+  if (messagesDirty) {
+    messagesDirty = false;
+    saveMessages();
+  }
+}
+
+function scheduleSave() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(flushPendingWrites, STORE_SAVE_DEBOUNCE_MS);
+  saveTimer.unref?.();
+}
+
 export const store = {
   getChats() {
     return [...chats].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
@@ -106,8 +144,9 @@ export const store = {
       chats.push(chat);
     }
 
-    saveChats();
-    saveMessages();
+    chatsDirty = true;
+    messagesDirty = true;
+    scheduleSave();
     return chat;
   },
 
@@ -115,21 +154,26 @@ export const store = {
     const chat = chats.find((c) => c.jid === jid);
     if (chat) {
       chat.unread = 0;
-      saveChats();
+      chatsDirty = true;
+      scheduleSave();
     }
   },
 
-  // Re-writes the in-memory state to disk. Every mutation already saves
-  // synchronously, so this is a belt-and-braces no-op for async buffering —
-  // it exists so graceful shutdown has an explicit flush point.
+  // Forces any pending debounced write to disk immediately. Graceful
+  // shutdown calls this, so the debounce window never survives a clean stop.
   flush() {
-    saveChats();
-    saveMessages();
+    flushPendingWrites();
   },
 
   clear() {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
     chats = [];
     messages = {};
+    chatsDirty = false;
+    messagesDirty = false;
     saveChats();
     saveMessages();
   }

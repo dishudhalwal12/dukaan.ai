@@ -89,6 +89,7 @@ export function createApiAuth({
   maxEntries = 500,
   now = () => Date.now(),
   operatorIds = new Set(),
+  timeoutMs = 8000,
 } = {}) {
   const base = String(supabaseUrl || '').replace(/\/+$/, '');
   const projectKey = String(supabaseKey || '');
@@ -142,23 +143,31 @@ export function createApiAuth({
       if (hit) return hit;
     }
     if (!base || !projectKey || typeof fetchImpl !== 'function') return null;
+    // Bounded verify fetch (same AbortController+timer pattern as
+    // dukanCloud.restRequest): a hung Supabase auth endpoint must fail
+    // closed within timeoutMs instead of stalling every request behind it.
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     let res;
+    let user;
     try {
       res = await fetchImpl(`${base}/auth/v1/user`, {
         headers: { apikey: projectKey, Authorization: `Bearer ${token}` },
+        signal: ctrl.signal,
       });
+      if (!res || res.status !== 200) {
+        evict(token);
+        return null;
+      }
+      try {
+        user = await res.json();
+      } catch {
+        return null;
+      }
     } catch {
       return null; // a verification that cannot complete must not open the API
-    }
-    if (!res || res.status !== 200) {
-      evict(token);
-      return null;
-    }
-    let user;
-    try {
-      user = await res.json();
-    } catch {
-      return null;
+    } finally {
+      clearTimeout(timer);
     }
     const userId = user && user.id ? String(user.id) : '';
     if (!userId) return null;

@@ -1,6 +1,6 @@
 import fs from 'fs';
 import { store } from '../store.js';
-import { buildOpenCodeRequest, resolveOpenCodeConfig } from '../aiProxy.js';
+import { buildOpenCodeRequest, resolveOpenCodeConfig, fetchWithTimeout } from '../aiProxy.js';
 import { hasControlChars, resolveAndValidateWebhookUrl } from '../security.js';
 
 function upsertRootEnv(envPath, updates) {
@@ -35,6 +35,11 @@ export function registerWhatsappOpsRoutes(app, state) {
     formatJid,
     broadcastSSE,
     evictAuthToken,
+    // Single-socket lifecycle helpers owned by server.js (Batch 3A, H-B1):
+    // scheduleReconnect is the one cancellable reconnect timer, endSocket
+    // ends the current socket and awaits its close before we wipe AUTH_DIR.
+    scheduleReconnect,
+    endSocket,
   } = state;
 
   app.get('/api/qr', (req, res) => {
@@ -159,12 +164,13 @@ export function registerWhatsappOpsRoutes(app, state) {
 
     try {
       const startTime = Date.now();
-      const response = await fetch(check.url, {
+      const response = await fetchWithTimeout(check.url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(testPayload),
         redirect: 'error',
-      });
+      }, { timeoutMs: 8000 });
+      response.__fetchTimeoutCleanup?.();
       const duration = Date.now() - startTime;
       const logEntry = {
         id: Date.now().toString(),
@@ -203,6 +209,16 @@ export function registerWhatsappOpsRoutes(app, state) {
     try {
       if (sock) {
         await sock.logout().catch(() => {});
+      }
+    } catch {}
+    // End the socket and await its close BEFORE wiping the auth dir, via the
+    // server-owned helper when available; the single-flight guard plus the
+    // single reconnect timer in server.js ensure the logged-out close event
+    // and this timer cannot double-initialize two sockets.
+    try {
+      if (typeof endSocket === 'function') {
+        await endSocket();
+      } else if (sock) {
         sock.end();
       }
     } catch {}
@@ -211,7 +227,11 @@ export function registerWhatsappOpsRoutes(app, state) {
     } catch {}
     clearSessionState();
     broadcastSSE({ type: 'status', status: 'disconnected', reason: 'manual_logout' });
-    setTimeout(() => initWhatsApp(), 1500);
+    if (typeof scheduleReconnect === 'function') {
+      scheduleReconnect(1500);
+    } else {
+      setTimeout(() => initWhatsApp(), 1500);
+    }
     res.json({ success: true, message: 'Logged out. Initializing new QR code...' });
   });
 
@@ -302,19 +322,19 @@ export function registerWhatsappOpsRoutes(app, state) {
           sessionId: 'dukaan-ai-connectivity-test',
           reasoningEffort: 'low',
         });
-        response = await fetch(built.url, built.init);
+        response = await fetchWithTimeout(built.url, built.init, { timeoutMs: 30_000 });
       } else if (groqKey) {
         provider = 'Groq';
         model = groqModel;
-        response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        response = await fetchWithTimeout('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
           headers: { Authorization: `Bearer ${groqKey}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ model: groqModel, messages: testMessages, temperature: 0.6, max_completion_tokens: 100, top_p: 0.95 }),
-        });
+        }, { timeoutMs: 30_000 });
       } else if (openRouterKey) {
         provider = 'OpenRouter';
         model = openRouterModel;
-        response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        response = await fetchWithTimeout('https://openrouter.ai/api/v1/chat/completions', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${openRouterKey}`,
@@ -323,12 +343,13 @@ export function registerWhatsappOpsRoutes(app, state) {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({ model: openRouterModel, messages: testMessages, max_tokens: 60 }),
-        });
+        }, { timeoutMs: 30_000 });
       } else {
         return res.status(400).json({ success: false, error: 'No AI provider API key configured yet.' });
       }
 
       const data = await response.json();
+      response.__fetchTimeoutCleanup?.();
       const durationMs = Date.now() - startTime;
       if (!response.ok) {
         return res.status(response.status).json({

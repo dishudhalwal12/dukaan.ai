@@ -14,6 +14,7 @@ export function statusToNotificationKind(status) {
   if (norm === 'OUT_FOR_DELIVERY' || norm === 'READY_FOR_PICKUP') return 'atPickup';
   if (norm === 'DELIVERED' || norm === 'COMPLETED') return 'delivered';
   if (norm === 'REJECTED') return 'rejected';
+  if (norm === 'CANCELLED') return 'cancelled';
   return null;
 }
 
@@ -57,15 +58,37 @@ export function createStatusNotificationTracker(filePath = process.env.DUKAN_STA
     }
   }
 
+  // In-flight claims live only in memory (never persisted): they stop two
+  // concurrent sends for the same (order, kind) from both passing the
+  // dedupe check while the first send is still awaiting the socket. A claim
+  // is rolled back if the send fails, so a later poll can retry; only a
+  // committed markNotified is persisted.
+  const inFlight = new Set();
+
   return {
     keyFor(orderId, kind) {
       return `${String(orderId || '').trim()}:${String(kind || '').trim()}`;
     },
     hasNotified(orderId, kind) {
-      return Boolean(state.notified[this.keyFor(orderId, kind)]);
+      const key = this.keyFor(orderId, kind);
+      return Boolean(state.notified[key]) || inFlight.has(key);
+    },
+    tryMarkInFlight(orderId, kind) {
+      const key = this.keyFor(orderId, kind);
+      if (state.notified[key] || inFlight.has(key)) return false;
+      inFlight.add(key);
+      return true;
+    },
+    isInFlight(orderId, kind) {
+      return inFlight.has(this.keyFor(orderId, kind));
+    },
+    rollbackInFlight(orderId, kind) {
+      inFlight.delete(this.keyFor(orderId, kind));
     },
     markNotified(orderId, kind) {
-      state.notified[this.keyFor(orderId, kind)] = new Date().toISOString();
+      const key = this.keyFor(orderId, kind);
+      state.notified[key] = new Date().toISOString();
+      inFlight.delete(key);
       persist();
     },
   };
@@ -106,8 +129,33 @@ export async function sendCustomerStatusOnce({
       }
     : order;
 
-  const text = await notifyFn(sock, resolvedOrder, kind, extra);
+  // Claim the (order, kind) slot BEFORE awaiting the send so a concurrent
+  // caller cannot also pass the dedupe check and double-send (TOCTOU). The
+  // persisted dedupe mark is still written only after a successful send;
+  // any failure rolls the claim back so the next poll can retry. Trackers
+  // without the in-flight API (older/test fakes) fall back to mark-after-send.
+  const claimed =
+    typeof tracker.tryMarkInFlight === 'function'
+      ? tracker.tryMarkInFlight(order.id, kind)
+      : false;
+  if (typeof tracker.tryMarkInFlight === 'function' && !claimed) {
+    return { sent: false, duplicate: true };
+  }
+  const rollback = () => {
+    if (claimed && typeof tracker.rollbackInFlight === 'function') {
+      tracker.rollbackInFlight(order.id, kind);
+    }
+  };
+
+  let text;
+  try {
+    text = await notifyFn(sock, resolvedOrder, kind, extra);
+  } catch (err) {
+    rollback();
+    throw err;
+  }
   if (!text) {
+    rollback();
     return { sent: false, skipped: 'no_recipient_or_text' };
   }
 
@@ -169,53 +217,91 @@ export function createCloudStatusBridge({
       const orderId = String(row?.external_id || '');
       if (!orderId) continue;
 
-      const currRawStatus = String(row?.status || '').toUpperCase();
-      const normalized = normalizeCloudOrder(row);
+      // Per-order isolation: a throw while handling one order (socket send,
+      // local sync, callbacks) must never abort the rest of the snapshot.
+      try {
+        const currRawStatus = String(row?.status || '').toUpperCase();
+        const normalized = normalizeCloudOrder(row);
 
-      if (!knownCloudOrderIds.has(orderId)) {
-        knownCloudOrderIds.add(orderId);
-        if (onNewOrderPush && (currRawStatus === 'NEW' || currRawStatus === 'PENDING')) {
-          const localExists = localOrders?.getById ? Boolean(localOrders.getById(orderId)) : false;
-          if (!localExists) {
-            pushedCount += 1;
-            await Promise.resolve(onNewOrderPush(normalized)).catch(() => {});
+        if (!knownCloudOrderIds.has(orderId)) {
+          knownCloudOrderIds.add(orderId);
+          if (onNewOrderPush && (currRawStatus === 'NEW' || currRawStatus === 'PENDING')) {
+            const localExists = localOrders?.getById ? Boolean(localOrders.getById(orderId)) : false;
+            if (!localExists) {
+              pushedCount += 1;
+              await Promise.resolve(onNewOrderPush(normalized)).catch(() => {});
+            }
           }
         }
-      }
 
-      const prevRawStatus = lastStatusByOrderId.get(orderId);
-      lastStatusByOrderId.set(orderId, currRawStatus);
+        const prevRawStatus = lastStatusByOrderId.get(orderId);
+        if (!prevRawStatus) {
+          // First sighting after seeding: baseline only, never notify.
+          lastStatusByOrderId.set(orderId, currRawStatus);
+          continue;
+        }
+        if (prevRawStatus === currRawStatus) continue;
 
-      if (!prevRawStatus || prevRawStatus === currRawStatus) continue;
+        const kind = statusToNotificationKind(currRawStatus);
 
-      const kind = statusToNotificationKind(currRawStatus);
-      if (!kind) continue;
+        // Sync the local order BEFORE the no-kind early continue, so a cloud
+        // CANCELLED (or any status without a customer message) still lands
+        // locally instead of resurrecting on the next poll.
+        if (localOrders?.getById && localOrders?.updateStatus) {
+          const localExisting = localOrders.getById(orderId);
+          if (localExisting && localExisting.status !== normalized.status) {
+            localOrders.updateStatus(orderId, normalized.status, {
+              ...(currRawStatus === 'REJECTED' ? { rejectReason: row?.notes || 'Rejected by store' } : {}),
+              ...(currRawStatus === 'CANCELLED' ? { rejectReason: row?.notes || 'Cancelled' } : {}),
+            });
+          }
+        }
 
-      if (localOrders?.getById && localOrders?.updateStatus) {
-        const localExisting = localOrders.getById(orderId);
-        if (localExisting && localExisting.status !== normalized.status) {
-          localOrders.updateStatus(orderId, normalized.status, {
-            ...(kind === 'rejected' ? { rejectReason: row?.notes || 'Rejected by store' } : {}),
+        if (!kind) {
+          // No customer message exists for this status, so there is nothing
+          // to retry: advancing here is safe and stops re-syncing every poll.
+          lastStatusByOrderId.set(orderId, currRawStatus);
+          continue;
+        }
+
+        let res;
+        try {
+          res = await sendCustomerStatusOnce({
+            sock,
+            order: normalized,
+            kind,
+            extra: kind === 'rejected' ? { reason: row?.notes || undefined } : {},
+            localOrders,
+            notifyFn,
+            tracker,
           });
+        } catch (sendErr) {
+          // Do NOT advance lastStatusByOrderId: the next poll must retry this
+          // transition instead of treating it as already handled.
+          console.warn(`[StatusBridge] Customer notify failed for ${orderId} (${kind}): ${sendErr?.message || sendErr}`);
+          continue;
         }
-      }
 
-      const res = await sendCustomerStatusOnce({
-        sock,
-        order: normalized,
-        kind,
-        extra: kind === 'rejected' ? { reason: row?.notes || undefined } : {},
-        localOrders,
-        notifyFn,
-        tracker,
-      });
-
-      if (res.sent) {
-        notifiedCount += 1;
-        if (onOrderUpdated) {
-          const updatedLocal = localOrders?.getById ? localOrders.getById(orderId) : normalized;
-          onOrderUpdated(updatedLocal || normalized);
+        if (res.sent) {
+          lastStatusByOrderId.set(orderId, currRawStatus);
+          notifiedCount += 1;
+          if (onOrderUpdated) {
+            try {
+              const updatedLocal = localOrders?.getById ? localOrders.getById(orderId) : normalized;
+              onOrderUpdated(updatedLocal || normalized);
+            } catch (cbErr) {
+              console.warn(`[StatusBridge] onOrderUpdated failed for ${orderId}: ${cbErr?.message || cbErr}`);
+            }
+          }
+        } else if (res.duplicate) {
+          // Already notified (e.g. by the direct route): handled, advance.
+          lastStatusByOrderId.set(orderId, currRawStatus);
         }
+        // Skipped (socket unavailable / no recipient): leave the marker
+        // unadvanced so a later poll retries instead of losing the update.
+      } catch (perOrderErr) {
+        console.warn(`[StatusBridge] Skipping order ${orderId}: ${perOrderErr?.message || perOrderErr}`);
+        continue;
       }
     }
 

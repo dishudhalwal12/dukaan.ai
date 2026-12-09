@@ -42,6 +42,7 @@ const ALLOWED = {
   atPickup: ['id', 'total'],
   delivered: ['id', 'total'],
   rejected: ['id', 'reason'],
+  cancelled: ['id'],
 };
 
 // ── 1: every family is populated ─────────────────────────────────────────────

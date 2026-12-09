@@ -93,7 +93,8 @@ export function validateWebhookUrl(rawUrl) {
  */
 export async function resolveAndValidateWebhookUrl(
   rawUrl,
-  lookupFn = (host) => dns.lookup(host, { all: true })
+  lookupFn = (host) => dns.lookup(host, { all: true }),
+  timeoutMs = 5000
 ) {
   const baseCheck = validateWebhookUrl(rawUrl);
   if (!baseCheck.valid || !baseCheck.url) {
@@ -104,7 +105,25 @@ export async function resolveAndValidateWebhookUrl(
     return { valid: true, url: baseCheck.url };
   }
   try {
-    const records = await lookupFn(host);
+    // dns.lookup cannot be cancelled, but the caller must not hang forever
+    // on a stuck resolver: race it against the timeout and fail closed.
+    const lookupPromise = Promise.resolve().then(() => lookupFn(host));
+    let records;
+    if (timeoutMs > 0) {
+      let timer;
+      try {
+        records = await Promise.race([
+          lookupPromise,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Webhook hostname resolution timed out')), timeoutMs);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    } else {
+      records = await lookupPromise;
+    }
     const list = Array.isArray(records) ? records : [];
     if (list.length === 0) {
       return { valid: false, error: 'Webhook hostname did not resolve' };

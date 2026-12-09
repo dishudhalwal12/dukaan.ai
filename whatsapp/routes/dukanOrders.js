@@ -3,10 +3,13 @@ import { dukanOrders, selectOrders, ordersQueryFor, canTransitionOrder } from '.
 import { dukanBot } from '../dukanBot.js';
 import { resolveCustomerWhatsappJid } from '../orderNotifications.js';
 import { sendCustomerStatusOnce } from '../statusBridge.js';
-import { fetchCloudOrderByExternalId, updateCloudOrderStatusService } from '../dukanCloud.js';
+import {
+  fetchCloudOrderByExternalId as fetchCloudOrderByExternalIdDefault,
+  updateCloudOrderStatusService as updateCloudOrderStatusServiceDefault,
+} from '../dukanCloud.js';
 import { isOrderMutationAuthorized } from '../security.js';
 
-async function resolveOrderForMutation(orderId, reqAuth) {
+async function resolveOrderForMutation(orderId, reqAuth, fetchCloudOrderByExternalId = fetchCloudOrderByExternalIdDefault) {
   const local = dukanOrders.getById(orderId);
   if (local) return { source: 'local', order: local };
 
@@ -39,9 +42,20 @@ const ORDER_TRANSITIONS = {
   ready: { localStatus: 'OUT_FOR_DELIVERY', cloudStatus: 'READY_FOR_PICKUP', kind: 'atPickup', closeChat: true },
   delivered: { localStatus: 'DELIVERED', cloudStatus: 'COMPLETED', kind: 'delivered', closeChat: true },
   reject: { localStatus: 'REJECTED', cloudStatus: 'REJECTED', kind: 'rejected', closeChat: true },
+  // Shopkeeper-initiated cancel (M3): previously there was no backend path at
+  // all, so a POS-side cancel resurrected on the next poll. Allowed from any
+  // non-final status (see canTransitionOrder), persisted, then notified.
+  cancel: { localStatus: 'CANCELLED', cloudStatus: 'CANCELLED', kind: 'cancelled', closeChat: true },
 };
 
-export function registerDukanOrderRoutes(app, { getSock, broadcastSSE, mirrorOrderQuietly }) {
+export function registerDukanOrderRoutes(app, {
+  getSock,
+  broadcastSSE,
+  mirrorOrderQuietly,
+  fetchCloudOrderByExternalId = fetchCloudOrderByExternalIdDefault,
+  updateCloudOrderStatusService = updateCloudOrderStatusServiceDefault,
+  sendCustomerStatusOnce: notifyOnce = sendCustomerStatusOnce,
+}) {
   // Catalog routes — strictly scoped to the authenticated shopkeeper (or operator).
   app.get('/api/dukan/catalog', (req, res) => {
     const items = dukanCatalog.getForOwner(req.auth?.userId, { isOperator: Boolean(req.auth?.isOperator) });
@@ -108,7 +122,7 @@ export function registerDukanOrderRoutes(app, { getSock, broadcastSSE, mirrorOrd
 
   async function transitionOrderStatus(req, res, actionKey) {
     const spec = ORDER_TRANSITIONS[actionKey];
-    const resolved = await resolveOrderForMutation(req.params.id, req.auth);
+    const resolved = await resolveOrderForMutation(req.params.id, req.auth, fetchCloudOrderByExternalId);
     if (!resolved || !isOrderMutationAuthorized(req, resolved.order)) {
       return res.status(404).json({ error: 'Order not found' });
     }
@@ -123,15 +137,44 @@ export function registerDukanOrderRoutes(app, { getSock, broadcastSSE, mirrorOrd
 
     const reason = actionKey === 'reject' ? req.body?.reason || 'Item temporarily unavailable' : undefined;
     const extra = reason ? { rejectReason: reason } : undefined;
-    const order =
-      resolved.source === 'local'
-        ? dukanOrders.updateStatus(req.params.id, spec.localStatus, extra)
-        : { ...existing, status: spec.cloudStatus, ...(extra || {}), updatedAt: new Date().toISOString() };
-    if (!order) return res.status(404).json({ error: 'Order not found' });
+
+    // Persist-before-notify (M2): the cloud write lands FIRST. The old order
+    // notified the customer and broadcast SSE before persisting, and ignored
+    // the cloud result entirely, so a failed persist still told everyone the
+    // transition had happened — then the next poll reverted it. On a failed
+    // persist we return 502 with no local transition, no customer message
+    // and no SSE; the caller's retry re-runs the whole transition.
+    let order;
+    if (resolved.source === 'local') {
+      const candidate = {
+        ...existing,
+        status: spec.localStatus,
+        ...(extra || {}),
+        updatedAt: new Date().toISOString(),
+      };
+      if (typeof mirrorOrderQuietly === 'function') {
+        const mirror = await mirrorOrderQuietly(candidate);
+        if (mirror && mirror.ok === false && !mirror.skipped) {
+          return res.status(502).json({ error: 'cloud_persist_failed', action: actionKey, status: existing.status });
+        }
+      }
+      order = dukanOrders.updateStatus(req.params.id, spec.localStatus, extra);
+      if (!order) return res.status(404).json({ error: 'Order not found' });
+    } else {
+      const persisted = await updateCloudOrderStatusService(existing.id || req.params.id, spec.cloudStatus, reason, {
+        userId: existing.userId || req.auth?.userId || null,
+        isOperator: Boolean(req.auth?.isOperator),
+        rowId: existing.rowId || null,
+      });
+      if (!persisted) {
+        return res.status(502).json({ error: 'cloud_persist_failed', action: actionKey, status: existing.status });
+      }
+      order = { ...existing, status: spec.cloudStatus, ...(extra || {}), updatedAt: new Date().toISOString() };
+    }
 
     const sock = getSock();
     try {
-      const resNotify = await sendCustomerStatusOnce({
+      const resNotify = await notifyOnce({
         sock,
         order,
         kind: spec.kind,
@@ -143,17 +186,10 @@ export function registerDukanOrderRoutes(app, { getSock, broadcastSSE, mirrorOrd
         if (targetJid) dukanBot.closeConversation(targetJid);
       }
     } catch (e) {
+      // Notification is best-effort AFTER a successful persist: the status
+      // bridge replays the customer message from the cloud row on its next
+      // poll, and the dedupe tracker only marks after a successful send.
       console.error(`Failed to notify customer (${spec.kind}):`, e.message);
-    }
-
-    if (resolved.source === 'local') {
-      await mirrorOrderQuietly(order);
-    } else {
-      await updateCloudOrderStatusService(order.id, spec.cloudStatus, reason, {
-        userId: existing.userId || req.auth?.userId || null,
-        isOperator: Boolean(req.auth?.isOperator),
-        rowId: existing.rowId || null,
-      });
     }
 
     broadcastSSE({ type: 'dukan_order_updated', order });

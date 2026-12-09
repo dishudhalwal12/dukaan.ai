@@ -25,11 +25,21 @@ let orders = [];
 
 const FINAL_STATUSES = ['DELIVERED', 'COMPLETED', 'REJECTED', 'CANCELLED'];
 
+// Status vocabulary comes in equivalent pairs across the two writers: the
+// bot engine uses PENDING/ACCEPTED/OUT_FOR_DELIVERY, the shopkeeper app and
+// Supabase use NEW/PREPARING/READY_FOR_PICKUP for the same states. Every
+// action must accept both spellings or a cloud-source order stuck in `NEW`
+// could never be accepted/rejected here. Final statuses stay final for all
+// actions (enforced in canTransitionOrder below).
 const ORDER_ACTION_ALLOWED_FROM = {
-  accept: new Set(['PENDING']),
+  accept: new Set(['PENDING', 'NEW']),
   ready: new Set(['ACCEPTED', 'PREPARING']),
   delivered: new Set(['OUT_FOR_DELIVERY', 'READY_FOR_PICKUP']),
-  reject: new Set(['PENDING', 'ACCEPTED', 'PREPARING']),
+  reject: new Set(['PENDING', 'NEW', 'ACCEPTED', 'PREPARING']),
+  // Shopkeeper-initiated cancel (routes/dukanOrders.js): any non-final order.
+  // This is deliberately wider than cancelOrderByCustomer below, which is the
+  // CUSTOMER cancelling their own not-yet-accepted order and stays PENDING-only.
+  cancel: new Set(['PENDING', 'NEW', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'READY_FOR_PICKUP']),
 };
 
 export function isFinalStatus(status) {
@@ -216,11 +226,28 @@ export const dukanOrders = {
   },
 
   cancelOrderByCustomer(customerPhoneOrJid) {
-    const clean = (customerPhoneOrJid || '').replace(/@.*$/, '').replace(/:\d+/, '');
-    const active = orders.find(o => 
-      ((o.customerJid && o.customerJid.includes(clean)) ||
-       (o.customerPhone && o.customerPhone.includes(clean))) &&
-      !isFinalStatus(o.status)
+    // Exact identity match (H-B2): the old substring test matched ANY order
+    // when the candidate was '' (every string includes '') and let a short
+    // suffix cancel a stranger's order. Normalize both sides to digits,
+    // require at least 10, and compare the last 10 exactly so country-code
+    // spelling differences (with/without `91`) still match the same customer
+    // while partial numbers never do. The JID side is stripped of its
+    // `@domain` and `:device` parts first so a device suffix can't pollute
+    // the digit string.
+    const digitsOf = (value) => String(value || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+    const candidate = digitsOf(customerPhoneOrJid);
+    if (candidate.length < 10) return null;
+    const candidateLast10 = candidate.slice(-10);
+    const matches = (value) => {
+      const digits = digitsOf(value);
+      return digits.length >= 10 && digits.slice(-10) === candidateLast10;
+    };
+    // Only a not-yet-accepted order is customer-cancellable (the MCP contract
+    // is pre-accept only): once the shop accepted it, the customer cannot
+    // pull it back here. ACCEPTED and beyond (and any final status) refuse.
+    const active = orders.find(o =>
+      String(o.status || '').toUpperCase() === 'PENDING' &&
+      (matches(o.customerPhone) || matches(o.customerJid))
     );
     if (!active) return null;
     active.status = 'CANCELLED';

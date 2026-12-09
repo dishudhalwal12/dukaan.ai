@@ -175,7 +175,11 @@ ok('corrupt bridge state AND .bak fails closed (throws)');
 // ── 6: chat store — chats.json recovers from .bak, fails closed ──────────────
 const jid = '919888888888@s.whatsapp.net';
 store.addMessage({ id: 'm1', remoteJid: jid, fromMe: false, pushName: 'Atomic Cust', text: 'hello', timestamp: Date.now() });
+// History writes are debounced (Batch 3A, H-B7): flush() forces the pending
+// write so each state below is actually on disk before it is snapshotted.
+store.flush();
 store.addMessage({ id: 'm2', remoteJid: jid, fromMe: false, pushName: 'Atomic Cust', text: 'again', timestamp: Date.now() });
+store.flush();
 assert(fs.existsSync(`${chatsFile}.bak`), 'a .bak of the previous chats state exists');
 
 const chatsRaw = fs.readFileSync(chatsFile, 'utf8');

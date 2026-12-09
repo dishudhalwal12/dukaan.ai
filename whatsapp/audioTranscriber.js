@@ -15,6 +15,15 @@ const WHISPER_BIN = fs.existsSync('/Users/dishu/Library/Python/3.9/bin/whisper')
   ? '/Users/dishu/Library/Python/3.9/bin/whisper'
   : 'whisper';
 
+// Bounds (H-B6): every await in transcription either times out or fails soft
+// (returns null / falls through to the next stage). The audio cap matches the
+// cloud Whisper upload limit; an oversized download is dropped instead of
+// being buffered unboundedly in memory.
+export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+export const CLOUD_WHISPER_TIMEOUT_MS = 30_000;
+export const FFMPEG_TIMEOUT_MS = 30_000;
+export const LOCAL_WHISPER_TIMEOUT_MS = 120_000;
+
 /**
  * Transcribe a WhatsApp audioMessage using local Whisper or Groq/OpenAI Whisper
  */
@@ -29,10 +38,17 @@ export async function transcribeAudioMessage(audioMessage) {
     // 1. Download audio stream from WhatsApp servers
     console.log('[Audio] Downloading WhatsApp voice note...');
     const stream = await downloadContentFromMessage(audioMessage, 'audio');
-    let buffer = Buffer.from([]);
+    const chunks = [];
+    let totalBytes = 0;
     for await (const chunk of stream) {
-      buffer = Buffer.concat([buffer, chunk]);
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_AUDIO_BYTES) {
+        console.warn(`[Audio] Voice note exceeds ${MAX_AUDIO_BYTES} byte cap; skipping transcription`);
+        return null;
+      }
+      chunks.push(chunk);
     }
+    const buffer = Buffer.concat(chunks, totalBytes);
 
     if (!buffer || buffer.length === 0) {
       console.warn('[Audio] Downloaded empty audio buffer');
@@ -60,19 +76,27 @@ export async function transcribeAudioMessage(audioMessage) {
         formData.append('model', model);
         formData.append('language', 'en');
 
-        const apiRes = await fetch(apiUrl, {
-          method: 'POST',
-          headers: { 'Authorization': `Bearer ${apiKey}` },
-          body: formData
-        });
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), CLOUD_WHISPER_TIMEOUT_MS);
+        timer.unref?.();
+        try {
+          const apiRes = await fetch(apiUrl, {
+            method: 'POST',
+            headers: { 'Authorization': `Bearer ${apiKey}` },
+            body: formData,
+            signal: ctrl.signal,
+          });
 
-        if (apiRes.ok) {
-          const result = await apiRes.json();
-          if (result.text && result.text.trim()) {
-            console.log(`[Audio Cloud Whisper] Transcribed: "${result.text.trim()}"`);
-            cleanup([inputOggPath, wavPath]);
-            return result.text.trim();
+          if (apiRes.ok) {
+            const result = await apiRes.json();
+            if (result.text && result.text.trim()) {
+              console.log(`[Audio Cloud Whisper] Transcribed: "${result.text.trim()}"`);
+              cleanup([inputOggPath, wavPath]);
+              return result.text.trim();
+            }
           }
+        } finally {
+          clearTimeout(timer);
         }
       } catch (cloudErr) {
         console.warn('[Audio] Cloud Whisper failed, falling back to local Whisper:', cloudErr.message);
@@ -81,7 +105,7 @@ export async function transcribeAudioMessage(audioMessage) {
 
     // 3. Convert OGG to WAV using FFmpeg for optimal Whisper processing
     try {
-      await execPromise(`ffmpeg -y -i "${inputOggPath}" -ar 16000 -ac 1 -c:a pcm_s16le "${wavPath}" 2>/dev/null`);
+      await execPromise(`ffmpeg -y -i "${inputOggPath}" -ar 16000 -ac 1 -c:a pcm_s16le "${wavPath}" 2>/dev/null`, { timeout: FFMPEG_TIMEOUT_MS });
     } catch (ffmpegErr) {
       // If ffmpeg fails, try passing ogg directly to whisper
       console.warn('[Audio] FFmpeg conversion notice, using input file directly');
@@ -93,7 +117,7 @@ export async function transcribeAudioMessage(audioMessage) {
     console.log('[Audio] Running local Whisper transcription...');
     const startTime = Date.now();
     const cmd = `${WHISPER_BIN} "${audioToTranscribe}" --model tiny --language en --fp16 False --output_format txt --output_dir "${TEMP_DIR}" 2>/dev/null`;
-    await execPromise(cmd);
+    await execPromise(cmd, { timeout: LOCAL_WHISPER_TIMEOUT_MS });
 
     const baseName = path.basename(audioToTranscribe, path.extname(audioToTranscribe));
     const txtPath = path.join(TEMP_DIR, `${baseName}.txt`);

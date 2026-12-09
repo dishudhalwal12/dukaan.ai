@@ -32,6 +32,40 @@ export const OPENCODE_VISION_FALLBACKS = ['deepseek-v4.1-flash', 'glm-5.3-flash'
 /** Used when OPENROUTER_MODEL is unset; a paid model, so the default `deny` holds. */
 export const DEFAULT_UPSTREAM_MODEL = 'meta-llama/llama-3.1-8b-instruct';
 
+/** Default deadline for an upstream model fetch (H-B6), headers included. */
+export const AI_UPSTREAM_TIMEOUT_MS = 30_000;
+
+/**
+ * Fetch with an AbortController deadline (the dukanCloud.restRequest pattern),
+ * optionally linked to a caller signal (e.g. client disconnect). The timer is
+ * left running after headers arrive so it still bounds a slow body read; it
+ * aborts harmlessly once the timeout passes, and callers that finish early
+ * can invoke `response.__fetchTimeoutCleanup?.()` to clear it sooner.
+ */
+export async function fetchWithTimeout(url, init = {}, { timeoutMs = AI_UPSTREAM_TIMEOUT_MS, signal: parentSignal, fetchImpl = globalThis.fetch } = {}) {
+  const ctrl = new AbortController();
+  // Not unref'd: this timer IS the deadline for a possibly handle-less hung
+  // fetch, so it must keep the loop alive until it fires or is cleaned up.
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const onParentAbort = () => ctrl.abort(parentSignal?.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) ctrl.abort(parentSignal.reason);
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const cleanup = () => {
+    clearTimeout(timer);
+    parentSignal?.removeEventListener?.('abort', onParentAbort);
+  };
+  try {
+    const res = await fetchImpl(url, { ...init, signal: ctrl.signal });
+    try { res.__fetchTimeoutCleanup = cleanup; } catch {}
+    return res;
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
 /** 'allow' only when asked for by name; anything else means 'deny'. */
 export function resolveDataCollection(raw) {
   return String(raw == null ? '' : raw).trim().toLowerCase() === 'allow' ? 'allow' : 'deny';
@@ -72,6 +106,7 @@ export function buildUpstreamRequest({
   model = DEFAULT_UPSTREAM_MODEL,
   models = [],
   dataCollection = 'deny',
+  signal,
 } = {}) {
   // Never forward a caller-supplied key or model: the first would spend another
   // account's quota, the second could pick a model the shop cannot afford.
@@ -101,6 +136,7 @@ export function buildUpstreamRequest({
         'X-Title': title,
       },
       body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
     },
   };
 }
@@ -212,6 +248,7 @@ export function buildOpenCodeRequest({
   model = DEFAULT_OPENCODE_MODEL,
   sessionId = 'dukaan-pos-proxy',
   reasoningEffort = 'low',
+  signal,
 } = {}) {
   const { api_key: _dropApiKey, model: _dropModel, models: _dropModels, provider: _dropProvider, ...safe } = body || {};
   const cleanBase = String(baseUrl || OPENCODE_GO_BASE_URL).trim().replace(/\/+$/, '');
@@ -236,6 +273,7 @@ export function buildOpenCodeRequest({
         'x-opencode-session': String(sessionId || 'dukaan-pos-proxy'),
       },
       body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
     },
   };
 }
@@ -252,6 +290,7 @@ export function buildAiCandidateRequests({
   referer = '',
   title = 'Dukaan.AI',
   sessionId = 'dukaan-pos-proxy',
+  signal,
 } = {}) {
   const candidates = [];
   const hasImage = bodyHasImageInput(body);
@@ -274,6 +313,7 @@ export function buildAiCandidateRequests({
           baseUrl: openCode.baseUrl,
           model,
           sessionId,
+          signal,
         }),
       });
     }
@@ -296,6 +336,7 @@ export function buildAiCandidateRequests({
         model: orModel,
         models: orCfg.models,
         dataCollection: hasImage && /:free$/.test(orModel) ? 'allow' : orCfg.dataCollection,
+        signal,
       }),
     });
   }
@@ -315,6 +356,7 @@ export function buildAiCandidateRequests({
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ ...safe, model: groqModel }),
+        ...(signal ? { signal } : {}),
       },
     });
   }

@@ -4,7 +4,7 @@ import { fileURLToPath } from 'url';
 import { dukanCatalog, resolveCatalogItem, searchInCatalog } from './dukanCatalog.js';
 import { dukanOrders } from './dukanOrders.js';
 import { matchNearestShop, loadShops } from './dukanShops.js';
-import { registryStatus, loadShopCatalog } from './dukanCloud.js';
+import { registryStatus, loadShopCatalog, mirrorOrder } from './dukanCloud.js';
 import { callLocalSlm } from './localSlm.js';
 import {
   resolveFallbackModels,
@@ -327,6 +327,23 @@ function createOwnedOrder(jid, fields) {
   // has to end the conversation once an order exists.
   if (order) closeConversation(jid);
   return order;
+}
+
+/**
+ * Mirrors a customer-cancelled order to Supabase (status CANCELLED) so the
+ * shopkeeper app doesn't resurrect it on the next poll. Never throws: a
+ * mirror failure is logged, the local cancellation stands.
+ */
+async function mirrorCancelledOrder(order) {
+  if (!order) return;
+  try {
+    const result = await mirrorOrder(order);
+    if (!result.ok && !result.skipped) {
+      console.warn(`[Dukan Bot] Cancel mirror failed for #${order.id}: ${result.error}`);
+    }
+  } catch (err) {
+    console.warn(`[Dukan Bot] Cancel mirror failed for #${order.id}:`, err?.message || err);
+  }
 }
 
 /** True when a shop (with a catalog) is connected for this customer. */
@@ -755,6 +772,7 @@ export function executeModelActions(actions, jid, pushName, phone, locationData,
   let cartUpdated = false;
   let orderCreated = null;
   let orderCancelled = false;
+  let cancelledOrder = null;
   const unavailable = [];
   const clarifications = [];
 
@@ -834,9 +852,13 @@ export function executeModelActions(actions, jid, pushName, phone, locationData,
       }
     } else if (act.type === 'CANCEL_ORDER') {
       customerCarts.delete(jid);
-      dukanOrders.cancelOrderByCustomer(phone || jid);
-      orderCancelled = true;
-      return { cartUpdated: false, orderCreated: null, orderCancelled: true, cart: null, unavailable, clarifications };
+      // Only claim a cancellation when one actually happened: a PENDING order
+      // for this exact customer (see cancelOrderByCustomer). Mirror the
+      // CANCELLED status to the cloud so it cannot resurrect in the app.
+      cancelledOrder = dukanOrders.cancelOrderByCustomer(phone || jid);
+      orderCancelled = Boolean(cancelledOrder);
+      if (cancelledOrder) void mirrorCancelledOrder(cancelledOrder);
+      return { cartUpdated: false, orderCreated: null, orderCancelled, cancelledOrder, cart: null, unavailable, clarifications };
     }
   }
 
@@ -846,7 +868,7 @@ export function executeModelActions(actions, jid, pushName, phone, locationData,
     customerCarts.set(jid, cart);
   }
 
-  return { cartUpdated, orderCreated, orderCancelled, cart, unavailable, clarifications };
+  return { cartUpdated, orderCreated, orderCancelled, cancelledOrder, cart, unavailable, clarifications };
 }
 
 /**
@@ -1439,7 +1461,7 @@ export const dukanBot = {
    * local SLM as automatic fallbacks.
    */
   async handleMessage(msg, sock, locationData = null) {
-    const jid = msg.remoteJid;
+    const jid = msg.canonicalJid || msg.remoteJid;
     let text = (msg.text || '').trim();
     const pushName = msg.pushName || '';
     const phone = msg.from || resolvePhoneNumber(jid);
@@ -1589,10 +1611,21 @@ export const dukanBot = {
     if (isExplicitCancel) {
       customerCarts.delete(jid);
       conversationHistories.delete(jid);
-      dukanOrders.cancelOrderByCustomer(phone || jid);
+      const cancelledOrder = dukanOrders.cancelOrderByCustomer(phone || jid);
+      if (!cancelledOrder) {
+        // Truthful reply: no PENDING order for this customer exists (already
+        // accepted/finished, or none placed), so nothing was cancelled here.
+        return {
+          reply: `Your cart is cleared. I could not cancel an order because no pending order was found for this number. If the shop has already accepted it, please contact the shop directly.`,
+          newOrder: null,
+          cancelledOrder: null
+        };
+      }
+      await mirrorCancelledOrder(cancelledOrder);
       return {
         reply: `Cancelled. Nothing will be dispatched and no payment is due.`,
-        newOrder: null
+        newOrder: null,
+        cancelledOrder
       };
     }
 
