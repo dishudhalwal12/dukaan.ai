@@ -234,7 +234,7 @@ const AppContent: React.FC = () => {
 
   const applyStockTransition = useCallback(
     (order: Order, prevStatus: string, nextStatus: string) => {
-      const delta = stockDeltaForTransition(prevStatus, nextStatus);
+      const delta = stockDeltaForTransition(prevStatus, nextStatus, order.channel);
       if (delta === 0) return;
       const key = [
         currentUserRef.current?.id ?? 'guest',

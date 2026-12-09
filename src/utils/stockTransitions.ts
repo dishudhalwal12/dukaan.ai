@@ -17,6 +17,11 @@
  *   * leaving the PREPARING family into `REJECTED`/`CANCELLED` restores it (+1);
  *   * every other move (within the family, onwards to `COMPLETED`, or a
  *     `NEW -> REJECTED/CANCELLED` that never deducted) changes nothing (0).
+ *
+ * MCP-channel exception (2026-12-10): `mcp_place_order` decrements stock
+ * atomically at placement, so an MCP order is already deducted while still
+ * NEW. Accepting it must NOT deduct again (0), and rejecting/cancelling it
+ * from NEW or PREPARING-family must restore (+1).
  */
 
 export type CanonicalOrderStatus =
@@ -118,7 +123,11 @@ export const isStockDeductedStatus = (status: unknown): boolean => {
  * `COMPLETED -> PREPARING` (a regression merges must block anyway) deducts
  * nothing.
  */
-export const stockDeltaForTransition = (prevStatus: unknown, nextStatus: unknown): -1 | 0 | 1 => {
+export const stockDeltaForTransition = (
+  prevStatus: unknown,
+  nextStatus: unknown,
+  channel?: string | null
+): -1 | 0 | 1 => {
   const prev = canonicalOrderStatus(prevStatus);
   const next = canonicalOrderStatus(nextStatus);
   if (!prev || !next || prev === next) return 0;
@@ -126,6 +135,13 @@ export const stockDeltaForTransition = (prevStatus: unknown, nextStatus: unknown
   const prevDeducted = prev === 'PREPARING' || prev === 'READY_FOR_PICKUP';
   const nextDeducted = next === 'PREPARING' || next === 'READY_FOR_PICKUP';
   const nextDead = next === 'REJECTED' || next === 'CANCELLED';
+
+  // MCP orders: stock was decremented by mcp_place_order at placement
+  // (while NEW), so accept moves nothing and death from NEW or from the
+  // PREPARING family restores it. See module header.
+  if (channel === 'mcp') {
+    return nextDead && (prev === 'NEW' || prevDeducted) ? 1 : 0;
+  }
 
   if (prevDeducted && nextDead) return 1;
   if (prev === 'NEW' && nextDeducted) return -1;

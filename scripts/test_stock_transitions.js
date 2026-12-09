@@ -56,6 +56,18 @@ assert.strictEqual(stockDeltaForTransition('NEW', 'CANCELLED'), 0, 'never deduct
 assert.strictEqual(stockDeltaForTransition('COMPLETED', 'CANCELLED'), 0, 'completed is not a deducted live state here');
 console.log('✓ Test 4 Passed');
 
+// ── Test 4b: MCP channel — RPC deducted at placement, POS must not deduct again ──
+console.log('\nTest 4b: MCP orders deduct at placement (RPC), so accept moves 0 and death restores +1');
+assert.strictEqual(stockDeltaForTransition('NEW', 'PREPARING', 'mcp'), 0, 'MCP accept must not double-deduct');
+assert.strictEqual(stockDeltaForTransition('PENDING', 'ACCEPTED', 'mcp'), 0);
+assert.strictEqual(stockDeltaForTransition('NEW', 'CANCELLED', 'mcp'), 1, 'MCP cancel from NEW restores placement deduction');
+assert.strictEqual(stockDeltaForTransition('NEW', 'REJECTED', 'mcp'), 1);
+assert.strictEqual(stockDeltaForTransition('PREPARING', 'CANCELLED', 'mcp'), 1);
+assert.strictEqual(stockDeltaForTransition('PREPARING', 'COMPLETED', 'mcp'), 0);
+assert.strictEqual(stockDeltaForTransition('NEW', 'PREPARING', 'whatsapp'), -1, 'non-MCP channels unchanged');
+assert.strictEqual(stockDeltaForTransition('NEW', 'CANCELLED', 'whatsapp'), 0, 'non-MCP channels unchanged');
+console.log('✓ Test 4b Passed');
+
 // ── Test 5: unknown / junk statuses move no stock ─────────────────────────────
 console.log('\nTest 5: unknown statuses are inert');
 assert.strictEqual(stockDeltaForTransition(null, 'PREPARING'), 0);
