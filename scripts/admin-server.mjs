@@ -10,7 +10,7 @@
  */
 
 import http from 'node:http';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1164,6 +1164,17 @@ async function handleApi(req, res, pathname, urlObj) {
 export function createAdminServer({ password = ADMIN_PANEL_PASSCODE } = {}) {
   const adminSessions = new Map();
   const loginFailures = new Map();
+  // Password verification uses scrypt (per-boot random salt): the env
+  // password itself is never compared directly, and candidate guesses cost
+  // real CPU. CSRF/session tokens below keep the sha256+timingSafeEqual
+  // compare (safeTokenEqual) — those are random 256-bit values, not passwords.
+  const passwordSalt = randomBytes(16);
+  const passwordHash = scryptSync(String(password), passwordSalt, 64);
+  function verifyAdminPassword(candidate) {
+    if (!candidate || typeof candidate !== 'string') return false;
+    const derived = scryptSync(candidate, passwordSalt, 64);
+    return timingSafeEqual(derived, passwordHash);
+  }
 
   function getActiveSession(req) {
     const sid = parseCookies(req.headers.cookie).dukaan_admin_session || '';
@@ -1254,7 +1265,7 @@ export function createAdminServer({ password = ADMIN_PANEL_PASSCODE } = {}) {
       } catch {
         return sendJson(res, 400, { error: 'Invalid JSON request body' });
       }
-      if (!safeTokenEqual(body?.password, password)) {
+      if (!verifyAdminPassword(body?.password)) {
         recordLoginFailure(clientKey);
         return sendJson(res, 401, { error: 'Invalid admin password' });
       }
