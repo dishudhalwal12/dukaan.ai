@@ -1,7 +1,12 @@
 import fs from 'fs';
 import { store } from '../store.js';
 import { buildOpenCodeRequest, resolveOpenCodeConfig, fetchWithTimeout } from '../aiProxy.js';
-import { hasControlChars, resolveAndValidateWebhookUrl } from '../security.js';
+import { hasControlChars, resolveAndValidateWebhookUrl, httpsRequestWithPinnedDns } from '../security.js';
+import { atomicWriteText } from '../atomicJson.js';
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 function upsertRootEnv(envPath, updates) {
   let content = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
@@ -10,13 +15,20 @@ function upsertRootEnv(envPath, updates) {
       throw new Error('Invalid control characters in environment value');
     }
     const line = `${k}=${v}`;
-    if (new RegExp(`^${k}=.*`, 'm').test(content)) {
-      content = content.replace(new RegExp(`^${k}=.*`, 'gm'), line);
+    const pattern = new RegExp(`^${escapeRegExp(k)}=.*`, 'gm');
+    if (pattern.test(content)) {
+      // Replacer FUNCTION (L9): a replacement *string* interprets $&, $', $$
+      // and $1 patterns, so a value containing `$&` (plausible in a pasted
+      // URL/key) would splice the matched line or other content into .env.
+      content = content.replace(pattern, () => line);
     } else {
       content += `\n${line}\n`;
     }
   }
-  fs.writeFileSync(envPath, content);
+  // Atomic tmp+fsync+rename (with a .bak of the previous file) instead of an
+  // in-place truncate: a crash mid-write can no longer leave a half-written
+  // .env that dotenv then silently mis-parses on the next boot.
+  atomicWriteText(envPath, content);
 }
 
 export function registerWhatsappOpsRoutes(app, state) {
@@ -136,12 +148,16 @@ export function registerWhatsappOpsRoutes(app, state) {
     const check = await resolveAndValidateWebhookUrl(webhookUrl);
     if (!check.valid) return res.status(400).json({ error: check.error });
 
-    setWebhookUrl(check.url);
     try {
       upsertRootEnv(rootEnvPath, { N8N_WEBHOOK_URL: check.url });
     } catch (err) {
+      // Surface the failure (L9): the old code logged and still answered
+      // success, so the operator believed the URL was saved while the next
+      // restart silently reverted to the old one.
       console.error('Failed to write .env:', err.message);
+      return res.status(500).json({ error: 'Failed to persist webhook URL' });
     }
+    setWebhookUrl(check.url);
     broadcastSSE({ type: 'config', n8nWebhookUrl: check.url });
     res.json({ success: true, webhookUrl: check.url });
   });
@@ -164,12 +180,13 @@ export function registerWhatsappOpsRoutes(app, state) {
 
     try {
       const startTime = Date.now();
-      const response = await fetchWithTimeout(check.url, {
-        method: 'POST',
+      // Pinned-DNS delivery (M14): connect to the address validated above,
+      // never a second resolution a rebinder could flip to a private IP.
+      const response = await httpsRequestWithPinnedDns(check, {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(testPayload),
-        redirect: 'error',
-      }, { timeoutMs: 8000 });
+        timeoutMs: 8000,
+      });
       response.__fetchTimeoutCleanup?.();
       const duration = Date.now() - startTime;
       const logEntry = {
@@ -287,7 +304,10 @@ export function registerWhatsappOpsRoutes(app, state) {
     try {
       upsertRootEnv(rootEnvPath, updates);
     } catch (err) {
+      // Surface the failure (L9) instead of reporting a saved config that
+      // the next restart will lose.
       console.error('Failed to update .env:', err.message);
+      return res.status(500).json({ error: 'Failed to persist AI config' });
     }
 
     res.json({ success: true, ...currentAiSummary() });

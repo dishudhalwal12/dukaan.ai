@@ -54,6 +54,9 @@ async function restRequest(pathAndQuery, { method = 'GET', body, prefer, fetchIm
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     if (method === 'GET') return await res.json();
+    // HEAD (exact-count probes): the count is in the Content-Range header,
+    // there is no body to parse.
+    if (method === 'HEAD') return res.headers || null;
     return null;
   } finally {
     clearTimeout(timer);
@@ -75,17 +78,31 @@ export async function fetchShopRows(opts = {}) {
   );
 
   // Catalog size is a tie-break only: a failure here must not hide the shops.
+  // Per-owner exact counts (L8) instead of scanning the whole products table:
+  // the old `products?select=user_id` pulled every row (and silently capped
+  // at PostgREST's 1,000-row limit, undercounting big catalogs). The owner
+  // list is small, so one HEAD count query per distinct owner is both exact
+  // and cheaper than transferring the table.
+  const shopRows = Array.isArray(rows) ? rows : [];
+  const ownerIds = [...new Set(shopRows.map((r) => r?.user_id).filter(Boolean))];
   const counts = {};
-  try {
-    const products = await restRequest('products?select=user_id', opts);
-    for (const p of Array.isArray(products) ? products : []) {
-      counts[p.user_id] = (counts[p.user_id] || 0) + 1;
+  await Promise.all(ownerIds.map(async (ownerId) => {
+    try {
+      const headers = await restRequest(
+        `products?select=user_id&user_id=eq.${encodeURIComponent(ownerId)}`,
+        { ...opts, method: 'HEAD', prefer: 'count=exact' }
+      );
+      const contentRange = typeof headers?.get === 'function' ? headers.get('content-range') : null;
+      // PostgREST reports "0-0/<count>" (or "*/<count>" for an empty range).
+      const total = /\/(\d+)$/.exec(String(contentRange || '').trim())?.[1];
+      counts[ownerId] = total === undefined ? 0 : Number(total) || 0;
+    } catch (e) {
+      console.warn(`[Cloud] Could not count products for owner ${ownerId}:`, e.message);
+      counts[ownerId] = 0;
     }
-  } catch (e) {
-    console.warn('[Cloud] Could not tally catalog sizes:', e.message);
-  }
+  }));
 
-  return (Array.isArray(rows) ? rows : []).map((r) => ({ ...r, product_count: counts[r.user_id] || 0 }));
+  return shopRows.map((r) => ({ ...r, product_count: counts[r.user_id] || 0 }));
 }
 
 /** Maps a Supabase `products` row to the bot's product shape. */

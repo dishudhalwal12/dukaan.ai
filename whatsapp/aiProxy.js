@@ -322,23 +322,47 @@ export function buildAiCandidateRequests({
   const openRouterKey = String(env.OPENROUTER_API_KEY || '').trim();
   if (openRouterKey && openRouterKey !== 'placeholder') {
     const orCfg = resolveModelConfig(env);
-    const orModel = hasImage
-      ? (orCfg.models.find((m) => /vl|vision|omni|flash|gemini/i.test(m)) || 'nvidia/nemotron-3.5-super-vl:free')
-      : (orCfg.model === DEFAULT_UPSTREAM_MODEL && !env.OPENROUTER_MODEL ? 'openrouter/free' : orCfg.model);
-    candidates.push({
-      provider: 'OpenRouter',
-      model: orModel,
-      ...buildUpstreamRequest({
-        body,
-        apiKey: openRouterKey,
-        referer,
-        title,
+    // Vision deny policy (M15): under AI_DATA_COLLECTION=deny (the default) a
+    // `:free`/`openrouter/free` vision candidate must NEVER be forced through
+    // with data_collection=allow — that silently overrode the operator's
+    // privacy choice for exactly the payloads (bill photos) most likely to
+    // carry sensitive shop data. Under deny, prefer a non-free vision model
+    // from the configured fallbacks; when none exists the OpenRouter vision
+    // candidate is skipped entirely and the caller fails closed through its
+    // usual "no candidate" path (503 ai_not_configured) rather than leaking.
+    // Allow-mode behavior is unchanged: the free vision default still runs
+    // with dataCollection=allow.
+    const isFreeModel = (m) => /:free$/i.test(String(m || '')) || String(m || '') === 'openrouter/free';
+    const denyVision = hasImage && orCfg.dataCollection === 'deny';
+    let orModel;
+    let orModels = orCfg.models;
+    if (hasImage) {
+      const visionFallbacks = orCfg.models.filter((m) => /vl|vision|omni|flash|gemini/i.test(m));
+      if (denyVision) {
+        orModels = orCfg.models.filter((m) => !isFreeModel(m));
+        orModel = visionFallbacks.find((m) => !isFreeModel(m)) || null;
+      } else {
+        orModel = visionFallbacks[0] || 'nvidia/nemotron-3.5-super-vl:free';
+      }
+    } else {
+      orModel = orCfg.model === DEFAULT_UPSTREAM_MODEL && !env.OPENROUTER_MODEL ? 'openrouter/free' : orCfg.model;
+    }
+    if (orModel) {
+      candidates.push({
+        provider: 'OpenRouter',
         model: orModel,
-        models: orCfg.models,
-        dataCollection: hasImage && /:free$/.test(orModel) ? 'allow' : orCfg.dataCollection,
-        signal,
-      }),
-    });
+        ...buildUpstreamRequest({
+          body,
+          apiKey: openRouterKey,
+          referer,
+          title,
+          model: orModel,
+          models: orModels,
+          dataCollection: hasImage && isFreeModel(orModel) && !denyVision ? 'allow' : orCfg.dataCollection,
+          signal,
+        }),
+      });
+    }
   }
 
   const groqKey = String(env.GROQ_API_KEY || '').trim();

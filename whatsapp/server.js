@@ -31,7 +31,6 @@ import {
   sanitizeAiRawText,
   sanitizeAiSseLine,
   createDailyAiQuotaLimiter,
-  fetchWithTimeout,
   AI_UPSTREAM_TIMEOUT_MS,
 } from './aiProxy.js';
 import { resolveLocation } from './locationFetcher.js';
@@ -39,6 +38,7 @@ import { transcribeAudioMessage } from './audioTranscriber.js';
 import {
   securityHeadersMiddleware,
   resolveAndValidateWebhookUrl,
+  httpsRequestWithPinnedDns,
   createRateLimiter,
 } from './security.js';
 import { registerDukanOrderRoutes } from './routes/dukanOrders.js';
@@ -78,7 +78,13 @@ let n8nWebhookUrl = process.env.N8N_WEBHOOK_URL || '';
 app.use(securityHeadersMiddleware);
 const corsOrigins = [...new Set([...FIRST_PARTY_ORIGINS, ...parseOrigins(process.env.CORS_ORIGINS)])];
 app.use(cors(corsOptionsFor({ allowedOrigins: corsOrigins })));
-app.use(express.json({ limit: '10mb' }));
+// 2mb (L4, down from 10mb): the largest legitimate payloads are the POS
+// catalog sync (the whole products array — hundreds of KB for a few hundred
+// products with URL image refs) and AI proxy turns with base64 bill photos.
+// Parsing still happens before auth on /api; moving the parser behind
+// apiAuth would be the fuller fix and is deliberately deferred (route
+// ordering churn) — the tighter limit bounds unauthenticated parse cost.
+app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 const apiAuth = createApiAuth({
@@ -433,6 +439,7 @@ function broadcastSSE(data) {
       client.res.write(serializeSseForClient(client, data));
     } catch (e) {
       sseClients.delete(client);
+      if (client.heartbeat) { try { clearInterval(client.heartbeat); } catch {} }
     }
   }
 }
@@ -569,8 +576,10 @@ async function forwardToN8n(messageData) {
   };
 
   try {
-    const response = await fetchWithTimeout(check.url, {
-      method: 'POST',
+    // Pinned-DNS delivery (M14): the connection goes to the exact address
+    // resolveAndValidateWebhookUrl just approved, so a rebinding resolver
+    // cannot answer public for validation and loopback for the fetch.
+    const response = await httpsRequestWithPinnedDns(check, {
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': 'Baileys-n8n-Bridge/1.0',
@@ -579,8 +588,8 @@ async function forwardToN8n(messageData) {
         event: 'message.received',
         ...messageData,
       }),
-      redirect: 'error',
-    }, { timeoutMs: 8000 });
+      timeoutMs: 8000,
+    });
     response.__fetchTimeoutCleanup?.();
 
     logEntry.status = response.ok ? 'success' : 'failed';
@@ -776,17 +785,26 @@ async function initWhatsApp() {
           let locationData = null;
           let isVoiceNote = false;
 
-          // 1. Process Voice Note / Audio Message
+          // 1. Process Voice Note / Audio Message — live inbound INDIVIDUAL
+          // messages only (M16): history-sync replays and the shopkeeper's own
+          // fromMe audio must never burn a transcription (seconds of CPU/API
+          // each) nor inject text into chats the bot does not serve; group
+          // audio is likewise left alone here since the bot only engages in
+          // individual chats. isVoiceNote still records what arrived.
           if (unwrappedMsg?.audioMessage) {
             isVoiceNote = true;
-            try {
-              const transcribed = await transcribeAudioMessage(unwrappedMsg.audioMessage);
-              if (transcribed) {
-                text = transcribed;
-                console.log(`[Voice Note -> Text]: "${transcribed}"`);
+            const needsTranscription =
+              !isHistorySync && !msg.key.fromMe && !remoteJid.endsWith('@g.us') && !text;
+            if (needsTranscription) {
+              try {
+                const transcribed = await transcribeAudioMessage(unwrappedMsg.audioMessage);
+                if (transcribed) {
+                  text = transcribed;
+                  console.log(`[Voice Note -> Text]: "${transcribed}"`);
+                }
+              } catch (audioErr) {
+                console.error('[Voice Note Error]:', audioErr.message);
               }
-            } catch (audioErr) {
-              console.error('[Voice Note Error]:', audioErr.message);
             }
           }
 
@@ -865,7 +883,11 @@ async function initWhatsApp() {
                   recentTriggerReplies.set(turnKey, Date.now());
                 }
 
-                if (!dukanBot.shouldEngage(canonicalJid || remoteJid, text)) {
+                // A location pin is itself an engagement signal (L2 partial):
+                // a customer who pinned their address means to order there,
+                // even if they never sent "/hey". The idle session sweeper in
+                // dukanBot remains deferred to the 3B follow-up.
+                if (!locationData && !dukanBot.shouldEngage(canonicalJid || remoteJid, text)) {
                   // Not engaged: the bot only answers after the customer sends "/hey".
                   // Personal contacts messaging the shopkeeper's number are left untouched.
                   console.log(`[Dukan Bot] Ignored (no "/hey" trigger): ${remoteJid}`);
@@ -1006,10 +1028,17 @@ const checkDailyAiQuota = createDailyAiQuotaLimiter({
   isVerifiedAccount: (userId) => verifyOwnerHasBusinessProfile(userId),
 });
 
-function createSseRedactionStream() {
+// How long a streamed AI response may go quiet before the proxy aborts the
+// upstream and ends the client response (L18). The 3A per-candidate deadline
+// is cleared once headers arrive; without an idle bound a trickling or
+// stalled upstream body could hold the client (and the quota slot) forever.
+export const AI_SSE_IDLE_TIMEOUT_MS = 30_000;
+
+function createSseRedactionStream(onChunk = null) {
   let buf = '';
   return new Transform({
     transform(chunk, _enc, cb) {
+      if (typeof onChunk === 'function') { try { onChunk(); } catch {} }
       buf += chunk.toString('utf8');
       const lines = buf.split('\n');
       buf = lines.pop() || '';
@@ -1088,15 +1117,34 @@ app.post('/api/ai/chat/completions', async (req, res) => {
         res.setHeader('Cache-Control', 'no-cache');
         res.setHeader('X-Accel-Buffering', 'no');
         // Headers arrived inside the deadline; the body is now bounded by
-        // the client-disconnect abort and the stream error handlers below.
+        // the client-disconnect abort, the idle timer armed below (L18),
+        // and the stream error handlers.
         clearTimeout(timer);
         const upstreamStream = Readable.fromWeb(upstream.body);
-        const redactionStream = createSseRedactionStream();
+        // Idle bound on the body stream (L18): reset on every upstream chunk
+        // (via the redaction transform); on expiry abort the upstream fetch
+        // and end the client response. The 3A error handlers below are
+        // preserved — a destroy may surface through them, which is fine.
+        let idleTimer = null;
+        let redactionStream;
+        const armIdleTimer = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) stream idle for ${AI_SSE_IDLE_TIMEOUT_MS}ms; aborting upstream`);
+            try { ctrl.abort(new Error('AI upstream stream idle timeout')); } catch {}
+            try { upstreamStream.destroy(); } catch {}
+            try { redactionStream?.destroy(); } catch {}
+            if (!res.writableEnded && !res.destroyed) { try { res.end(); } catch {} }
+          }, AI_SSE_IDLE_TIMEOUT_MS);
+          idleTimer.unref?.();
+        };
+        redactionStream = createSseRedactionStream(armIdleTimer);
         let streamCleaned = false;
         const cleanupStream = () => {
           if (streamCleaned) return;
           streamCleaned = true;
           clearTimeout(timer);
+          if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
           clientCtrl.signal.removeEventListener?.('abort', onClientAbort);
           res.off('error', onStreamError);
         };
@@ -1120,6 +1168,7 @@ app.post('/api/ai/chat/completions', async (req, res) => {
           cleanupStream();
           res.off('close', onResClose);
         });
+        armIdleTimer();
         upstreamStream.pipe(redactionStream).pipe(res);
         streamingHandedOff = true;
         return;
@@ -1208,6 +1257,24 @@ registerDukanOrderRoutes(app, {
   mirrorOrderQuietly,
 });
 
+// Max simultaneous SSE connections per user (L3). Browsers/tabs reconnect;
+// without a cap a buggy client (or a leaked tab farm) accumulates unbounded
+// sockets + heartbeat intervals. Over the cap the OLDEST connection for
+// that user is dropped (it reconnects and re-inits) rather than refusing
+// the newest tab outright.
+export const MAX_SSE_CLIENTS_PER_USER = 5;
+
+function dropOldestSseClientFor(userKey) {
+  for (const candidate of sseClients) {
+    if (String(candidate.userId || 'anon') !== userKey) continue;
+    sseClients.delete(candidate);
+    if (candidate.heartbeat) { try { clearInterval(candidate.heartbeat); } catch {} }
+    try { candidate.res?.end?.(); } catch {}
+    return true;
+  }
+  return false;
+}
+
 // Server-Sent Events (SSE) for Real-Time Updates
 app.get('/events', apiAuth.run, (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
@@ -1219,7 +1286,16 @@ app.get('/events', apiAuth.run, (req, res) => {
     res,
     userId: req.auth?.userId || null,
     isOperator: Boolean(req.auth?.isOperator),
+    heartbeat: null,
   };
+  const clientKey = String(client.userId || 'anon');
+  let sameUserCount = 0;
+  for (const other of sseClients) {
+    if (String(other.userId || 'anon') === clientKey) sameUserCount += 1;
+  }
+  while (sameUserCount >= MAX_SSE_CLIENTS_PER_USER && dropOldestSseClientFor(clientKey)) {
+    sameUserCount -= 1;
+  }
   sseClients.add(client);
 
   // Only operators receive the linked WhatsApp user details, QR code, and webhook config.
@@ -1234,14 +1310,20 @@ app.get('/events', apiAuth.run, (req, res) => {
     })}\n\n`
   );
 
-  // Heartbeat ping every 25s
+  // Heartbeat ping every 25s. A failed write means the socket is gone:
+  // clear the interval (stored on the client so the L3 cap-drop can clear
+  // it too), drop the client, and end the response.
   const heartbeat = setInterval(() => {
     try {
       res.write(': ping\n\n');
     } catch (e) {
       clearInterval(heartbeat);
+      if (client.heartbeat === heartbeat) client.heartbeat = null;
+      sseClients.delete(client);
+      try { res.end(); } catch {}
     }
   }, 25000);
+  client.heartbeat = heartbeat;
 
   req.on('close', () => {
     clearInterval(heartbeat);

@@ -93,7 +93,7 @@ export function rankShops(shops, location) {
     return [];
   }
   return (Array.isArray(shops) ? shops : [])
-    .map((s) => (s && typeof s.userId === 'string' && Number.isFinite(s.latitude) ? s : normaliseShop(s)))
+    .map((s) => (s && typeof s.userId === 'string' && Number.isFinite(s.latitude) && Number.isFinite(s.longitude) ? s : normaliseShop(s)))
     .filter(Boolean)
     .map((s) => ({
       ...s,

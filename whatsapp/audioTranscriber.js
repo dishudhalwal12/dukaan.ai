@@ -2,18 +2,45 @@ import fs from 'fs';
 import path from 'path';
 import { exec } from 'child_process';
 import { promisify } from 'util';
+import { fileURLToPath } from 'url';
 import { downloadContentFromMessage } from '@whiskeysockets/baileys';
 
 const execPromise = promisify(exec);
-const TEMP_DIR = path.resolve(process.cwd(), 'store/temp_audio');
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+// Anchored to this module, not process.cwd(): a server started from another
+// working directory must transcribe into the same store the bot reads.
+export const TEMP_DIR = path.resolve(__dirname, 'store/temp_audio');
 
 if (!fs.existsSync(TEMP_DIR)) {
   fs.mkdirSync(TEMP_DIR, { recursive: true });
 }
 
-const WHISPER_BIN = fs.existsSync('/Users/dishu/Library/Python/3.9/bin/whisper')
-  ? '/Users/dishu/Library/Python/3.9/bin/whisper'
-  : 'whisper';
+/**
+ * The local whisper binary: $WHISPER_BIN wins when set (deployment/Docker),
+ * then the historical developer-machine path when it exists, then `whisper`
+ * on PATH. The hardcoded personal path survives only as a last-resort
+ * fallback after the env override, never as the default priority.
+ */
+export function resolveWhisperBin(env = process.env, exists = (p) => fs.existsSync(p)) {
+  const fromEnv = String(env.WHISPER_BIN || '').trim();
+  if (fromEnv) return fromEnv;
+  const personalPath = '/Users/dishu/Library/Python/3.9/bin/whisper';
+  return exists(personalPath) ? personalPath : 'whisper';
+}
+
+export const WHISPER_BIN = resolveWhisperBin();
+
+/**
+ * Local whisper CLI invocation. No --language flag (M16/L5): customers send
+ * Hinglish/Hindi voice notes at least as often as English, and forcing 'en'
+ * garbled both. OpenAI-whisper auto-detects the language when the flag is
+ * omitted; 'auto' is not an accepted value for the Python CLI, so dropping
+ * the flag is the auto-detect spelling.
+ */
+export function buildLocalWhisperCommand(audioToTranscribe, { bin = WHISPER_BIN, tempDir = TEMP_DIR } = {}) {
+  return `${bin} "${audioToTranscribe}" --model tiny --fp16 False --output_format txt --output_dir "${tempDir}" 2>/dev/null`;
+}
 
 // Bounds (H-B6): every await in transcription either times out or fails soft
 // (returns null / falls through to the next stage). The audio cap matches the
@@ -74,7 +101,9 @@ export async function transcribeAudioMessage(audioMessage) {
         const fileBlob = new Blob([buffer], { type: audioMessage.mimetype || 'audio/ogg' });
         formData.append('file', fileBlob, 'audio.ogg');
         formData.append('model', model);
-        formData.append('language', 'en');
+        // No `language` field (M16/L5): Whisper auto-detects when it is
+        // omitted. Forcing 'en' garbled the Hindi/Hinglish voice notes this
+        // bot mostly receives.
 
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), CLOUD_WHISPER_TIMEOUT_MS);
@@ -116,7 +145,7 @@ export async function transcribeAudioMessage(audioMessage) {
     // 4. Run local Whisper CLI
     console.log('[Audio] Running local Whisper transcription...');
     const startTime = Date.now();
-    const cmd = `${WHISPER_BIN} "${audioToTranscribe}" --model tiny --language en --fp16 False --output_format txt --output_dir "${TEMP_DIR}" 2>/dev/null`;
+    const cmd = buildLocalWhisperCommand(audioToTranscribe);
     await execPromise(cmd, { timeout: LOCAL_WHISPER_TIMEOUT_MS });
 
     const baseName = path.basename(audioToTranscribe, path.extname(audioToTranscribe));
