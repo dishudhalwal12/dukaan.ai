@@ -61,6 +61,11 @@ export function takeRetryCount() {
   return seen;
 }
 
+/** The running tally without draining it, so a request can log its own delta. */
+export function peekRetryCount() {
+  return retryTally;
+}
+
 /** True when the failure is transport-level and a fresh socket may succeed. */
 export function isSocketError(error) {
   const code = String(error?.code || error?.cause?.code || '');

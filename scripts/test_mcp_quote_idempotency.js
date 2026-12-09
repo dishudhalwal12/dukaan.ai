@@ -180,6 +180,23 @@ const basket = (quantity) => ({
   ok('a different quantity creates a new quote');
 }
 
+// ── 2b. Duplicate lines hash as the merged basket (Batch 4, L8) ────────────
+{
+  const repo = makeRepo();
+  const { client, server } = await connect(repo);
+  const split = await client.callTool({
+    name: 'quote_order',
+    arguments: { shop_id: shop.shopId, address_id: addressId, items: [{ product_id: 'prod_soap', quantity: 1 }, { product_id: 'prod_soap', quantity: 1 }] },
+  });
+  const merged = await client.callTool({ name: 'quote_order', arguments: basket(2) });
+  assert.strictEqual(split.isError, undefined, split.content?.[0]?.text);
+  assert.strictEqual(merged.structuredContent.quote_id, split.structuredContent.quote_id, 'split lines and merged lines are the same basket');
+  assert.strictEqual(repo.calls.created, 1);
+  await client.close();
+  await server.close();
+  ok('duplicate lines are merged before hashing, matching buildQuote');
+}
+
 // ── 3. A quote that became an order is never reused ────────────────────────
 {
   const repo = makeRepo();

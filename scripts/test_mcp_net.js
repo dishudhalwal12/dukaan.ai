@@ -1,5 +1,5 @@
 import assert from 'assert';
-import { createResilientFetch, createSupabaseFetch, isSocketError } from '../mcp/net.js';
+import { createResilientFetch, createSupabaseFetch, isSocketError, peekRetryCount, takeRetryCount } from '../mcp/net.js';
 
 /**
  * In production, `quote_order` and `place_order` failed with
@@ -93,6 +93,27 @@ ok('socket failures are recognised, programming errors are not');
   assert.strictEqual(response.status, 200);
   assert.strictEqual(calls, 2);
   ok('the Supabase client fetch is the resilient one');
+}
+
+// ── 6. peekRetryCount exposes the tally without draining it (Batch 4, L5) ──
+{
+  takeRetryCount();
+  assert.strictEqual(peekRetryCount(), 0);
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) throw socketError();
+    return new Response('{}', { status: 200 });
+  };
+  const before = peekRetryCount();
+  await createResilientFetch({ fetchImpl, onRetry: () => {} })('https://example.test/x');
+  assert.strictEqual(peekRetryCount(), before, 'a bare wrapper without the tally hook does not move the global');
+  const failing = async () => { throw socketError(); };
+  await assert.rejects(() => createSupabaseFetch({ fetchImpl: failing })('https://example.test/y'));
+  assert.strictEqual(peekRetryCount(), before + 1, 'the shared Supabase fetch bumps the peekable tally');
+  assert.strictEqual(takeRetryCount(), before + 1, 'take still drains');
+  assert.strictEqual(peekRetryCount(), 0);
+  ok('peekRetryCount reads the tally for a per-request diagnostics delta');
 }
 
 console.log(`\nAll ${n} network resilience checks passed.`);

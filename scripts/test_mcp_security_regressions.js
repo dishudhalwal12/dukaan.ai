@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createVerifier } from '../mcp/auth.js';
 import { readConfig } from '../mcp/config.js';
 import { createFetchHandler } from '../mcp/server.js';
+import { pickSessionColumns, createUserWindowLimiter } from '../supabase/functions/capture-session/logic.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
@@ -146,6 +147,30 @@ const ok = (m) => console.log(`✓ ${++n}: ${m}`);
   );
   assert.match(authSource, /getSession\(\)/, 'AUTH-05: getEmailConfirmationStatus checks active session');
   ok('AUTH-05 (Client): email account-existence oracle removed from signup & confirmation polling');
+}
+
+// ── Batch 4 (M8): capture-session coordinate ranges + per-user throttle ─────
+{
+  const kept = pickSessionColumns({ session_id: 's1', geo_lat: 26.91, geo_lng: 75.78, user_id: 'spoofed' });
+  assert.equal(kept.geo_lat, 26.91, 'a valid coordinate pair is kept');
+  assert.equal(kept.user_id, undefined, 'server-owned columns are still not client-settable');
+  const bad = pickSessionColumns({ session_id: 's1', geo_lat: 999, geo_lng: 75.78 });
+  assert.equal(bad.geo_lat, undefined, 'an out-of-range latitude drops the pair, not the row');
+  assert.equal(bad.geo_lng, undefined, 'a half pair drops together');
+  const half = pickSessionColumns({ session_id: 's1', geo_lat: 26.91 });
+  assert.equal(half.geo_lat, undefined, 'a lone latitude is not a position');
+  const textCoords = pickSessionColumns({ session_id: 's1', geo_lat: '26.91', geo_lng: '75.78' });
+  assert.equal(textCoords.geo_lat, undefined, 'string coordinates are not numbers and are dropped');
+
+  let nowMs = 1_000_000;
+  const limited = createUserWindowLimiter({ maxPerWindow: 2, windowMs: 60_000, maxKeys: 2 }, () => nowMs);
+  assert.equal(limited('user-1'), false);
+  assert.equal(limited('user-1'), false);
+  assert.equal(limited('user-1'), true, 'third write in the window is throttled');
+  assert.equal(limited('user-2'), false, 'throttling is per verified user');
+  limited('user-3');
+  assert.equal(limited('user-1'), false, 'the capped map evicts the oldest user');
+  ok('Batch 4 (M8): capture-session drops invalid coordinates and throttles per user');
 }
 
 console.log('\n========================================');

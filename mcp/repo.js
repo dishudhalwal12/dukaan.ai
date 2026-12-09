@@ -5,6 +5,7 @@ import {
   getShopByPublicId,
   getShopByUserId,
   loadShopCatalog,
+  countShopCatalog,
   getCustomerProfile,
   upsertCustomerProfile,
   saveCustomerLocation,
@@ -40,13 +41,20 @@ export function createRepo({ service, user, userId }) {
     getShop: (publicShopId) => getShopByPublicId(service, publicShopId),
     getShopByUserId: (shopUserId) => getShopByUserId(service, shopUserId),
     getCatalog: (shopUserId) => loadShopCatalog(service, shopUserId),
+    countCatalog: (shopUserId) => countShopCatalog(service, shopUserId),
     getProfile: () => getCustomerProfile(user, userId),
     saveProfile: ({ fullName, phone }) => upsertCustomerProfile(user, userId, { fullName, phone }),
     saveLocation: (fields) => saveCustomerLocation(user, userId, fields),
     clearLocation: () => clearCustomerLocation(user, userId),
     listAddresses: () => listAddresses(user, userId),
     getAddressRow: (addressId) => getAddressRow(user, userId, addressId),
-    saveAddress: (fields) => saveAddressRow(user, userId, fields),
+    // Address writes go through the SERVICE client on purpose (Batch 4, H-M6):
+    // a verified geocode is a server claim, and the provenance trigger refuses
+    // geocode_verified=true from the authenticated role. Every query inside
+    // saveAddressRow is still scoped by the explicit userId filter, and the
+    // row's user_id is set from the verified token's owner — the service role
+    // supplies privilege, never identity.
+    saveAddress: (fields) => saveAddressRow(service, userId, fields),
     deleteAddress: (addressId) => deleteAddressRow(user, userId, addressId),
     createQuote: (row) => createQuote(service, { ...row, userId }),
     findRecentQuote: (requestHash, sinceIso) => findRecentQuote(user, userId, requestHash, sinceIso),

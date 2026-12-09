@@ -1,8 +1,13 @@
 /**
  * Pure helpers for the `email-confirmation-status` Edge Function.
  *
- * Requires an authenticated caller whose verified email matches the queried
- * email, eliminating anonymous email-enumeration queries.
+ * Batch 4 decision (audit H-M4): the endpoint answers UNAUTHENTICATED. The
+ * device it exists for has no session by definition (that is the whole
+ * problem), so requiring a bearer token made the intended caller always get
+ * 401. The tradeoff is stated in index.ts: the answer is one bit, the caller
+ * is throttled per IP and per email, and the limiter map is capped.
+ * `extractBearerToken` / `doesAuthenticatedUserMatchEmail` are retained as
+ * pure helpers (and unit-tested) but no longer gate the endpoint.
  */
 
 export const normalizeEmail = (value: unknown): string =>
@@ -66,3 +71,25 @@ export const callerKey = (forwardedFor: unknown): string => {
   const hops = forwardedFor.split(',').map((hop) => hop.trim()).filter(Boolean);
   return hops.length > 0 ? hops[hops.length - 1]! : 'unknown';
 };
+
+/**
+ * A sliding-window limiter over an in-memory map, CAPPED at `maxKeys` entries
+ * with oldest-first eviction (the mcp/limits.js pattern). The previous inline
+ * version grew without bound: every distinct IP — and every distinct email a
+ * caller cared to ask about — pinned an entry in a warm instance forever.
+ * Returns true when the caller is over the limit for this window.
+ */
+export function createWindowLimiter(
+  { maxPerWindow = 30, windowMs = 60_000, maxKeys = 5000 }: { maxPerWindow?: number; windowMs?: number; maxKeys?: number } = {},
+  nowFn: () => number = () => Date.now(),
+): (key: string) => boolean {
+  const hits = new Map<string, number[]>();
+  return (key: string): boolean => {
+    const now = nowFn();
+    const recent = (hits.get(key) ?? []).filter((at) => now - at < windowMs);
+    recent.push(now);
+    hits.set(key, recent);
+    while (hits.size > maxKeys) hits.delete(hits.keys().next().value!);
+    return recent.length > maxPerWindow;
+  };
+}

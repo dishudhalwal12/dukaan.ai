@@ -49,17 +49,32 @@ export function normaliseQuery(value) {
     .trim();
 }
 
+/**
+ * A whole catalog price, anchored end to end: an optional currency/MRP prefix,
+ * the amount (Indian grouping commas allowed), an optional 1–2 digit fraction,
+ * and an optional Indian trailing suffix (`/-`, `Rs`, `rupees`). Anything else
+ * — a second number, a unit word, a currency named in another word — is not a
+ * price we may quote from. The old parser stripped every non-digit, so
+ * "₹40 for 2" became ₹402: a price nobody set, sold to a customer.
+ */
+const PRICE_PATTERN = /^(?:(?:mrp|price)\s*)?(?:₹|rs\.?|inr)?\s*(\d[\d,]*)(?:\.(\d{1,2}))?\s*(?:\/-|rs\.?|inr|rupees?)?$/i;
+
 /** Parses a catalog price string into integer paise, or null when unusable. */
 export function parsePriceToPaise(raw) {
   if (raw === null || raw === undefined) return null;
-  if (typeof raw === 'number' && (!Number.isFinite(raw) || raw <= 0)) return null;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    return Math.round(raw * 100);
+  }
   const text = String(raw).trim();
-  if (/^-\s*\d/.test(text)) return null;
-  const cleaned = text.replace(/,/g, '').replace(/[^\d.]/g, '');
-  if (!cleaned || !/\d/.test(cleaned)) return null;
-  const rupees = Number.parseFloat(cleaned);
-  if (!Number.isFinite(rupees) || rupees <= 0) return null;
-  return Math.round(rupees * 100);
+  if (!text) return null;
+  const match = PRICE_PATTERN.exec(text);
+  if (!match) return null;
+  const whole = Number(match[1].replace(/,/g, ''));
+  const fraction = match[2] ? Number(match[2].padEnd(2, '0')) : 0;
+  if (!Number.isFinite(whole)) return null;
+  const paise = whole * 100 + fraction;
+  return paise > 0 ? paise : null;
 }
 
 /** Formats integer paise as a rupee string: 2700 → ₹27, 2750 → ₹27.50. */
