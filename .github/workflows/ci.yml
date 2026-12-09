@@ -60,6 +60,12 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
         working-directory: whatsapp
+      # test_admin_push_studio imports scripts/admin-server.mjs, which needs
+      # root dependencies (@supabase/supabase-js, firebase-admin). On a clean
+      # runner the bot install alone left it unable to import — same class of
+      # miss the frontend job already handles for the bot stress suite.
+      - name: Install root dependencies for the admin push studio suite
+        run: npm ci --no-audit --no-fund
       # Hermetic by construction: no .env, no credentials, throwaway stores.
       - name: Run bot unit tests
         run: npm test

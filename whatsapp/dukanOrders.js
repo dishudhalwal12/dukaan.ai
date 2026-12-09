@@ -23,6 +23,13 @@ if (!fs.existsSync(DATA_DIR)) {
 
 let orders = [];
 
+/** Local part of a JID (before '@'). Linear scan; see dukanBot.js. */
+function stripAtDomain(value) {
+  const s = String(value ?? '');
+  const at = s.indexOf('@');
+  return at === -1 ? s : s.slice(0, at);
+}
+
 const FINAL_STATUSES = ['DELIVERED', 'COMPLETED', 'REJECTED', 'CANCELLED'];
 
 // Status vocabulary comes in equivalent pairs across the two writers: the
@@ -176,7 +183,7 @@ export const dukanOrders = {
       // rather than to everyone.
       userId: userId || null,
       customerJid,
-      customerPhone: customerPhone || (customerJid ? customerJid.replace(/@.*$/, '') : ''),
+      customerPhone: customerPhone || (customerJid ? stripAtDomain(customerJid) : ''),
       customerName: customerName || 'Customer',
       deliveryAddress: deliveryAddress || 'Address not provided',
       location: location || null,
@@ -218,7 +225,7 @@ export const dukanOrders = {
   },
 
   getLatestByCustomer(customerPhoneOrJid) {
-    const clean = (customerPhoneOrJid || '').replace(/@.*$/, '').replace(/:\d+/, '');
+    const clean = stripAtDomain(customerPhoneOrJid || '').replace(/:\d+/, '');
     return orders.find(o => 
       (o.customerJid && o.customerJid.includes(clean)) ||
       (o.customerPhone && o.customerPhone.includes(clean))

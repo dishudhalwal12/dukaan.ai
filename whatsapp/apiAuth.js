@@ -176,9 +176,17 @@ export function createApiAuth({
   }
 
   function bearer(headerValue) {
+    // Linear scan instead of /^Bearer\s+(.+)$/i: the regex form is flagged
+    // as polynomial on inputs like "Bearer   ...   " (whitespace runs are
+    // claimed by both \s+ and .). Behavior is identical: scheme match is
+    // case-insensitive, separator is any run of space/tab, token is the
+    // rest trimmed.
     const raw = String(headerValue == null ? '' : headerValue).trim();
-    const match = /^Bearer\s+(.+)$/i.exec(raw);
-    return match ? match[1].trim() : '';
+    if (raw.length < 7 || raw.slice(0, 6).toLowerCase() !== 'bearer') return '';
+    let i = 6;
+    while (i < raw.length && (raw[i] === ' ' || raw[i] === '\t')) i += 1;
+    if (i === 6) return ''; // scheme with no separator is not a credentials header
+    return raw.slice(i).trim();
   }
 
   /**

@@ -136,6 +136,7 @@ const VERSION_CHARS = /[._]/g;
 
 /** A fresh id per app load. Two calls within one load describe one session. */
 const SESSION_ID = randomUuid();
+let fallbackUuidCounter = 0;
 
 function randomUuid(): string {
   try {
@@ -152,13 +153,20 @@ function randomUuid(): string {
   } catch {
     /* fall through to the non-cryptographic path */
   }
-  // Only reached where WebCrypto is unavailable. Uniqueness still matters more
-  // than unpredictability here: this id identifies a browser, not a person.
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === 'x' ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
+  // Only reached where WebCrypto is unavailable (not any supported browser
+  // or Node). Uniqueness still matters more than unpredictability here: this
+  // id identifies a browser install, not a person — derive it from the
+  // clock plus a process counter instead of a weak PRNG.
+  fallbackUuidCounter += 1;
+  const seed = `${Date.now().toString(16)}-${fallbackUuidCounter.toString(16)}-dukaan`;
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = ((hash << 5) - hash + seed.charCodeAt(i)) | 0;
+  }
+  const hex = (n: number) => (n >>> 0).toString(16).padStart(8, '0');
+  const a = hex(hash);
+  const b = hex(hash ^ 0x9e3779b9);
+  return `${a}-${b.slice(0, 4)}-4${b.slice(5, 8)}-8${a.slice(1, 4)}-${b}${a}`.slice(0, 36);
 }
 
 function readStoredInstallId(): string | null {
