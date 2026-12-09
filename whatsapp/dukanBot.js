@@ -632,20 +632,28 @@ export function parseOpenRouterReply(replyText, jid, resolvedPhone, defaultName,
         // An order with nothing in it is not an order: every requested item was
         // dropped by the gate (nothing this shop stocks was asked for).
         if (resolved.items.length > 0) {
-          // Legacy CREATE_ORDER path (compat parser): its address handling is
-          // unchanged — the address requirement (M11) gates CONFIRM_ORDER and
-          // the explicit-confirm turn, the two live customer paths.
-          newOrder = createOwnedOrder(jid, {
-            customerJid: jid,
-            customerPhone: resolvedPhone,
-            customerName: parsed.customerName || defaultName || 'Customer',
-            deliveryAddress: (locationData ? locationData.fullDescription : '') || parsed.deliveryAddress || 'Address not specified',
-            location: locationData || null,
-            items: resolved.items,
-            totalAmount: resolved.totalAmount,
-            notes: 'Cash on Delivery'
-          });
-          if (newOrder) customerCarts.delete(jid);
+          // Same address rule as the live CONFIRM_ORDER path (M11): the
+          // compat parser may be exercised by old model output formats, but
+          // it must never mint an order carrying the sentinel address. It
+          // has no production callers today (tests only) — keep it honest.
+          const parsedAddress = String(parsed.deliveryAddress || '').trim();
+          const address = cartDeliveryAddress(customerCarts.get(jid), locationData)
+            || (parsedAddress && parsedAddress !== 'Address not specified' ? parsedAddress : '');
+          if (!address) {
+            addressRefused = true;
+          } else {
+            newOrder = createOwnedOrder(jid, {
+              customerJid: jid,
+              customerPhone: resolvedPhone,
+              customerName: parsed.customerName || defaultName || 'Customer',
+              deliveryAddress: address,
+              location: locationData || null,
+              items: resolved.items,
+              totalAmount: resolved.totalAmount,
+              notes: 'Cash on Delivery'
+            });
+            if (newOrder) customerCarts.delete(jid);
+          }
         }
       }
     } catch (e) {}
@@ -656,17 +664,24 @@ export function parseOpenRouterReply(replyText, jid, resolvedPhone, defaultName,
     const extracted = extractOrderFromSummaryText(replyText, locationData ? locationData.fullDescription : '', catalogForCustomer(jid));
     if (extracted && extracted.items.length > 0) gateClamped.push(...(extracted.clamped || []));
     if (extracted && extracted.items.length > 0 && /confirm/i.test(userText)) {
-      newOrder = createOwnedOrder(jid, {
-        customerJid: jid,
-        customerPhone: resolvedPhone,
-        customerName: defaultName || 'Customer',
-        deliveryAddress: extracted.deliveryAddress || 'Address not specified',
-        location: locationData || null,
-        items: extracted.items,
-        totalAmount: extracted.totalAmount,
-        notes: 'Cash on Delivery'
-      });
-      if (newOrder) customerCarts.delete(jid);
+      const extractedAddress = String(extracted.deliveryAddress || '').trim();
+      const address = cartDeliveryAddress(customerCarts.get(jid), locationData)
+        || (extractedAddress && extractedAddress !== 'Address not specified' ? extractedAddress : '');
+      if (!address) {
+        addressRefused = true;
+      } else {
+        newOrder = createOwnedOrder(jid, {
+          customerJid: jid,
+          customerPhone: resolvedPhone,
+          customerName: defaultName || 'Customer',
+          deliveryAddress: address,
+          location: locationData || null,
+          items: extracted.items,
+          totalAmount: extracted.totalAmount,
+          notes: 'Cash on Delivery'
+        });
+        if (newOrder) customerCarts.delete(jid);
+      }
     }
   }
 
