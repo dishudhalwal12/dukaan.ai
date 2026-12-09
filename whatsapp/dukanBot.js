@@ -81,6 +81,7 @@ const activeSessions = new Map();
 // Onboarding handshake: "/hey" opens the chat, but ordering only starts once the
 // customer shares a location pin (that pin decides WHICH store serves them).
 const awaitingLocations = new Set();  // jids that sent /hey and still need a pin
+const awaitingSince = new Map();      // jid -> handshake start (so the sweeper can expire it)
 const pendingRequests = new Map();    // jid -> text typed alongside /hey
 export const activeShops = new Map(); // jid -> shop matched from their location
 
@@ -195,6 +196,7 @@ export function beginLocationHandshake(jid, pendingText = '') {
   conversationHistories.delete(jid);
   customerLocations.delete(jid); // a new order starts fresh — no stale address
   awaitingLocations.add(jid);
+  awaitingSince.set(jid, Date.now());
   if (pendingText) pendingRequests.set(jid, pendingText);
   else pendingRequests.delete(jid);
 }
@@ -205,6 +207,7 @@ export function beginLocationHandshake(jid, pendingText = '') {
  */
 export function completeLocationHandshake(jid, shop) {
   awaitingLocations.delete(jid);
+  awaitingSince.delete(jid);
   // A pin that matches no shop must not leave a stale shop (or a stale owner)
   // attached to this customer.
   if (shop) activeShops.set(jid, shop);
@@ -216,6 +219,7 @@ export function completeLocationHandshake(jid, shop) {
 
 export function clearLocationHandshake(jid) {
   awaitingLocations.delete(jid);
+  awaitingSince.delete(jid);
   pendingRequests.delete(jid);
 }
 
@@ -237,10 +241,70 @@ export function resetAllContext() {
   lastOfferedItems.clear();
   activeSessions.clear();
   awaitingLocations.clear();
+  awaitingSince.clear();
   pendingRequests.clear();
   activeShops.clear();
   customerLocations.clear();
   console.log('[Dukan Bot] Chatbot context completely erased on startup/restart.');
+}
+
+/**
+ * Expire idle per-customer state older than SESSION_IDLE_TTL_MS.
+ *
+ * Most maps were only evicted lazily when that same JID next appeared, so a
+ * one-time customer's cart/session/handshake (and the shop matched for them)
+ * lived in memory forever. This sweep is called opportunistically from
+ * handleMessage (throttled) instead of by a timer, so importing this module
+ * never starts background work in tests or tools. Returns entries removed.
+ */
+export function sweepIdleBotState(now = Date.now()) {
+  let removed = 0;
+  const drop = (map, jid) => { if (map.delete(jid)) removed += 1; };
+
+  for (const [jid, at] of activeSessions) {
+    if (now - at > SESSION_IDLE_TTL_MS) drop(activeSessions, jid);
+  }
+  for (const jid of [...awaitingLocations]) {
+    const since = awaitingSince.get(jid);
+    if (since === undefined) { awaitingSince.set(jid, now); continue; } // grace: stamp unknown-age entries once
+    if (now - since > SESSION_IDLE_TTL_MS) {
+      awaitingLocations.delete(jid);
+      awaitingSince.delete(jid);
+      drop(pendingRequests, jid);
+      removed += 1;
+    }
+  }
+  for (const [jid, entry] of customerLocations) {
+    if (now - (entry?.at || 0) > SESSION_IDLE_TTL_MS) drop(customerLocations, jid);
+  }
+  for (const [jid, cart] of customerCarts) {
+    if (cart && now - (cart.updatedAt || 0) > SESSION_IDLE_TTL_MS) drop(customerCarts, jid);
+  }
+  // Shop/history/offer state has no clock of its own: drop it once nothing
+  // live (session, handshake, location, cart) remains for that JID.
+  const liveJids = new Set([
+    ...activeSessions.keys(),
+    ...awaitingLocations,
+    ...customerLocations.keys(),
+    ...customerCarts.keys(),
+  ]);
+  for (const jid of [...activeShops.keys()]) {
+    if (!liveJids.has(jid)) drop(activeShops, jid);
+  }
+  for (const jid of [...conversationHistories.keys()]) {
+    if (!liveJids.has(jid)) drop(conversationHistories, jid);
+  }
+  for (const jid of [...lastOfferedItems.keys()]) {
+    if (!liveJids.has(jid)) drop(lastOfferedItems, jid);
+  }
+  return removed;
+}
+
+let lastIdleSweepAt = 0;
+function maybeSweepIdleBotState(now = Date.now()) {
+  if (now - lastIdleSweepAt < 60_000) return;
+  lastIdleSweepAt = now;
+  sweepIdleBotState(now);
 }
 
 // Affirmative regex for explicit order confirmation
@@ -1862,7 +1926,9 @@ export const dukanBot = {
     const pushName = msg.pushName || '';
     const phone = msg.from || resolvePhoneNumber(jid);
 
-    // Keep the engaged chat warm (sliding idle window)
+    // Opportunistically expire other customers' idle state (throttled), then
+    // keep this engaged chat warm (sliding idle window).
+    maybeSweepIdleBotState();
     activateSession(jid, Date.now());
 
     // A pin on this turn is remembered for every later turn; `loc` is the

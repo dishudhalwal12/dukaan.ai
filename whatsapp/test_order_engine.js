@@ -14,6 +14,12 @@ import {
   withGatedNote,
   customerCarts,
   activeShops,
+  customerLocations,
+  activateSession,
+  beginLocationHandshake,
+  isAwaitingLocation,
+  sweepIdleBotState,
+  SESSION_IDLE_TTL_MS,
 } from './dukanBot.js';
 
 console.log('--- RUNNING ORDER ENGINE & CATALOG VALIDATION TESTS ---');
@@ -330,6 +336,43 @@ console.log('\nTest 11: Address-required confirm + gated note on the confirmatio
   activeShops.delete(jid);
   activeShops.delete(jid2);
   console.log('✓ Test 11 Passed: address refusal keeps cart, gated note prepends, totals stay fresh');
+}
+
+// Test 12: idle-state sweeper expires stale session/cart/handshake/shop state (L2)
+console.log('\nTest 12: sweepIdleBotState expires idle state, keeps fresh state');
+{
+  const staleJid = '919800002001@s.whatsapp.net';
+  const freshJid = '919800002002@s.whatsapp.net';
+  const now = Date.now();
+  activateSession(staleJid, now - SESSION_IDLE_TTL_MS - 1000);
+  activateSession(freshJid, now);
+  beginLocationHandshake(staleJid, '2 maggi');
+  customerLocations.set(staleJid, { value: { latitude: 1, longitude: 2 }, at: now - SESSION_IDLE_TTL_MS - 1000 });
+  customerLocations.set(freshJid, { value: { latitude: 3, longitude: 4 }, at: now });
+  customerCarts.set(staleJid, { items: [{ name: 'X', quantity: 1, price: 1 }], updatedAt: now - SESSION_IDLE_TTL_MS - 1000, totalAmount: 1 });
+  customerCarts.set(freshJid, { items: [{ name: 'Y', quantity: 1, price: 1 }], updatedAt: now, totalAmount: 1 });
+  activeShops.set(staleJid, { shopId: 'stale-shop' });
+  activeShops.set(freshJid, { shopId: 'fresh-shop' });
+
+  // Sweep 1 (clock near "now"): entries stamped beyond the TTL expire,
+  // fresh entries survive. The handshake began in real time (~now), so it
+  // survives sweep 1 and keeps staleJid's shop match alive via liveJids.
+  const removed1 = sweepIdleBotState(now + 1000);
+  assert.ok(removed1 >= 3, `sweeper removed stale session/location/cart (got ${removed1})`);
+  assert.strictEqual(customerLocations.has(staleJid), false);
+  assert.strictEqual(customerCarts.has(staleJid), false);
+  assert.strictEqual(customerLocations.has(freshJid), true, 'fresh location kept');
+  assert.strictEqual(customerCarts.has(freshJid), true, 'fresh cart kept');
+  assert.strictEqual(activeShops.has(freshJid), true, 'fresh shop match kept');
+
+  // Sweep 2 (clock advanced past the TTL): the handshake lapses too, and
+  // once nothing live remains for either JID their shop matches sweep.
+  sweepIdleBotState(now + SESSION_IDLE_TTL_MS + 2000);
+  assert.strictEqual(isAwaitingLocation(staleJid), false, 'stale handshake expired');
+  assert.strictEqual(activeShops.has(staleJid), false, 'orphaned shop match swept');
+  assert.strictEqual(activeShops.has(freshJid), false, 'lapsed shop match swept');
+  customerCarts.delete(freshJid);
+  console.log('✓ Test 12 Passed: sweeper expires idle bot state');
 }
 
 console.log('\n========================================');
