@@ -19,6 +19,12 @@ import path from 'path';
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dukan-test-store-'));
 process.env.DUKAN_ORDERS_FILE = path.join(dir, 'orders.json');
 process.env.DUKAN_CATALOG_FILE = path.join(dir, 'catalog.json');
+// The other on-disk stores get the same treatment: a test must never read or
+// write the developer's real chats/messages or status-bridge dedupe state.
+// (store.js and statusBridge.js read these at import, like the two above.)
+process.env.DUKAN_CHATS_FILE = path.join(dir, 'chats.json');
+process.env.DUKAN_MESSAGES_FILE = path.join(dir, 'messages.json');
+process.env.DUKAN_STATUS_BRIDGE_FILE = path.join(dir, 'notified_statuses.json');
 
 // No live registry, no live model — ever, in a test.
 process.env.SUPABASE_URL = '';

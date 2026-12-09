@@ -716,6 +716,23 @@ function cleanUserFacingReply(raw) {
 }
 
 /**
+ * Recomputes a cart's totalAmount from its items — the single definition of
+ * "the cart total". Every order-creation path must run this immediately
+ * before reading cart.totalAmount: cart.totalAmount is only refreshed at
+ * the end of executeModelActions, so a CONFIRM_ORDER (or an explicit
+ * "confirm" turn) in the SAME turn as an ADD_TO_CART would otherwise create
+ * the order with the stale, pre-add total.
+ */
+export function finalizeCartTotal(cart) {
+  if (!cart) return 0;
+  cart.totalAmount = (cart.items || []).reduce(
+    (s, it) => s + (it.total || (it.price * it.quantity)),
+    0
+  );
+  return cart.totalAmount;
+}
+
+/**
  * Executes parsed model action tags deterministically.
  *
  * ADD_TO_CART is gated by the customer's catalog: a stocked item is added at the
@@ -798,6 +815,10 @@ export function executeModelActions(actions, jid, pushName, phone, locationData,
       cartUpdated = true;
     } else if (act.type === 'CONFIRM_ORDER') {
       if (cart.items.length > 0) {
+        // This branch returns before the post-loop total refresh below, so
+        // an ADD_TO_CART earlier in this same turn would be missing from
+        // cart.totalAmount. Finalize from the items first.
+        finalizeCartTotal(cart);
         orderCreated = createOwnedOrder(jid, {
           customerJid: jid,
           customerPhone: phone,
@@ -820,7 +841,7 @@ export function executeModelActions(actions, jid, pushName, phone, locationData,
   }
 
   if (cartUpdated) {
-    cart.totalAmount = cart.items.reduce((s, it) => s + (it.total || (it.price * it.quantity)), 0);
+    finalizeCartTotal(cart);
     cart.updatedAt = Date.now();
     customerCarts.set(jid, cart);
   }
@@ -1540,6 +1561,9 @@ export const dukanBot = {
     if (isExplicitConfirm) {
       const cart = customerCarts.get(jid);
       if (cart && Array.isArray(cart.items) && cart.items.length > 0) {
+        // Same stale-total hazard as CONFIRM_ORDER: never trust the cached
+        // total when creating an order from cart state.
+        finalizeCartTotal(cart);
         const order = createOwnedOrder(jid, {
           customerJid: jid,
           customerPhone: phone,

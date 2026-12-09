@@ -149,6 +149,9 @@ let lastDisconnectCode = null;
 let userInfo = null;
 let sseClients = new Set();
 let webhookLogs = []; // recent 50 logs of webhook deliveries
+let httpServer = null; // captured from app.listen() below, for graceful shutdown
+let bridgeInterval = null; // cloud status-bridge poll interval, cleared on shutdown
+let shuttingDown = false; // guards reconnect timers + makes shutdown idempotent
 
 const WORK_DIR = path.resolve(__dirname, '..', '.work');
 const LIVE_QR_JSON_PATH = path.join(WORK_DIR, 'whatsapp-live-qr.json');
@@ -570,13 +573,13 @@ async function initWhatsApp() {
               fs.rmSync(AUTH_DIR, { recursive: true, force: true });
             } catch (e) {}
             broadcastSSE({ type: 'status', status: 'disconnected', reason: 'logged_out' });
-            setTimeout(() => initWhatsApp(), 2000);
+            setTimeout(() => { if (!shuttingDown) initWhatsApp(); }, 2000);
           } else {
             connectionStatus = 'connecting';
             persistLocalQrSnapshot();
             broadcastSSE({ type: 'status', status: 'connecting' });
             console.log('[Baileys] Reconnecting in 3 seconds...');
-            setTimeout(() => initWhatsApp(), 3000);
+            setTimeout(() => { if (!shuttingDown) initWhatsApp(); }, 3000);
           }
         }
       }
@@ -754,7 +757,7 @@ async function initWhatsApp() {
     console.error('[Baileys] Error starting socket:', err);
     connectionStatus = 'disconnected';
     broadcastSSE({ type: 'status', status: connectionStatus, error: err.message });
-    setTimeout(() => initWhatsApp(), 5000);
+    setTimeout(() => { if (!shuttingDown) initWhatsApp(); }, 5000);
   }
 }
 
@@ -984,7 +987,7 @@ app.get('/events', apiAuth.run, (req, res) => {
 installPosRoutes(app, DIST_DIR);
 
 // Start Server & WhatsApp Socket
-app.listen(PORT, () => {
+httpServer = app.listen(PORT, () => {
   console.log(`\n======================================================`);
   console.log(`🚀 WhatsApp Baileys + n8n Bridge running!`);
   console.log(`📱 POS app:       http://localhost:${PORT}`);
@@ -1011,7 +1014,7 @@ app.listen(PORT, () => {
     });
     let bridgeBusy = false;
     const pollBridge = async () => {
-      if (bridgeBusy || connectionStatus !== 'connected' || !sock) return;
+      if (shuttingDown || bridgeBusy || connectionStatus !== 'connected' || !sock) return;
       bridgeBusy = true;
       try {
         const rows = await fetchRecentOrdersForBridge(80);
@@ -1028,6 +1031,59 @@ app.listen(PORT, () => {
       }
     };
     setTimeout(() => void pollBridge(), 3000);
-    setInterval(() => void pollBridge(), 5000);
+    bridgeInterval = setInterval(() => void pollBridge(), 5000);
   }
 });
+
+// Graceful shutdown on SIGTERM/SIGINT: flush the synchronous stores, stop
+// the status bridge, end the Baileys socket, close HTTP (ending SSE clients
+// first so close() can complete), then exit. Idempotent — a second signal
+// is ignored — and a forced exit after 3s guarantees the process goes away
+// even if a socket or timer refuses to drain. Store writes are synchronous
+// on every mutation, so flush() is belt-and-braces, not a buffer drain.
+async function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n[Shutdown] ${signal} received — flushing stores and closing...`);
+  const forceExit = setTimeout(() => {
+    console.warn('[Shutdown] Graceful close timed out; forcing exit.');
+    process.exit(0);
+  }, 3000);
+
+  for (const flushStore of [store, dukanOrders, dukanCatalog]) {
+    try {
+      flushStore.flush?.();
+    } catch (err) {
+      console.warn('[Shutdown] Store flush failed:', err?.message || err);
+    }
+  }
+
+  if (bridgeInterval) {
+    clearInterval(bridgeInterval);
+    bridgeInterval = null;
+  }
+
+  try {
+    sock?.end?.();
+  } catch {}
+
+  for (const client of [...sseClients]) {
+    try { client.res.end(); } catch {}
+  }
+  sseClients.clear();
+
+  if (!httpServer) {
+    clearTimeout(forceExit);
+    process.exit(0);
+    return;
+  }
+  httpServer.close(() => {
+    clearTimeout(forceExit);
+    process.exit(0);
+  });
+  try {
+    httpServer.closeIdleConnections?.();
+  } catch {}
+}
+process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => void gracefulShutdown('SIGINT'));

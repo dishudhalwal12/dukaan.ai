@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { notifyCustomer } from './orderNotifications.js';
+import { atomicWriteJson, readJsonWithBackup } from './atomicJson.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -26,17 +27,18 @@ export function statusToEngineStatus(status) {
   return 'PENDING';
 }
 
+const isValidBridgeState = (v) =>
+  Boolean(v) && typeof v === 'object' && !Array.isArray(v) &&
+  Boolean(v.notified) && typeof v.notified === 'object' && !Array.isArray(v.notified);
+
 export function createStatusNotificationTracker(filePath = process.env.DUKAN_STATUS_BRIDGE_FILE || DEFAULT_BRIDGE_FILE) {
+  // Missing file = fresh dedupe state. Corrupt file recovers from the .bak
+  // copy; if that is unusable too, readJsonWithBackup throws — failing
+  // closed here rather than losing every dedupe record and re-notifying
+  // customers about old status changes.
   let state = { notified: {} };
-  try {
-    if (filePath && fs.existsSync(filePath)) {
-      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-      if (parsed && typeof parsed.notified === 'object') {
-        state = parsed;
-      }
-    }
-  } catch {
-    state = { notified: {} };
+  if (filePath) {
+    state = readJsonWithBackup(filePath, () => ({ notified: {} }), isValidBridgeState);
   }
 
   function persist() {
@@ -49,7 +51,7 @@ export function createStatusNotificationTracker(filePath = process.env.DUKAN_STA
         for (const k of keys.slice(-1500)) trimmed[k] = state.notified[k];
         state.notified = trimmed;
       }
-      fs.writeFileSync(filePath, JSON.stringify(state, null, 2));
+      atomicWriteJson(filePath, state);
     } catch (err) {
       console.warn('[StatusBridge] Failed to persist notified state:', err?.message || err);
     }

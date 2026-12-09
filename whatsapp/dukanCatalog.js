@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { atomicWriteJson, readJsonWithBackup } from './atomicJson.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -33,22 +34,26 @@ const DEFAULT_PRODUCTS = [
   { id: 'p16', name: 'Farm Fresh Eggs', category: 'Dairy', price: 42, unit: 'pack of 6', inStock: true, keywords: ['egg', 'eggs', 'ande', 'anda'] }
 ];
 
-let catalog = [];
+let catalog;
 
-try {
-  if (fs.existsSync(CATALOG_FILE)) {
-    catalog = JSON.parse(fs.readFileSync(CATALOG_FILE, 'utf8'));
-  } else {
-    catalog = DEFAULT_PRODUCTS;
-    fs.writeFileSync(CATALOG_FILE, JSON.stringify(catalog, null, 2));
-  }
-} catch (e) {
+// A missing catalog file is a genuinely new install: seed the defaults.
+// A corrupt one recovers from the .bak copy — and if that is unusable too,
+// readJsonWithBackup throws at import rather than silently serving the
+// default catalog over a merchant's real products.
+if (!fs.existsSync(CATALOG_FILE)) {
   catalog = DEFAULT_PRODUCTS;
+  try {
+    atomicWriteJson(CATALOG_FILE, catalog);
+  } catch (err) {
+    console.error('Failed to save catalog:', err.message);
+  }
+} else {
+  catalog = readJsonWithBackup(CATALOG_FILE, () => DEFAULT_PRODUCTS, (v) => Array.isArray(v));
 }
 
 function saveCatalog() {
   try {
-    fs.writeFileSync(CATALOG_FILE, JSON.stringify(catalog, null, 2));
+    atomicWriteJson(CATALOG_FILE, catalog);
   } catch (err) {
     console.error('Failed to save catalog:', err.message);
   }
@@ -329,11 +334,21 @@ export const dukanCatalog = {
 
   reload() {
     try {
-      if (fs.existsSync(CATALOG_FILE)) {
-        catalog = JSON.parse(fs.readFileSync(CATALOG_FILE, 'utf8'));
-      }
-    } catch (e) {}
+      // Missing file keeps the current catalog; corrupt files recover from
+      // .bak. If both are unusable, keep the last-good in-memory catalog and
+      // log loudly — never fall back to serving the defaults over real data.
+      // (The initial load above fails closed instead.)
+      catalog = readJsonWithBackup(CATALOG_FILE, () => catalog, (v) => Array.isArray(v));
+    } catch (err) {
+      console.error('[dukanCatalog] reload failed; keeping current catalog:', err.message);
+    }
     return catalog;
+  },
+
+  // Re-writes the in-memory catalog to disk (see store.flush). Every mutation
+  // already saves synchronously; this is the explicit shutdown flush point.
+  flush() {
+    saveCatalog();
   },
 
   syncFromStore(products, ownerId = null) {

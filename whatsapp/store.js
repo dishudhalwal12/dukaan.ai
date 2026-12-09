@@ -1,42 +1,40 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { atomicWriteJson, readJsonWithBackup } from './atomicJson.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DATA_DIR = path.resolve(__dirname, 'store');
-const CHATS_FILE = path.join(DATA_DIR, 'chats.json');
-const MESSAGES_FILE = path.join(DATA_DIR, 'messages.json');
+// Overridable (like DUKAN_ORDERS_FILE / DUKAN_CATALOG_FILE) so tests can pin
+// these stores to a throwaway directory instead of the live store. Read once
+// at import time, so the override must be set before this module loads.
+const CHATS_FILE = process.env.DUKAN_CHATS_FILE
+  ? path.resolve(process.env.DUKAN_CHATS_FILE)
+  : path.join(DATA_DIR, 'chats.json');
+const MESSAGES_FILE = process.env.DUKAN_MESSAGES_FILE
+  ? path.resolve(process.env.DUKAN_MESSAGES_FILE)
+  : path.join(DATA_DIR, 'messages.json');
 
 // Ensure store directory exists
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-// In-memory caches
-let chats = [];
-let messages = {}; // jid -> array of message objects
-
-// Load from disk if exists
-try {
-  if (fs.existsSync(CHATS_FILE)) {
-    chats = JSON.parse(fs.readFileSync(CHATS_FILE, 'utf-8'));
-  }
-} catch (e) {
-  chats = [];
-}
-
-try {
-  if (fs.existsSync(MESSAGES_FILE)) {
-    messages = JSON.parse(fs.readFileSync(MESSAGES_FILE, 'utf-8'));
-  }
-} catch (e) {
-  messages = {};
-}
+// In-memory caches. Load fail-closed: a missing file is a fresh install, but
+// a corrupt file recovers from the .bak copy written by atomicWriteJson —
+// and if that is unusable too, readJsonWithBackup throws at import rather
+// than silently starting from an empty chat/message history.
+let chats = readJsonWithBackup(CHATS_FILE, () => [], (v) => Array.isArray(v));
+let messages = readJsonWithBackup(
+  MESSAGES_FILE,
+  () => ({}),
+  (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+); // jid -> array of message objects
 
 function saveChats() {
   try {
-    fs.writeFileSync(CHATS_FILE, JSON.stringify(chats, null, 2));
+    atomicWriteJson(CHATS_FILE, chats);
   } catch (err) {
     console.error('Failed to save chats to disk:', err.message);
   }
@@ -44,7 +42,7 @@ function saveChats() {
 
 function saveMessages() {
   try {
-    fs.writeFileSync(MESSAGES_FILE, JSON.stringify(messages, null, 2));
+    atomicWriteJson(MESSAGES_FILE, messages);
   } catch (err) {
     console.error('Failed to save messages to disk:', err.message);
   }
@@ -119,6 +117,14 @@ export const store = {
       chat.unread = 0;
       saveChats();
     }
+  },
+
+  // Re-writes the in-memory state to disk. Every mutation already saves
+  // synchronously, so this is a belt-and-braces no-op for async buffering —
+  // it exists so graceful shutdown has an explicit flush point.
+  flush() {
+    saveChats();
+    saveMessages();
   },
 
   clear() {
