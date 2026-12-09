@@ -115,6 +115,10 @@ export function useAuthLifecycle({
   setInteractionDone,
 }: UseAuthLifecycleParams): void {
   const authChecked = useRef(false);
+  // The user id this session's login sync already ran for. Auth delivery is
+  // deduped at the source, but a genuine second SIGNED_IN for the same
+  // account must still not re-run syncOnLogin and overwrite local work.
+  const syncedForUserRef = useRef<string | null>(null);
 
   // Native notification channels, OAuth resume recovery, deep links, and notification taps
   useEffect(() => {
@@ -258,7 +262,16 @@ export function useAuthLifecycle({
 
       setCurrentUser(user);
       currentUserRef.current = user;
-      if (!user) markLanguageResolved();
+      if (!user) {
+        markLanguageResolved();
+        syncedForUserRef.current = null;
+        // A confirmed sign-out (explicit SIGNED_OUT, or the initial
+        // server check rejecting the cached session with 401) clears the
+        // cached identity upstream; show sign-in instead of leaving a
+        // phantom signed-in shell. Unconfirmed "no session yet" answers
+        // returned above and never reach this.
+        if (confirmed) setShowAuthModal(true);
+      }
 
       const droppedForeignData = enforceDataOwnership(user?.id ?? 'guest');
       if (user) {
@@ -289,7 +302,15 @@ export function useAuthLifecycle({
       void syncUserIdentityOnceForAppLoad();
       void syncPushTokenToCloud(user.id);
 
+      // Per-user, per-session sync guard: mark before the await so a
+      // duplicate delivery racing this one cannot start a second sync.
+      if (syncedForUserRef.current === user.id) return;
+      syncedForUserRef.current = user.id;
+
       const cloudData = await syncOnLogin(ordersRef.current, productsRef.current, user);
+      // The account changed (or signed out) while the restore was in
+      // flight: never apply one user's cloud snapshot to another's shell.
+      if (currentUserRef.current?.id !== user.id) return;
       applyRemoteLanguage(cloudData.language ?? cloudData.profile?.preferredLanguage ?? null);
       void syncMerchantPreferencesOnceForAppLoad();
 

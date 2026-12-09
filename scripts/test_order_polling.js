@@ -104,6 +104,85 @@ console.log('\nTest 7: electPopupCandidates — one election per order');
 }
 console.log('✓ Test 7 Passed');
 
+// ── Test 8: the whole lifecycle is monotonic, not just COMPLETED ─────────────
+console.log('\nTest 8: mergePolledOrders never regresses PREPARING/READY to an earlier status');
+{
+  const prep = mergePolledOrders(
+    [order({ id: 'A', status: 'PREPARING' })],
+    [order({ id: 'A', status: 'NEW' })],
+  );
+  assert.strictEqual(prep.orders[0].status, 'PREPARING', 'a stale NEW poll cannot undo an accept');
+  assert.deepStrictEqual(prep.transitions, [], 'a held regression reports no transition (no phantom stock move)');
+
+  const ready = mergePolledOrders(
+    [order({ id: 'A', status: 'READY_FOR_PICKUP' })],
+    [order({ id: 'A', status: 'PREPARING' })],
+  );
+  assert.strictEqual(ready.orders[0].status, 'READY_FOR_PICKUP', 'READY cannot fall back to PREPARING');
+
+  const engine = mergePolledOrders(
+    [order({ id: 'A', status: 'ACCEPTED' })],
+    [order({ id: 'A', status: 'PENDING' })],
+  );
+  assert.strictEqual(engine.orders[0].status, 'ACCEPTED', 'the engine vocabulary is monotonic too');
+}
+console.log('✓ Test 8 Passed');
+
+// ── Test 9: backend REJECTED/CANCELLED may land from any live status ──────────
+console.log('\nTest 9: mergePolledOrders accepts REJECTED/CANCELLED from the backend');
+{
+  const cancelled = mergePolledOrders(
+    [order({ id: 'A', status: 'PREPARING' })],
+    [order({ id: 'A', status: 'CANCELLED' })],
+  );
+  assert.strictEqual(cancelled.orders[0].status, 'CANCELLED', 'customer-cancelled accepted order lands as CANCELLED');
+  assert.deepStrictEqual(
+    cancelled.transitions.map((t) => [t.orderId, t.prevStatus, t.nextStatus]),
+    [['A', 'PREPARING', 'CANCELLED']],
+    'the cancellation is reported so the caller can restore stock',
+  );
+
+  const rejected = mergePolledOrders(
+    [order({ id: 'A', status: 'NEW' })],
+    [order({ id: 'A', status: 'REJECTED' })],
+  );
+  assert.strictEqual(rejected.orders[0].status, 'REJECTED', 'a backend rejection lands from NEW');
+}
+console.log('✓ Test 9 Passed');
+
+// ── Test 10: forward moves and dead finals stick against later stale polls ────
+console.log('\nTest 10: mergePolledOrders — a landed final state cannot be undone by a stale poll');
+{
+  const cancelled = mergePolledOrders(
+    [order({ id: 'A', status: 'CANCELLED' })],
+    [order({ id: 'A', status: 'PREPARING' })],
+  );
+  assert.strictEqual(cancelled.orders[0].status, 'CANCELLED', 'a cancelled order does not resurrect');
+
+  const rejected = mergePolledOrders(
+    [order({ id: 'A', status: 'REJECTED' })],
+    [order({ id: 'A', status: 'NEW' })],
+  );
+  assert.strictEqual(rejected.orders[0].status, 'REJECTED', 'a rejected order does not resurrect');
+}
+console.log('✓ Test 10 Passed');
+
+// ── Test 11: transitions are reported for genuine moves only ──────────────────
+console.log('\nTest 11: mergePolledOrders reports transitions only when the status actually moves');
+{
+  const result = mergePolledOrders(
+    [order({ id: 'A', status: 'NEW' }), order({ id: 'B', status: 'PREPARING' })],
+    [order({ id: 'A', status: 'PREPARING' }), order({ id: 'B', status: 'PREPARING', total: 99 })],
+  );
+  assert.deepStrictEqual(
+    result.transitions.map((t) => [t.orderId, t.prevStatus, t.nextStatus]),
+    [['A', 'NEW', 'PREPARING']],
+    'a total-only change is not a status transition',
+  );
+  assert.strictEqual(result.transitions[0].order.status, 'PREPARING', 'transition carries the merged order');
+}
+console.log('✓ Test 11 Passed');
+
 console.log('\n========================================');
 console.log('🎉 ALL ORDER-POLLING TESTS PASSED 🎉');
 console.log('========================================');

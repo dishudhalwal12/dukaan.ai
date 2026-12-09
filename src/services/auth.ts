@@ -354,10 +354,15 @@ export const listenToAuthState = (
     // against it so it can report a real change without re-running the caller's
     // sign-in sync on every app switch.
     let lastUserId: string | null = null;
+    let hasDelivered = false;
+    let lastConfirmed = true;
+    let disposed = false;
 
     /** Caches the identity, reports it, and remembers it. */
     const deliver = (user: User | null, confirmed = true) => {
       lastUserId = user?.id ?? null;
+      lastConfirmed = confirmed;
+      hasDelivered = true;
       if (user) {
         localStorage.setItem('dukan-auth-user', JSON.stringify({
           id: user.id,
@@ -378,20 +383,82 @@ export const listenToAuthState = (
       callback(user, { confirmed });
     };
 
-    // 1. Initial session check
-    supabase.auth.getSession().then(({ data: { session } }) => {
+    /**
+     * Delivery dedupe. The callback's owner re-runs the whole login sync per
+     * delivery, so a TOKEN_REFRESHED (or USER_UPDATED) for the user already
+     * delivered, and the INITIAL_SESSION/getSession pair answering the same
+     * initial question twice, must not re-deliver. Delivery happens on the
+     * first answer, on an identity change, on SIGNED_IN/SIGNED_OUT, and when
+     * a previously unconfirmed "no session" becomes a confirmed sign-out.
+     */
+    const maybeDeliver = (user: User | null, confirmed: boolean, event?: string) => {
+      if (disposed) return;
+      if (!hasDelivered) {
+        deliver(user, confirmed);
+        return;
+      }
+      if ((user?.id ?? null) !== lastUserId) {
+        deliver(user, confirmed);
+        return;
+      }
+      if (!user) {
+        if (confirmed && !lastConfirmed) deliver(null, true);
+        return;
+      }
+      if (event === 'SIGNED_IN') deliver(user, confirmed);
+    };
+
+    // 1. Initial session check. A stored session is only a cached claim, so
+    //    when no OAuth exchange owns it right now, ask the server once
+    //    (`getUser`): an explicit 401 means the claim is dead — deliver a
+    //    confirmed sign-out (which clears the cached identity) instead of
+    //    painting a phantom signed-in/synced shell. Any other outcome
+    //    (server confirms, or the network simply cannot answer) keeps the
+    //    cached-session behaviour exactly as before.
+    supabase.auth.getSession().then(async ({ data: { session } }) => {
+      if (disposed) return;
       if (session?.user) {
-        deliver(session.user);
+        const exchangeOwnsSession =
+          isOAuthPending() ||
+          isOAuthExchangeInFlight() ||
+          urlCarriesOAuthCallback(window.location.href);
+        if (!exchangeOwnsSession) {
+          try {
+            // Bounded check: a hung network must not delay (or lose) the
+            // cached-session delivery — on timeout, fall through to it.
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const timeout = new Promise<'timeout'>((resolve) => {
+              timer = setTimeout(() => resolve('timeout'), 3000);
+            });
+            const check = await Promise.race([supabase.auth.getUser(), timeout]);
+            if (timer) clearTimeout(timer);
+            if (disposed) return;
+            if (check !== 'timeout') {
+              const { data: { user }, error } = check;
+              if (error && (error as { status?: number }).status === 401) {
+                maybeDeliver(null, true, 'GET_USER_401');
+                return;
+              }
+              if (user) {
+                maybeDeliver(user, true, 'INITIAL_SESSION');
+                return;
+              }
+            }
+          } catch {
+            // Offline/unreachable: fall through to the cached session.
+          }
+        }
+        maybeDeliver(session.user, true, 'INITIAL_SESSION');
       } else {
         // If no active session and not in the middle of OAuth redirect, notify
         // null — unconfirmed, because this answer only says "not yet here".
         const isOAuth = window.location.search.includes('code=') || window.location.hash.includes('access_token=');
         if (!isOAuth) {
-          deliver(null, false);
+          maybeDeliver(null, false, 'INITIAL_SESSION');
         }
       }
     }).catch(() => {
-      deliver(null, false);
+      maybeDeliver(null, false, 'INITIAL_SESSION');
     });
 
     // 2. Realtime auth state listener
@@ -399,9 +466,9 @@ export const listenToAuthState = (
       console.log('Supabase Auth Event:', event, session?.user?.email);
 
       if (session?.user) {
-        deliver(session.user);
+        maybeDeliver(session.user, true, event);
       } else if (event === 'SIGNED_OUT') {
-        deliver(null);
+        maybeDeliver(null, true, event);
       }
     });
 
@@ -412,6 +479,7 @@ export const listenToAuthState = (
     const onForeground = () => {
       if (document.visibilityState !== 'visible') return;
       supabase.auth.getSession().then(({ data: { session } }) => {
+        if (disposed) return;
         const user = session?.user ?? null;
         // Returning from Google is not a sign-out. While a redirect is pending
         // or its callback is still in the URL, the exchange owns the session and
@@ -435,6 +503,7 @@ export const listenToAuthState = (
     window.addEventListener('focus', onForeground);
 
     return () => {
+      disposed = true;
       document.removeEventListener('visibilitychange', onForeground);
       window.removeEventListener('focus', onForeground);
       subscription.unsubscribe();

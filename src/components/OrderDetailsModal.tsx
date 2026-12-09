@@ -6,6 +6,7 @@ import { isTauri, openExternalUrl } from '../utils/nativeBridge.ts';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
 import { useSwipeToAccept } from '../hooks/useSwipeToAccept.ts';
 import { useAndroidBackClose } from '../utils/mobileViewport.ts';
+import { isNewOrder } from '../utils/orderStatus.ts';
 import UpiQrCodeModal from './UpiQrCodeModal.tsx';
 
 interface OrderDetailsModalProps {
@@ -29,6 +30,14 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
   useEffect(() => {
     onUpdateStatusRef.current = onUpdateStatus;
   }, [onUpdateStatus]);
+
+  // The live order as last rendered. The auto-reject timer re-checks this
+  // at fire time: the order may have been accepted (here or remotely)
+  // after the interval was armed, and a stale NEW must never reject it.
+  const orderRef = useRef(order);
+  useEffect(() => {
+    orderRef.current = order;
+  }, [order]);
 
   const { sliderRef, handleRef, handleSwipeStart } = useSwipeToAccept({
     enabled: Boolean(isOpen && order.status === OrderStatus.NEW),
@@ -61,7 +70,9 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
         setTimeLeft(prev => {
           if (prev <= 1) {
             clearInterval(timerIntervalRef.current!);
-            onUpdateStatusRef.current(order.id, OrderStatus.REJECTED);
+            if (isNewOrder(orderRef.current?.status)) {
+              onUpdateStatusRef.current(orderRef.current.id, OrderStatus.REJECTED);
+            }
             return 0;
           }
           return prev - 1;

@@ -142,7 +142,9 @@ const MainSettings: React.FC<{
   currentUser?: User | null;
   onOpenAuth?: () => void;
   onStartWalkthrough?: () => void;
-}> = ({ onNavigate, onModalStateChange, onLogout, currentUser, onOpenAuth, onStartWalkthrough }) => {
+  /** True while the gateway is rejecting this session (401): never claim "Synced". */
+  syncAuthError?: boolean;
+}> = ({ onNavigate, onModalStateChange, onLogout, currentUser, onOpenAuth, onStartWalkthrough, syncAuthError = false }) => {
   const [isContactModalOpen, setIsContactModalOpen] = useState(false);
   const { t } = useLanguage();
 
@@ -198,6 +200,18 @@ const MainSettings: React.FC<{
           
           <div className="p-4 pt-0 space-y-3">
             {currentUser ? (
+              syncAuthError ? (
+                <div className="p-3.5 bg-red-950/20 border border-red-800/40 rounded-xl">
+                  <div className="flex items-center justify-between mb-1">
+                    <div className="flex items-center space-x-2">
+                      <span className="w-2.5 h-2.5 rounded-full bg-red-400"></span>
+                      <p className="text-xs text-red-400 font-semibold">Session expired</p>
+                    </div>
+                    <span className="text-[10px] bg-red-900/60 text-red-300 px-2 py-0.5 rounded-full font-medium">Sign in again</span>
+                  </div>
+                  <p className="text-xs text-neutral-400 truncate">{currentUser.email || 'Google User'} — sync is paused until you sign in again below.</p>
+                </div>
+              ) : (
               <div className="p-3.5 bg-emerald-950/20 border border-emerald-800/40 rounded-xl">
                 <div className="flex items-center justify-between mb-1">
                   <div className="flex items-center space-x-2">
@@ -208,6 +222,7 @@ const MainSettings: React.FC<{
                 </div>
                 <p className="text-xs text-neutral-400 truncate">{currentUser.email || 'Google User'}</p>
               </div>
+              )
             ) : (
               <div className="p-4 bg-amber-950/20 border border-amber-800/40 rounded-xl">
                 <div className="flex items-center space-x-2 mb-1">
@@ -251,6 +266,7 @@ interface SettingsScreenProps {
   onOpenAuth?: () => void;
   onStartWalkthrough?: () => void;
   initialSubScreen?: string | null;
+  syncAuthError?: boolean;
 }
 
 const SettingsScreen: React.FC<SettingsScreenProps> = ({ 
@@ -260,6 +276,7 @@ const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onOpenAuth,
   onStartWalkthrough,
   initialSubScreen = null,
+  syncAuthError = false,
 }) => {
   const [activeSubScreen, setActiveSubScreen] = useState<string | null>(initialSubScreen);
   const [profileKey, setProfileKey] = useState(0);
@@ -302,6 +319,7 @@ const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 onModalStateChange={onModalStateChange}
                 onLogout={onLogout}
                 currentUser={currentUser}
+                syncAuthError={syncAuthError}
                 onOpenAuth={onOpenAuth}
                 onStartWalkthrough={onStartWalkthrough}
               />

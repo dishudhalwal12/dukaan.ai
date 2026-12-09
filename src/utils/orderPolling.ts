@@ -12,12 +12,29 @@
  *   * an order is elected once, and the caller records it, so a later poll that
  *     keeps returning the same order cannot pop it again.
  *
+ * It also owns the lifecycle rule for merges: status moves only forward
+ * (NEW -> PREPARING -> READY -> COMPLETED), except that a backend
+ * REJECTED/CANCELLED may land from any live status. Every status change the
+ * merge makes is reported in `transitions` so the caller can run the stock
+ * rule for remote arrivals too (see `stockTransitions.ts`) — a poll-side
+ * customer cancellation of an accepted order must restore stock, and a
+ * remote accept must deduct it, exactly once.
+ *
  * Pure functions: no state, no clock, no network.
  */
 
 import type { Order } from '../types.ts';
+import { resolveMonotonicOrderStatus } from './stockTransitions.ts';
 
-const COMPLETED = 'COMPLETED';
+export interface PollTransition {
+  orderId: string;
+  /** Status before the merge, verbatim. */
+  prevStatus: string;
+  /** Status after the merge (monotonic-resolved), verbatim. */
+  nextStatus: string;
+  /** The merged order, for its items/total. */
+  order: Order;
+}
 
 export interface PollMerge {
   /** The next list: newly discovered orders first, then the stored ones in order. */
@@ -26,14 +43,18 @@ export interface PollMerge {
   appeared: Order[];
   /** True when anything moved, so the caller can skip a pointless re-render. */
   changed: boolean;
+  /** Status changes applied to already-known orders, in stored-list order. */
+  transitions: PollTransition[];
 }
 
 /**
  * Fold a poll response into the stored list.
  *
  * A stored row is updated from its fresh twin, except that a fresh zero total or
- * an empty item list never blanks a value the client already knows, and a
- * `COMPLETED` order never regresses to an earlier status.
+ * an empty item list never blanks a value the client already knows, and the
+ * status never regresses along the lifecycle (a fresh
+ * REJECTED/CANCELLED from the backend may still land — see
+ * `resolveMonotonicOrderStatus`).
  */
 export const mergePolledOrders = (prev: Order[], fresh: Order[]): PollMerge => {
   const safePrev = Array.isArray(prev) ? prev : [];
@@ -41,6 +62,7 @@ export const mergePolledOrders = (prev: Order[], fresh: Order[]): PollMerge => {
 
   const prevById = new Map(safePrev.map((o) => [o.id, o]));
   const updates = new Map<string, Order>();
+  const transitions: PollTransition[] = [];
   const appeared: Order[] = [];
 
   for (const next of safeFresh) {
@@ -50,13 +72,21 @@ export const mergePolledOrders = (prev: Order[], fresh: Order[]): PollMerge => {
       continue;
     }
 
-    const status =
-      existing.status === COMPLETED && next.status !== COMPLETED ? existing.status : next.status;
+    const status = resolveMonotonicOrderStatus(existing.status, next.status);
     const total = next.total > 0 ? next.total : existing.total;
     const items = next.items && next.items.length > 0 ? next.items : existing.items;
 
     if (status !== existing.status || total !== existing.total || items !== existing.items) {
-      updates.set(next.id, { ...existing, ...next, status, total, items });
+      const merged: Order = { ...existing, ...next, status: status as Order['status'], total, items };
+      updates.set(next.id, merged);
+      if (status !== existing.status) {
+        transitions.push({
+          orderId: next.id,
+          prevStatus: String(existing.status),
+          nextStatus: String(status),
+          order: merged,
+        });
+      }
     }
   }
 
@@ -66,6 +96,7 @@ export const mergePolledOrders = (prev: Order[], fresh: Order[]): PollMerge => {
     orders: [...appeared, ...mergedPrev],
     appeared,
     changed: appeared.length > 0 || updates.size > 0,
+    transitions,
   };
 };
 

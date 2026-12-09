@@ -24,6 +24,8 @@ export interface Product {
   stock: number;
   stockUnit: string;
   imageUrl: string;
+  /** Cloud `updated_at` when this row came from Supabase; absent for local-only rows. */
+  updatedAt?: string;
 }
 
 export interface Insight {
@@ -73,6 +75,8 @@ export interface Order {
   customerUserId?: string;
   /** Where the order came from. Older rows are WhatsApp orders. */
   channel?: 'whatsapp' | 'mcp' | 'pos';
+  /** Cloud `updated_at` when this row came from Supabase; absent for local-only rows. */
+  updatedAt?: string;
 }
 
 /**

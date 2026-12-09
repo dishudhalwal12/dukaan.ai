@@ -3,6 +3,8 @@ import { Order, Product } from '../types.ts';
 import { staleExternalIds } from '../utils/catalogSync.js';
 import {
   isMissingOptionalColumnError,
+  mergeCloudAndLocalOrders,
+  mergeCloudAndLocalProducts,
   orderRowFromOrder,
   ownerColumnsFromAuthUser,
   stripOptionalOrderColumns,
@@ -338,15 +340,33 @@ export const fetchBusinessProfileFromCloud = async (storeName?: string): Promise
   return profile;
 };
 
-/** Syncs the product catalog to Supabase and removes deleted products. */
-export const syncProductsToCloud = async (products: Product[], explicitUserId?: string): Promise<void> => {
+/**
+ * Catalog syncs are serialized on this chain and tagged with a generation.
+ *
+ * The product effect fires a sync on every catalog change, and the stale
+ * phase compares the cloud rows against the snapshot that sync started
+ * with. Run concurrently, an older sync could delete a product a newer sync
+ * had just upserted (it is "stale" only against the older snapshot). The
+ * chain makes runs execute one at a time in call order, each computing its
+ * stale ids against the snapshot captured when it was *called*; the
+ * generation check additionally makes every superseded run skip its delete
+ * phase entirely, leaving it to the latest run.
+ */
+let catalogSyncChain: Promise<void> = Promise.resolve();
+let catalogSyncGeneration = 0;
+
+const runSyncProductsToCloud = async (
+  snapshot: Product[],
+  explicitUserId: string | undefined,
+  generation: number,
+): Promise<void> => {
   try {
-    if (!products?.length) return;
+    if (!snapshot.length) return;
     const userId = await requireCloudUserId(explicitUserId);
     if (!userId) return;
 
     const now = new Date().toISOString();
-    const rows = products.map((product) => ({
+    const rows = snapshot.map((product) => ({
       external_id: product.id,
       user_id: userId,
       name: product.name,
@@ -363,19 +383,34 @@ export const syncProductsToCloud = async (products: Product[], explicitUserId?: 
       return;
     }
 
+    // A newer sync was queued while this one ran: its own stale phase,
+    // computed against its newer snapshot, owns the deletes now.
+    if (generation !== catalogSyncGeneration) return;
+
     const { data: existingRows, error: readError } = await supabase
       .from('products')
       .select('external_id')
       .eq('user_id', userId);
     if (readError) return;
 
-    const stale = staleExternalIds(existingRows, products);
+    const stale = staleExternalIds(existingRows, snapshot);
     if (stale.length > 0) {
       await supabase.from('products').delete().eq('user_id', userId).in('external_id', stale);
     }
   } catch (error) {
     console.warn('Failed to sync products to Supabase database.', error);
   }
+};
+
+/** Syncs the product catalog to Supabase and removes deleted products. */
+export const syncProductsToCloud = async (products: Product[], explicitUserId?: string): Promise<void> => {
+  if (!products?.length) return;
+  const snapshot = [...products];
+  const generation = ++catalogSyncGeneration;
+  const run = catalogSyncChain.then(() => runSyncProductsToCloud(snapshot, explicitUserId, generation));
+  // Keep the chain alive for the next caller even if this run fails.
+  catalogSyncChain = run.catch(() => {});
+  return run;
 };
 
 /** Deletes a single product from Supabase. */
@@ -406,6 +441,7 @@ export const fetchProductsFromCloud = async (): Promise<Product[] | null> => {
       stock: item.stock,
       stockUnit: item.stock_unit,
       imageUrl: item.image_url,
+      updatedAt: item.updated_at,
     }));
   } catch (error) {
     console.warn('Failed to fetch products from Supabase database.', error);
@@ -435,44 +471,111 @@ export const syncOrdersToCloud = async (orders: Order[], explicitUserId?: string
   }
 };
 
-/** Fetches orders from Supabase for the active user. */
+const orderFromCloudRow = (item: any): Order => ({
+  id: item.external_id,
+  customer: item.customer,
+  items: item.items,
+  total: Number(item.total),
+  paymentMethod: item.payment_method,
+  status: item.status,
+  timestamp: item.created_at,
+  userId: item.user_id,
+  customerUserId: item.customer_user_id,
+  channel: item.channel || 'whatsapp',
+  updatedAt: item.updated_at,
+});
+
+/** Fetches orders from Supabase for the active user (newest `limit` rows). */
 export const fetchOrdersFromCloud = async (limit = 200): Promise<Order[] | null> => {
   try {
     const userId = await requireCloudUserId();
     if (!userId) return null;
 
+    const capped = Math.max(1, Math.min(Number(limit) || 200, 500));
     const { data, error } = await supabase
       .from('orders')
       .select('*')
       .eq('user_id', userId)
       .order('created_at', { ascending: false })
-      .limit(Math.max(1, Math.min(Number(limit) || 200, 500)));
+      .range(0, capped - 1);
 
     if (error || !data?.length) return null;
 
-    return data.map((item: any) => ({
-      id: item.external_id,
-      customer: item.customer,
-      items: item.items,
-      total: Number(item.total),
-      paymentMethod: item.payment_method,
-      status: item.status,
-      timestamp: item.created_at,
-      userId: item.user_id,
-      customerUserId: item.customer_user_id,
-      channel: item.channel || 'whatsapp',
-    }));
+    return data.map(orderFromCloudRow);
   } catch (error) {
     console.warn('Failed to fetch orders from Supabase database.', error);
     return null;
   }
 };
 
-/** Compare-and-set update for MCP/cloud order status scoped to owner. */
+/**
+ * Pages through the active user's whole order history, newest first.
+ *
+ * The login restore used the default-limited fetch, so a shop with more
+ * than 200 orders lost everything older on this device. Pages of 200 are
+ * fetched until a short page arrives, bounded at 20 pages (4,000 orders)
+ * so a pathological table cannot loop forever; duplicates a shifting
+ * window might produce are dropped by id. A failed later page returns what
+ * was gathered — callers union-merge, so a partial page can never shrink
+ * the local list.
+ */
+export const fetchAllOrdersFromCloud = async (pageSize = 200): Promise<Order[] | null> => {
+  try {
+    const userId = await requireCloudUserId();
+    if (!userId) return null;
+
+    const size = Math.max(1, Math.min(Number(pageSize) || 200, 500));
+    const maxPages = 20;
+    const rows: Order[] = [];
+    const seen = new Set<string>();
+
+    for (let page = 0; page < maxPages; page += 1) {
+      const from = page * size;
+      const { data, error } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false })
+        // Stable tie-break so equal timestamps cannot skip rows at a page edge.
+        .order('external_id', { ascending: false })
+        .range(from, from + size - 1);
+
+      if (error) {
+        if (page === 0) return null;
+        console.warn('Supabase DB Error (fetchAllOrdersFromCloud page):', error.message);
+        break;
+      }
+      if (!data?.length) break;
+
+      for (const item of data) {
+        const order = orderFromCloudRow(item);
+        if (order.id && !seen.has(order.id)) {
+          seen.add(order.id);
+          rows.push(order);
+        }
+      }
+      if (data.length < size) break;
+    }
+
+    return rows.length ? rows : null;
+  } catch (error) {
+    console.warn('Failed to fetch orders from Supabase database.', error);
+    return null;
+  }
+};
+
+/**
+ * Compare-and-set update for MCP/cloud order status scoped to owner.
+ *
+ * `options.signal` lets the caller abort a hung update (the POS passes a
+ * timeout signal so a status tap can never deadlock its per-order lock);
+ * postgrest-js forwards it to the underlying fetch.
+ */
 export const updateOrderStatusInCloud = async (
   externalId: string,
   status: string,
-  expectedStatus?: string
+  expectedStatus?: string,
+  options?: { signal?: AbortSignal }
 ): Promise<boolean> => {
   try {
     if (!externalId || !status) return false;
@@ -485,6 +588,7 @@ export const updateOrderStatusInCloud = async (
       .eq('user_id', userId)
       .eq('external_id', externalId);
     if (expectedStatus) query = query.eq('status', expectedStatus);
+    if (options?.signal) query = query.abortSignal(options.signal);
     const { data, error } = await query.select('external_id').maybeSingle();
 
     if (error) {
@@ -615,16 +719,46 @@ export const syncOnLogin = async (
       await Promise.all([
         fetchBusinessProfileStateFromCloud(),
         fetchProductsFromCloud(),
-        fetchOrdersFromCloud(),
+        fetchAllOrdersFromCloud(),
         fetchMerchantPreferencesFromCloud(userId),
       ]);
     const language = cloudPreferences?.preferred_language ?? cloudProfile?.preferredLanguage ?? null;
 
-    if (cloudProfile || cloudProducts?.length || cloudOrders?.length) {
-      return { profile: cloudProfile, products: cloudProducts, orders: cloudOrders, language, profileFetchFailed };
-    }
-    if (profileFetchFailed) {
-      return { profile: null, products: cloudProducts, orders: cloudOrders, language, profileFetchFailed: true };
+    // Local rows belonging to a *different* account never migrate into this
+    // one; ownerless (guest) and own rows do. Products carry no owner field,
+    // so their cross-account guard remains the ownership reboot upstream.
+    const localOrders = (Array.isArray(currentOrders) ? currentOrders : []).filter(
+      (order) => order && (!order.userId || order.userId === userId)
+    );
+    const localProducts = Array.isArray(currentProducts) ? currentProducts : [];
+
+    // Union-merge instead of replacing: a non-empty cloud snapshot must
+    // never drop guest/local-only rows or shrink the list to one page.
+    const mergedOrders = mergeCloudAndLocalOrders(localOrders, cloudOrders);
+    const mergedProducts = mergeCloudAndLocalProducts(localProducts, cloudProducts);
+
+    if (cloudProfile || cloudProducts?.length || cloudOrders?.length || profileFetchFailed) {
+      if (!profileFetchFailed) {
+        // Migrate local-only rows up now (the persist effects would also
+        // carry them, but only for rows the caller actually applies).
+        const cloudOrderIds = new Set((cloudOrders ?? []).map((order) => order.id));
+        const localOnlyOrders = localOrders.filter((order) => order.id && !cloudOrderIds.has(order.id));
+        if (localOnlyOrders.length) await syncOrdersToCloud(localOnlyOrders, userId);
+
+        const cloudProductIds = new Set((cloudProducts ?? []).map((product) => product.id));
+        if (localProducts.some((product) => product.id && !cloudProductIds.has(product.id))) {
+          // Full merged snapshot: syncProductsToCloud's stale-delete phase
+          // must never see a partial list or it would delete cloud rows.
+          await syncProductsToCloud(mergedProducts, userId);
+        }
+      }
+      return {
+        profile: cloudProfile,
+        products: mergedProducts.length ? mergedProducts : null,
+        orders: mergedOrders.length ? mergedOrders : null,
+        language,
+        profileFetchFailed,
+      };
     }
 
     const storeName = localStorage.getItem('dukan-store-name');
@@ -651,8 +785,8 @@ export const syncOnLogin = async (
       );
     }
 
-    if (currentProducts?.length) await syncProductsToCloud(currentProducts, userId);
-    if (currentOrders?.length) await syncOrdersToCloud(currentOrders, userId);
+    if (localProducts.length) await syncProductsToCloud(localProducts, userId);
+    if (localOrders.length) await syncOrdersToCloud(localOrders, userId);
 
     return { profile: null, products: null, orders: null, language };
   } catch (error) {

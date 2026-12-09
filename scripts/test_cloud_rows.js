@@ -5,6 +5,8 @@ import {
   orderRowFromOrder,
   isMissingOptionalColumnError,
   stripOptionalOrderColumns,
+  mergeCloudAndLocalOrders,
+  mergeCloudAndLocalProducts,
 } from '../src/utils/cloudRows.ts';
 
 console.log('--- RUNNING CLOUD ROW TESTS ---');
@@ -176,6 +178,94 @@ assert.deepStrictEqual(
   'every row is shaped alike',
 );
 console.log('✓ Test 4 Passed');
+
+// ── Test 5: login merge is a union — guest/local-only rows survive ────────────
+console.log('\nTest 5: mergeCloudAndLocalOrders unions by id and never shrinks the local list');
+{
+  const local = [
+    { id: 'guest-1', status: 'NEW', total: 50, timestamp: '2026-10-17T10:00:00Z', items: [{ name: 'Tea', quantity: 1 }] },
+    { id: 'shared', status: 'NEW', total: 30, timestamp: '2026-10-16T10:00:00Z', items: [{ name: 'Maggi', quantity: 1 }] },
+  ];
+  const cloud = [
+    { id: 'shared', status: 'NEW', total: 30, timestamp: '2026-10-16T10:00:00Z', items: [{ name: 'Maggi', quantity: 1 }] },
+    { id: 'cloud-1', status: 'COMPLETED', total: 99, timestamp: '2026-10-15T10:00:00Z', items: [] },
+  ];
+  const merged = mergeCloudAndLocalOrders(local, cloud);
+  assert.deepStrictEqual(
+    merged.map((o) => o.id),
+    ['guest-1', 'shared', 'cloud-1'],
+    'local-only guest order kept (newest first), shared order once, cloud-only kept',
+  );
+  assert.strictEqual(merged.length, 3, 'no row is dropped by a non-empty cloud snapshot');
+}
+console.log('✓ Test 5 Passed');
+
+// ── Test 6: per-id winner is the newer updated_at; missing stamp → cloud ──────
+console.log('\nTest 6: mergeCloudAndLocalOrders per-id updated_at rule');
+{
+  const base = { id: 'A', status: 'NEW', total: 30, timestamp: '2026-10-16T10:00:00Z', items: [{ name: 'Maggi', quantity: 1 }] };
+  const localNewer = mergeCloudAndLocalOrders(
+    [{ ...base, total: 45, updatedAt: '2026-10-17T00:00:00Z' }],
+    [{ ...base, total: 30, updatedAt: '2026-10-16T00:00:00Z' }],
+  );
+  assert.strictEqual(localNewer[0].total, 45, 'a newer local updated_at wins its id');
+
+  const cloudNewer = mergeCloudAndLocalOrders(
+    [{ ...base, total: 45, updatedAt: '2026-10-16T00:00:00Z' }],
+    [{ ...base, total: 30, updatedAt: '2026-10-17T00:00:00Z' }],
+  );
+  assert.strictEqual(cloudNewer[0].total, 30, 'a newer cloud updated_at wins its id');
+
+  const unstampedLocal = mergeCloudAndLocalOrders(
+    [{ ...base, total: 45 }],
+    [{ ...base, total: 30, updatedAt: '2026-10-16T00:00:00Z' }],
+  );
+  assert.strictEqual(unstampedLocal[0].total, 30, 'documented fallback: no local stamp → cloud wins the shared id');
+
+  const tie = mergeCloudAndLocalOrders(
+    [{ ...base, total: 45, updatedAt: '2026-10-16T00:00:00Z' }],
+    [{ ...base, total: 30, updatedAt: '2026-10-16T00:00:00Z' }],
+  );
+  assert.strictEqual(tie[0].total, 30, 'an updated_at tie goes to the cloud');
+}
+console.log('✓ Test 6 Passed');
+
+// ── Test 7: the merged status can never regress the lifecycle ─────────────────
+console.log('\nTest 7: mergeCloudAndLocalOrders keeps the monotonic status');
+{
+  const base = { id: 'A', total: 30, timestamp: '2026-10-16T10:00:00Z', items: [{ name: 'Maggi', quantity: 1 }] };
+  const held = mergeCloudAndLocalOrders(
+    [{ ...base, status: 'PREPARING', updatedAt: '2026-10-16T00:00:00Z' }],
+    [{ ...base, status: 'NEW', updatedAt: '2026-10-17T00:00:00Z' }],
+  );
+  assert.strictEqual(held[0].status, 'PREPARING', 'newer cloud NEW cannot undo a local accept');
+
+  const dead = mergeCloudAndLocalOrders(
+    [{ ...base, status: 'PREPARING', updatedAt: '2026-10-17T00:00:00Z' }],
+    [{ ...base, status: 'CANCELLED', updatedAt: '2026-10-16T00:00:00Z' }],
+  );
+  assert.strictEqual(dead[0].status, 'CANCELLED', 'a backend CANCELLED still lands over a local PREPARING');
+}
+console.log('✓ Test 7 Passed');
+
+// ── Test 8: products union-merge under the same rule ──────────────────────────
+console.log('\nTest 8: mergeCloudAndLocalProducts unions by id, newer updated_at wins');
+{
+  const local = [
+    { id: 'p1', name: 'Maggi', price: '₹15', stock: 8, stockUnit: 'pcs', imageUrl: '', updatedAt: '2026-10-17T00:00:00Z' },
+    { id: 'guest-p', name: 'Tea', price: '₹10', stock: 5, stockUnit: 'pcs', imageUrl: '' },
+  ];
+  const cloud = [
+    { id: 'p1', name: 'Maggi', price: '₹15', stock: 10, stockUnit: 'pcs', imageUrl: '', updatedAt: '2026-10-16T00:00:00Z' },
+    { id: 'cloud-p', name: 'Rice', price: '₹60', stock: 3, stockUnit: 'kg', imageUrl: '' },
+  ];
+  const merged = mergeCloudAndLocalProducts(local, cloud);
+  assert.deepStrictEqual(merged.map((p) => p.id), ['p1', 'cloud-p', 'guest-p'], 'cloud order kept, local-only appended');
+  assert.strictEqual(merged[0].stock, 8, 'the newer local product wins its id');
+  assert.deepStrictEqual(mergeCloudAndLocalProducts(null, null), [], 'null sides merge to empty');
+  assert.deepStrictEqual(mergeCloudAndLocalOrders(undefined, undefined), [], 'undefined sides merge to empty');
+}
+console.log('✓ Test 8 Passed');
 
 console.log('\n========================================');
 console.log('🎉 ALL CLOUD ROW TESTS PASSED 🎉');
