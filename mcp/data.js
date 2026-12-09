@@ -1,7 +1,8 @@
+import crypto from 'node:crypto';
 import { normaliseShop } from './geometry.js';
 import { toPublicProduct, formatRupees, normaliseUnit, parsePriceToPaise, isProhibitedProduct } from './catalog.js';
 import { formatAddress, mapsUrl } from './geo.js';
-import { customerStatusLabel } from './orderRules.js';
+import { customerStatusLabel, QUOTE_TTL_MS } from './orderRules.js';
 
 /**
  * Supabase data access for the MCP tools.
@@ -48,10 +49,13 @@ export function publicAddress(row) {
   };
 }
 
-export function addressSnapshot(row, profile) {
+export function addressSnapshot(row, profile, phone = undefined) {
   return {
     name: strip(profile?.full_name) || 'Customer',
-    phone: strip(profile?.phone),
+    // The caller passes its already-normalised phone (+91…) when it has one, so
+    // the snapshot the shop reads is the same number the confirmation showed,
+    // not a raw profile string with spaces a dialler may choke on.
+    phone: phone === undefined ? strip(profile?.phone) : String(phone ?? ''),
     address: formatAddress(row),
     lat: Number(row.lat),
     lng: Number(row.lng),
@@ -195,16 +199,20 @@ export async function findShopsNearby(db, { lat, lng, radiusKm = 10, query = nul
  * caller groups by shop.
  */
 export async function searchNearbyProducts(db, { lat, lng, radiusKm = 10, tokens = [], limit = 40 }) {
-  const { data, error } = await db.rpc('mcp_search_nearby_products', {
-    p_lat: Number(lat),
-    p_lng: Number(lng),
-    p_radius_km: Number(radiusKm),
-    p_tokens: (Array.isArray(tokens) ? tokens : []).map(String),
-    p_limit: Number(limit),
-  });
-  if (error) fail('catalog_unavailable', error.message);
+  const fetchRows = async (rowLimit) => {
+    const { data, error } = await db.rpc('mcp_search_nearby_products', {
+      p_lat: Number(lat),
+      p_lng: Number(lng),
+      p_radius_km: Number(radiusKm),
+      p_tokens: (Array.isArray(tokens) ? tokens : []).map(String),
+      p_limit: Number(rowLimit),
+    });
+    if (error) fail('catalog_unavailable', error.message);
+    return Array.isArray(data) ? data : [];
+  };
 
-  return (Array.isArray(data) ? data : [])
+  const parseRows = (rows) =>
+    rows
     .map((row) => {
       // The SQL only proves "stock > 0". `price` is free text typed by a
       // merchant, and a row quoting at ₹0 or "FREE" would reach the card and then
@@ -230,15 +238,51 @@ export async function searchNearbyProducts(db, { lat, lng, radiusKm = 10, tokens
       };
     })
     .filter(Boolean);
+
+  const requested = Math.max(1, Number(limit) || 40);
+  const firstRows = await fetchRows(requested);
+  const parsed = parseRows(firstRows);
+  if (parsed.length > 0) return parsed;
+
+  // The SQL LIMIT is applied before the JS price/prohibited filters above, so
+  // a full page of unpriceable rows can crowd valid shops just past the limit
+  // out of the answer entirely. One bounded refetch at the RPC's own cap (100)
+  // recovers them; it fires only when the first page was full AND every row
+  // was dropped, so the common path costs exactly one query.
+  if (firstRows.length < requested || requested >= 100) return parsed;
+  return parseRows(await fetchRows(100));
 }
 
+/**
+ * One shop's full catalog, paged past PostgREST's default 1,000-row cap.
+ * Without the loop, products past row 1000 are invisible to search and quote
+ * (and `get_shop`'s item_count silently caps).
+ */
 export async function loadShopCatalog(db, shopUserId) {
-  const { data, error } = await db
+  const PAGE = 1000;
+  const rows = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await db
+      .from('products')
+      .select('external_id,name,price,stock,stock_unit,attributes,image_url')
+      .eq('user_id', shopUserId)
+      .range(from, from + PAGE - 1);
+    if (error) fail('catalog_unavailable', error.message);
+    const page = Array.isArray(data) ? data : [];
+    rows.push(...page);
+    if (page.length < PAGE) break;
+  }
+  return rows.map(toPublicProduct).filter(Boolean);
+}
+
+/** Row count for `get_shop` without downloading the catalog to count it. */
+export async function countShopCatalog(db, shopUserId) {
+  const { count, error } = await db
     .from('products')
-    .select('external_id,name,price,stock,stock_unit,attributes,image_url')
+    .select('external_id', { count: 'exact', head: true })
     .eq('user_id', shopUserId);
   if (error) fail('catalog_unavailable', error.message);
-  return (Array.isArray(data) ? data : []).map(toPublicProduct).filter(Boolean);
+  return Number(count) || 0;
 }
 
 // ── customer profile and addresses ───────────────────────────────────────────
@@ -392,9 +436,17 @@ export async function saveAddressRow(db, userId, fields) {
     updated_at: new Date().toISOString(),
   };
 
+  // New rows carry a client-generated id and go through `upsert` onConflict
+  // 'id', so the resilient-fetch retry of this POST (mcp/net.js) replays the
+  // SAME row instead of inserting a duplicate address after a socket error
+  // that struck after the first insert had already committed. Updates were
+  // already idempotent (keyed update); inserts now are too.
   const query = isUpdate
     ? db.from('customer_addresses').update(payload).eq('id', fields.address_id).eq('user_id', userId)
-    : db.from('customer_addresses').insert({ ...payload, user_id: userId });
+    : db.from('customer_addresses').upsert(
+        { ...payload, id: fields.address_id || crypto.randomUUID(), user_id: userId },
+        { onConflict: 'id' }
+      );
   const { data, error } = await query.select('*').single();
   if (error) fail('address_save_failed', error.message);
   return publicAddress(data);
@@ -431,37 +483,73 @@ export async function deleteAddressRow(db, userId, addressId) {
 // ── quotes and orders ────────────────────────────────────────────────────────
 
 export async function createQuote(db, row) {
-  const { data, error } = await db
-    .from('order_quotes')
-    .insert({
-      user_id: row.userId,
-      shop_user_id: row.shopUserId,
-      address_snapshot: row.address,
-      items: row.items,
-      total: row.total,
-      payment_method: row.paymentMethod || 'COD',
-      notes: row.notes || null,
-      expires_at: row.expiresAt,
-      request_hash: row.requestHash || null,
-    })
-    .select('*')
-    .single();
-  if (error) {
-    // A concurrent identical request (or the transparent socket retry) may have
-    // committed first. The unique partial index tells us so; returning the
-    // winner's row is the whole point of the index.
-    if (String(error.code) === '23505' && row.requestHash) {
-      const existing = await findRecentQuote(db, row.userId, row.requestHash, new Date(Date.now() - 60_000).toISOString());
-      if (existing) return existing;
-    }
+  const insertQuote = () =>
+    db
+      .from('order_quotes')
+      .insert({
+        user_id: row.userId,
+        shop_user_id: row.shopUserId,
+        address_snapshot: row.address,
+        items: row.items,
+        total: row.total,
+        payment_method: row.paymentMethod || 'COD',
+        notes: row.notes || null,
+        expires_at: row.expiresAt,
+        request_hash: row.requestHash || null,
+      })
+      .select('*')
+      .single();
+
+  const { data, error } = await insertQuote();
+  if (!error) return data;
+  if (String(error.code) !== '23505' || !row.requestHash) {
     fail('quote_save_failed', error.message);
   }
-  return data;
+
+  // A concurrent identical request (or the transparent socket retry) may have
+  // committed first. The unique partial index tells us so; returning the
+  // winner's row is the whole point of the index. The reuse window is the
+  // quote's whole lifetime, not a minute: a customer who thinks for two
+  // minutes and re-quotes must get the same quote back.
+  const nowIso = new Date().toISOString();
+  const existing = await findRecentQuote(
+    db,
+    row.userId,
+    row.requestHash,
+    new Date(Date.now() - QUOTE_TTL_MS).toISOString()
+  );
+  if (existing) return existing;
+
+  // No unexpired quote matched, so the row holding the index slot is expired
+  // (the index predicate cannot mention now(), so an expired-but-unconsumed
+  // row still blocks the insert until something retires it). Expire it —
+  // consumed_at is what releases the slot — and retry the insert once. The
+  // expires_at predicate keeps this scoped to the dead row: a fresh quote
+  // that landed in the meantime is never consumed by mistake.
+  // `db` here is the service-role client (see repo.js createQuote), which
+  // bypasses RLS; order_quotes has no customer UPDATE policy, so this update
+  // could not run as the customer at all. The user/hash scope is kept anyway.
+  const { error: expireError } = await db
+    .from('order_quotes')
+    .update({ consumed_at: nowIso })
+    .eq('user_id', row.userId)
+    .eq('request_hash', row.requestHash)
+    .is('consumed_at', null)
+    .lte('expires_at', nowIso);
+  if (expireError) fail('quote_save_failed', expireError.message);
+
+  const retry = await insertQuote();
+  if (retry.error) fail('quote_save_failed', retry.error.message);
+  return retry.data;
 }
 
 /**
  * The quote this request already produced, if any: same hash, same customer,
  * unconsumed, unexpired, created inside the window. One index scan.
+ *
+ * The window is normally QUOTE_TTL_MS wide and this query also requires
+ * `expires_at` in the future, so an expired quote is never handed back as
+ * reusable even when a caller passes a wider `sinceIso`.
  */
 export async function findRecentQuote(db, userId, requestHash, sinceIso) {
   if (!requestHash) return null;
@@ -472,6 +560,7 @@ export async function findRecentQuote(db, userId, requestHash, sinceIso) {
     .eq('request_hash', requestHash)
     .is('consumed_at', null)
     .gte('created_at', sinceIso)
+    .gt('expires_at', new Date().toISOString())
     .order('created_at', { ascending: false })
     .limit(1)
     .maybeSingle();
@@ -523,7 +612,7 @@ export async function placeOrderRpc(db, { quoteId, userId, externalId }) {
   });
   if (error) {
     const message = String(error.message || '');
-    const code = ['quote_not_found', 'quote_not_owned', 'quote_already_used', 'quote_expired'].find((name) => message.includes(name));
+    const code = ['quote_not_found', 'quote_not_owned', 'quote_already_used', 'quote_expired', 'insufficient_stock', 'product_not_found', 'mcp_channel_service_only'].find((name) => message.includes(name));
     fail(code || 'order_failed', message);
   }
   return Array.isArray(data) ? data[0] : data;

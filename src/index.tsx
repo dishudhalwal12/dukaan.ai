@@ -1,13 +1,15 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import ReactDOM from 'react-dom/client';
-import App from './App.tsx';
-import OAuthConsentScreen from './screens/OAuthConsentScreen.tsx';
-import ConnectScreen from './screens/ConnectScreen.tsx';
-import PrivacyScreen from './screens/public/PrivacyScreen.tsx';
-import TermsScreen from './screens/public/TermsScreen.tsx';
-import SupportScreen from './screens/public/SupportScreen.tsx';
 import { getInstallId, instrumentRequestFailures } from './utils/telemetry.ts';
+import './styles/tailwind.css';
 import './styles/walkthrough.css';
+
+const App = lazy(() => import('./App.tsx'));
+const OAuthConsentScreen = lazy(() => import('./screens/OAuthConsentScreen.tsx'));
+const ConnectScreen = lazy(() => import('./screens/ConnectScreen.tsx'));
+const PrivacyScreen = lazy(() => import('./screens/public/PrivacyScreen.tsx'));
+const TermsScreen = lazy(() => import('./screens/public/TermsScreen.tsx'));
+const SupportScreen = lazy(() => import('./screens/public/SupportScreen.tsx'));
 
 // Before React mounts: count failed requests for the session row, and make sure
 // this device has an install id. Both are local-only — a guest's id is created
@@ -41,6 +43,8 @@ const publicPage =
 
 root.render(
   <React.StrictMode>
-    {publicPage ?? <App />}
+    <Suspense fallback={<div className="min-h-[100dvh] bg-black" />}>
+      {publicPage ?? <App />}
+    </Suspense>
   </React.StrictMode>
 );

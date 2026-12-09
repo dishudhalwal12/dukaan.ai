@@ -3,6 +3,7 @@ import {
   protectedResourceMetadata,
   protectedResourceMetadataUrl,
   parseJwtPayload,
+  hasRequiredScopes,
 } from '../mcp/authConfig.js';
 
 console.log('--- RUNNING MCP AUTH CONFIG TESTS ---');
@@ -41,6 +42,15 @@ assert.throws(
 const local = protectedResourceMetadata({ resourceUrl: 'http://localhost:8787/mcp', issuer: 'http://localhost:9999/auth/v1', allowInsecure: true });
 assert.strictEqual(local.authorization_servers[0], 'http://localhost:9999/auth/v1');
 ok('insecure issuers require an explicit local-only opt-in');
+
+// Batch 4 (L1): the legacy commerce:* aliases are gone — only dukan: scopes
+// are advertised or accepted.
+assert.strictEqual(hasRequiredScopes(['dukan:read'], false), true);
+assert.strictEqual(hasRequiredScopes(['dukan:write'], true), true);
+assert.strictEqual(hasRequiredScopes(['commerce:read'], false), false, 'commerce:read is no longer accepted');
+assert.strictEqual(hasRequiredScopes(['commerce:write'], true), false, 'commerce:write is no longer accepted');
+assert.strictEqual(hasRequiredScopes(['dukan:read'], true), false, 'a read scope never satisfies a write');
+ok('only the dukan: scopes exist');
 
 const payload = { sub: 'user-1', exp: 1999999999, client_id: 'client-1' };
 const token = `header.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.signature`;

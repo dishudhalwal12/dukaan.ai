@@ -2,7 +2,8 @@ import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { Readable } from 'node:stream';
+import { Transform } from 'node:stream';
+import crypto from 'node:crypto';
 import fs from 'fs';
 import dotenv from 'dotenv';
 import QRCode from 'qrcode';
@@ -12,14 +13,36 @@ import { store } from './store.js';
 import { dukanCatalog } from './dukanCatalog.js';
 import { dukanOrders, selectOrders, ordersQueryFor } from './dukanOrders.js';
 import { dukanBot, resolvePhoneNumber, resetAllContext } from './dukanBot.js';
-import { notifyCustomer } from './orderNotifications.js';
-import { registryStatus, mirrorOrder } from './dukanCloud.js';
+import { sendNewOrderPush } from './pushNotifications.js';
+import { createCloudStatusBridge } from './statusBridge.js';
+import {
+  registryStatus,
+  mirrorOrder,
+  fetchRecentOrdersForBridge,
+  verifyOwnerHasBusinessProfile,
+} from './dukanCloud.js';
 import { installPosRoutes } from './posStatic.js';
 import { createApiAuth } from './apiAuth.js';
 import { corsOptionsFor, parseOrigins, FIRST_PARTY_ORIGINS } from './corsPolicy.js';
-import { buildUpstreamRequest, resolveModelConfig } from './aiProxy.js';
+import {
+  buildAiCandidateRequests,
+  resolveModelConfig,
+  sanitizeAiProxyBody,
+  sanitizeAiRawText,
+  sanitizeAiSseLine,
+  createDailyAiQuotaLimiter,
+  AI_UPSTREAM_TIMEOUT_MS,
+} from './aiProxy.js';
 import { resolveLocation } from './locationFetcher.js';
 import { transcribeAudioMessage } from './audioTranscriber.js';
+import {
+  securityHeadersMiddleware,
+  resolveAndValidateWebhookUrl,
+  httpsRequestWithPinnedDns,
+  createRateLimiter,
+} from './security.js';
+import { registerDukanOrderRoutes } from './routes/dukanOrders.js';
+import { registerWhatsappOpsRoutes } from './routes/whatsappOps.js';
 
 // Load Baileys from cloned directory
 import {
@@ -40,28 +63,37 @@ const __dirname = path.dirname(__filename);
 // beside this file, so every key the bot or the frontend needs lives in a single
 // place a human can edit. Existing environment variables WIN over .env (dotenv's
 // default) — see the note in dukanBot.js.
+const ROOT_ENV_PATH = path.resolve(__dirname, '..', '.env');
 dotenv.config({ path: path.resolve(__dirname, '..', '.env') });
 
 const app = express();
+const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS ?? 1);
+app.set('trust proxy', Number.isFinite(trustProxyHops) ? trustProxyHops : 1);
 const PORT = process.env.PORT || 5001;
 const AUTH_DIR = path.resolve(__dirname, process.env.AUTH_DIR || './auth_info');
 // The Vite build of the POS, served from this same origin (see posStatic.js).
 const DIST_DIR = path.resolve(__dirname, '..', 'dist');
 let n8nWebhookUrl = process.env.N8N_WEBHOOK_URL || '';
 
-// Only the origins this app is actually served from may call the API; a
-// wildcard let any website read a shopkeeper's orders. The first-party domains
-// are always present so a stale panel env cannot take the POS offline.
+app.use(securityHeadersMiddleware);
 const corsOrigins = [...new Set([...FIRST_PARTY_ORIGINS, ...parseOrigins(process.env.CORS_ORIGINS)])];
 app.use(cors(corsOptionsFor({ allowedOrigins: corsOrigins })));
-app.use(express.json({ limit: '10mb' }));
+// 2mb (L4, down from 10mb): the largest legitimate payloads are the POS
+// catalog sync (the whole products array — hundreds of KB for a few hundred
+// products with URL image refs) and AI proxy turns with base64 bill photos.
+// Parsing still happens before auth on /api; moving the parser behind
+// apiAuth would be the fuller fix and is deliberately deferred (route
+// ordering churn) — the tighter limit bounds unauthenticated parse cost.
+app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true }));
 
-// This API sits on a public tunnel, so every /api route passes the policy in
-// apiAuth.js before a handler can run. See that file for the route table.
 const apiAuth = createApiAuth({
-  supabaseUrl: process.env.SUPABASE_URL || '',
-  supabaseKey: process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || '',
+  supabaseUrl: process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '',
+  supabaseKey:
+    process.env.SUPABASE_SERVICE_KEY ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SECRET_KEY ||
+    '',
   operatorIds: new Set(
     String(process.env.OPERATOR_USER_IDS || '')
       .split(',')
@@ -71,12 +103,28 @@ const apiAuth = createApiAuth({
 });
 app.use('/api', apiAuth.run);
 
-// The legacy Baileys/n8n ops console can re-pair the WhatsApp session, so it is
-// NOT served by default. Set ENABLE_OPS_CONSOLE=1 to bring it back; the POS owns
-// `/` and its own settings screen already handles linking.
-if (process.env.ENABLE_OPS_CONSOLE === '1') {
-  app.use('/ops', express.static(path.join(__dirname, 'public')));
-}
+const publicStatusRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 60,
+  keyGenerator: (req) => `ip:${req.ip || req.socket?.remoteAddress || 'anon'}`,
+});
+const apiRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 180,
+  keyGenerator: (req) => `user:${req.auth.userId}`,
+});
+const aiRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 30,
+  keyGenerator: (req) => `user:${req.auth.userId}`,
+});
+const gateAuthedApiRateLimit = (req, res, next) =>
+  (req.auth?.userId ? apiRateLimiter(req, res, next) : next());
+const gateAuthedAiRateLimit = (req, res, next) =>
+  (req.auth?.userId ? aiRateLimiter(req, res, next) : next());
+app.use('/api', gateAuthedApiRateLimit);
+app.use('/api/ai', gateAuthedAiRateLimit);
+app.use('/api/dukan/ai-test', gateAuthedAiRateLimit);
 
 // Erase all previous chatbot memory & carts on server start/restart
 resetAllContext();
@@ -104,21 +152,294 @@ let sock = null;
 let connectionStatus = 'disconnected'; // 'disconnected' | 'connecting' | 'qr_ready' | 'connected'
 let currentQR = null;
 let currentQRDataUrl = null;
+let currentQrUpdatedAt = null;
+let lastDisconnectCode = null;
 let userInfo = null;
 let sseClients = new Set();
 let webhookLogs = []; // recent 50 logs of webhook deliveries
+let httpServer = null; // captured from app.listen() below, for graceful shutdown
+let bridgeInterval = null; // cloud status-bridge poll interval, cleared on shutdown
+let shuttingDown = false; // guards reconnect timers + makes shutdown idempotent
+
+// --- Single-flight socket lifecycle (H-B1) -----------------------------------
+// Baileys must never have two live sockets sharing one auth dir: double
+// refresh-qr/logout calls used to race initWhatsApp() into credential
+// corruption and kicks. Design:
+//   * socketGeneration is bumped whenever the current socket is invalidated
+//     (restart, logout, shutdown). Event handlers capture their generation
+//     and ignore events once stale, so a dying socket's close handler can
+//     never schedule a competing init.
+//   * socketInitInFlight coalesces concurrent initWhatsApp() calls: a call
+//     made while an init is running only marks socketReinitPending, and the
+//     running init re-queues itself if it ends up with no socket.
+//   * Every reconnect goes through scheduleSocketReconnect(), the ONE
+//     cancellable timer (a new schedule replaces the old), replacing the
+//     scattered setTimeout(init) calls. Logout's timer and the logged-out
+//     close handler therefore collapse into a single init.
+//   * endCurrentSocket() always sock.end()s and awaits a close-ish wait
+//     (the underlying ws reaching CLOSED, bounded) before callers wipe
+//     AUTH_DIR or re-init, so files are never pulled from under a live socket.
+let socketGeneration = 0;
+let socketInitInFlight = false;
+let socketReinitPending = false;
+let socketRestartInFlight = false;
+let socketRestartWipePending = false;
+let reconnectTimer = null;
+
+function cancelScheduledReconnect() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function scheduleSocketReconnect(delayMs) {
+  if (shuttingDown) return;
+  cancelScheduledReconnect();
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void initWhatsApp();
+  }, delayMs);
+  reconnectTimer.unref?.();
+}
+
+async function waitForSocketClose(oldSock, timeoutMs = 1200) {
+  if (!oldSock) return;
+  const deadline = Date.now() + timeoutMs;
+  // Baileys exposes the live ws as sock.ws; readyState 3 is CLOSED. Sockets
+  // without a ws (or already ended) are given a short grace poll only.
+  while (Date.now() < deadline) {
+    const ws = oldSock.ws;
+    if (!ws || ws.readyState === 3) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+async function endCurrentSocket() {
+  socketGeneration += 1;
+  const oldSock = sock;
+  sock = null;
+  if (!oldSock) return;
+  try {
+    oldSock.end?.();
+  } catch {}
+  await waitForSocketClose(oldSock);
+}
+
+const WORK_DIR = path.resolve(__dirname, '..', '.work');
+const LIVE_QR_JSON_PATH = path.join(WORK_DIR, 'whatsapp-live-qr.json');
+const LIVE_QR_PNG_PATH = path.join(WORK_DIR, 'whatsapp-qr.png');
+const LOCAL_OPS_TOKEN_PATH = path.join(WORK_DIR, 'local-ops-token');
+const OPS_ENABLED = process.env.ENABLE_OPS_CONSOLE === '1';
+const localOpsToken = OPS_ENABLED ? crypto.randomBytes(24).toString('hex') : '';
+const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+if (OPS_ENABLED) {
+  try {
+    fs.mkdirSync(WORK_DIR, { recursive: true });
+    fs.writeFileSync(LOCAL_OPS_TOKEN_PATH, localOpsToken, { mode: 0o600 });
+  } catch (err) {
+    console.warn('[Ops Local] Could not write local ops token:', err?.message || err);
+  }
+}
+
+function persistLocalQrSnapshot() {
+  if (!OPS_ENABLED) return;
+  try {
+    fs.mkdirSync(WORK_DIR, { recursive: true });
+    const payload = {
+      status: connectionStatus,
+      qr: currentQRDataUrl,
+      raw: currentQR,
+      user: userInfo,
+      updatedAt: currentQrUpdatedAt || new Date().toISOString(),
+      lastDisconnectCode,
+    };
+    const tmpJson = `${LIVE_QR_JSON_PATH}.tmp`;
+    fs.writeFileSync(tmpJson, JSON.stringify(payload));
+    fs.renameSync(tmpJson, LIVE_QR_JSON_PATH);
+
+    if (typeof currentQRDataUrl === 'string' && currentQRDataUrl.startsWith('data:image/png;base64,')) {
+      const b64 = currentQRDataUrl.slice('data:image/png;base64,'.length);
+      const tmpPng = `${LIVE_QR_PNG_PATH}.tmp`;
+      fs.writeFileSync(tmpPng, Buffer.from(b64, 'base64'));
+      fs.renameSync(tmpPng, LIVE_QR_PNG_PATH);
+    }
+  } catch (err) {
+    console.warn('[Ops Local] Could not update live QR snapshot:', err?.message || err);
+  }
+}
+
+async function restartWhatsAppPairing({ wipeAuth = false } = {}) {
+  // Coalesce concurrent restarts (double refresh-qr): a second call while one
+  // is running only records that a wipe was asked for, then we re-run once.
+  if (socketRestartInFlight) {
+    if (wipeAuth) socketRestartWipePending = true;
+    return;
+  }
+  socketRestartInFlight = true;
+  try {
+    cancelScheduledReconnect();
+    // Always end the current socket and await its close before touching
+    // AUTH_DIR — even a connected socket, which the old code left running
+    // while its credential files were deleted underneath it.
+    await endCurrentSocket();
+    // An init that is still between awaits holds no `sock` yet but captured
+    // the pre-bump generation and will abort; wait for it to settle so its
+    // auth-state read can't race the wipe below.
+    const initDeadline = Date.now() + 3000;
+    while (socketInitInFlight && Date.now() < initDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    if (wipeAuth) {
+      userInfo = null;
+      currentQR = null;
+      currentQRDataUrl = null;
+      currentQrUpdatedAt = null;
+      try {
+        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+      } catch {}
+    } else {
+      try {
+        const credsPath = path.join(AUTH_DIR, 'creds.json');
+        if (fs.existsSync(credsPath)) {
+          const credsData = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+          if (!credsData.registered) {
+            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+          }
+        }
+      } catch {}
+    }
+    persistLocalQrSnapshot();
+  } finally {
+    socketRestartInFlight = false;
+  }
+  void initWhatsApp();
+  if (socketRestartWipePending) {
+    socketRestartWipePending = false;
+    void restartWhatsAppPairing({ wipeAuth: true });
+  }
+}
+
+if (OPS_ENABLED) {
+  const requireLocalOps = (req, res, next) => {
+    const addr = String(req.socket?.remoteAddress || '').trim();
+    const provided = String(req.headers['x-local-ops-token'] || '');
+    const expectedBuf = Buffer.from(localOpsToken, 'utf8');
+    const providedBuf = Buffer.from(provided, 'utf8');
+    const tokenMatch =
+      expectedBuf.length > 0 &&
+      expectedBuf.length === providedBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, providedBuf);
+    if (!LOOPBACK_ADDRS.has(addr) || !tokenMatch) {
+      return res.status(403).json({ error: 'forbidden_local_ops_only' });
+    }
+    return next();
+  };
+
+  app.get('/ops/local/qr', requireLocalOps, (req, res) => {
+    res.json({
+      status: connectionStatus,
+      qr: currentQRDataUrl,
+      raw: currentQR,
+      user: userInfo,
+      updatedAt: currentQrUpdatedAt,
+      lastDisconnectCode,
+    });
+  });
+
+  app.post('/ops/local/refresh-qr', requireLocalOps, async (req, res) => {
+    await restartWhatsAppPairing({ wipeAuth: false });
+    res.json({ success: true, message: 'Refreshing QR code...' });
+  });
+
+  app.post('/ops/local/reset-auth', requireLocalOps, async (req, res) => {
+    await restartWhatsAppPairing({ wipeAuth: true });
+    res.json({ success: true, message: 'Cleared session and restarted pairing...' });
+  });
+
+  app.post('/ops/local/pairing-code', requireLocalOps, async (req, res) => {
+    const cleanNumber = String(req.body?.phoneNumber || '').replace(/\D/g, '');
+    if (cleanNumber.length < 8) {
+      return res.status(400).json({ error: 'Enter full phone number with country code (e.g. 919876543210)' });
+    }
+    if (!sock) {
+      return res.status(503).json({ error: 'WhatsApp socket not initialized yet; retry in 2 seconds' });
+    }
+    try {
+      const code = await sock.requestPairingCode(cleanNumber);
+      console.log(`[Baileys] Local-ops pairing code for ${cleanNumber}: ${code}`);
+      res.json({ success: true, code });
+    } catch (err) {
+      console.error('[Baileys] Local-ops pairing code error:', err?.message || err);
+      res.status(500).json({ error: 'Failed to request pairing code' });
+    }
+  });
+}
 
 const logger = pino({ level: 'warn' });
 const rawMessageMap = new Map();
+const processedInboundIds = new Set();
+const recentTriggerReplies = new Map();
+const customerTurnQueues = new Map();
 
-// Helper to push Server-Sent Events to all connected browser clients
+function markInboundSeen(msgId) {
+  if (!msgId) return true;
+  if (processedInboundIds.has(msgId)) return false;
+  processedInboundIds.add(msgId);
+  if (processedInboundIds.size > 2000) {
+    const oldest = processedInboundIds.values().next().value;
+    processedInboundIds.delete(oldest);
+  }
+  return true;
+}
+
+function enqueueCustomerTurn(key, fn) {
+  const prev = customerTurnQueues.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn).finally(() => {
+    if (customerTurnQueues.get(key) === next) {
+      customerTurnQueues.delete(key);
+    }
+  });
+  customerTurnQueues.set(key, next);
+  return next;
+}
+
+// Helper to push Server-Sent Events to authorized connected browser clients (fail-closed)
+const OPERATOR_ONLY_SSE_TYPES = new Set(['qr', 'config', 'webhook_log', 'new_message']);
+
+function canReceiveSseEvent(client, data) {
+  if (client.isOperator) return true;
+  if (!data || !data.type || OPERATOR_ONLY_SSE_TYPES.has(data.type)) {
+    return false;
+  }
+  if (data.type === 'status') {
+    return true;
+  }
+  if ((data.type === 'dukan_new_order' || data.type === 'dukan_order_updated') && data.order) {
+    return Boolean(data.order.userId && client.userId && String(data.order.userId) === String(client.userId));
+  }
+  if (data.type === 'dukan_catalog_updated' && data.userId) {
+    return Boolean(client.userId && String(data.userId) === String(client.userId));
+  }
+  return false;
+}
+
+function serializeSseForClient(client, data) {
+  if (!client.isOperator && data && Object.prototype.hasOwnProperty.call(data, 'user')) {
+    return `data: ${JSON.stringify({ ...data, user: null })}\n\n`;
+  }
+  return `data: ${JSON.stringify(data)}\n\n`;
+}
+
 function broadcastSSE(data) {
-  const payload = `data: ${JSON.stringify(data)}\n\n`;
   for (const client of sseClients) {
+    if (!canReceiveSseEvent(client, data)) continue;
     try {
-      client.write(payload);
+      client.res.write(serializeSseForClient(client, data));
     } catch (e) {
       sseClients.delete(client);
+      if (client.heartbeat) { try { clearInterval(client.heartbeat); } catch {} }
     }
   }
 }
@@ -146,6 +467,54 @@ function formatJid(number) {
   clean = clean.replace(/\D/g, '');
   if (!clean) return null;
   return `${clean}@s.whatsapp.net`;
+}
+
+/**
+ * Canonical customer JID for one inbound key (H-B3).
+ *
+ * Baileys v7 delivers the same conversation alternately as `<phone>@s.whatsapp.net`
+ * and as an opaque `<id>@lid`; keying carts/sessions by the raw remoteJid lost
+ * the cart whenever the form flipped mid-conversation. The key carries the
+ * other form as remoteJidAlt (and participantAlt for group senders), so the
+ * canonical JID is: the first @s.whatsapp.net candidate in
+ * [remoteJidAlt, participantAlt, remoteJid, participant] order — Alt forms are
+ * preferred when they are the phone form, but a phone remoteJid always beats a
+ * lid Alt. Device suffixes (`:12`) are stripped. Failing a phone form, a
+ * mapped lid resolves through resolvePhoneNumber's auth-dir mapping; groups
+ * keep their @g.us JID; otherwise the raw remoteJid is the fallback (lid-only
+ * world, still consistent within itself).
+ */
+/** Local part of a JID (before '@'). Linear scan; see dukanBot.js. */
+function stripAtDomain(value) {
+  const s = String(value ?? '');
+  const at = s.indexOf('@');
+  return at === -1 ? s : s.slice(0, at);
+}
+
+export function resolveCanonicalJid(key, authDir = AUTH_DIR) {
+  if (!key) return null;
+  const stripDevice = (jid) => {
+    const s = String(jid || '').trim();
+    const at = s.indexOf('@');
+    if (at === -1) return s;
+    return `${s.slice(0, at).split(':')[0]}${s.slice(at)}`;
+  };
+  const candidates = [key.remoteJidAlt, key.participantAlt, key.remoteJid, key.participant]
+    .filter(Boolean)
+    .map(stripDevice);
+  const phoneJid = candidates.find((jid) => jid.endsWith('@s.whatsapp.net'));
+  if (phoneJid) return phoneJid;
+  const remote = stripDevice(key.remoteJid || '');
+  if (remote.endsWith('@g.us')) return remote;
+  for (const candidate of candidates) {
+    if (!candidate.endsWith('@lid')) continue;
+    const resolved = resolvePhoneNumber(candidate, authDir);
+    const lidLocal = stripAtDomain(candidate);
+    if (resolved && resolved !== lidLocal && /^\d{8,}$/.test(resolved)) {
+      return `${resolved}@s.whatsapp.net`;
+    }
+  }
+  return remote || candidates[0] || null;
 }
 
 // Recursively unwrap ephemeral, view-once, and edited message wrappers
@@ -195,6 +564,11 @@ export function extractMessageText(rawMessage) {
 // Forward incoming message to n8n webhook
 async function forwardToN8n(messageData) {
   if (!n8nWebhookUrl) return;
+  const check = await resolveAndValidateWebhookUrl(n8nWebhookUrl);
+  if (!check.valid || !check.url) {
+    console.warn(`[Webhook -> n8n] Blocked unsafe webhook URL: ${check.error || 'invalid'}`);
+    return;
+  }
 
   const logEntry = {
     id: Date.now().toString(),
@@ -209,8 +583,10 @@ async function forwardToN8n(messageData) {
   };
 
   try {
-    const response = await fetch(n8nWebhookUrl, {
-      method: 'POST',
+    // Pinned-DNS delivery (M14): the connection goes to the exact address
+    // resolveAndValidateWebhookUrl just approved, so a rebinding resolver
+    // cannot answer public for validation and loopback for the fetch.
+    const response = await httpsRequestWithPinnedDns(check, {
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': 'Baileys-n8n-Bridge/1.0',
@@ -219,7 +595,9 @@ async function forwardToN8n(messageData) {
         event: 'message.received',
         ...messageData,
       }),
+      timeoutMs: 8000,
     });
+    response.__fetchTimeoutCleanup?.();
 
     logEntry.status = response.ok ? 'success' : 'failed';
     logEntry.responseCode = response.status;
@@ -235,8 +613,21 @@ async function forwardToN8n(messageData) {
   broadcastSSE({ type: 'webhook_log', log: logEntry });
 }
 
-// Initialize WhatsApp Socket
+// Initialize WhatsApp Socket (single-flight, H-B1: see the lifecycle block
+// near the top of this file). A call while an init is already running only
+// marks a re-init pending; the running init re-queues if it finishes with no
+// socket, and drops the request if it produced one — either way exactly one
+// socket is ever created per generation.
 async function initWhatsApp() {
+  if (shuttingDown) return;
+  if (socketInitInFlight) {
+    socketReinitPending = true;
+    return;
+  }
+  cancelScheduledReconnect();
+  socketInitInFlight = true;
+  const generation = ++socketGeneration;
+  let mySock = null;
   try {
     if (!fs.existsSync(AUTH_DIR)) {
       fs.mkdirSync(AUTH_DIR, { recursive: true });
@@ -246,10 +637,12 @@ async function initWhatsApp() {
     broadcastSSE({ type: 'status', status: connectionStatus });
 
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    if (generation !== socketGeneration || shuttingDown) return;
     const { version, isLatest } = await fetchLatestBaileysVersion();
+    if (generation !== socketGeneration || shuttingDown) return;
     console.log(`[Baileys] Connecting using WhatsApp Web v${version.join('.')} (isLatest: ${isLatest})`);
 
-    sock = makeWASocket({
+    mySock = makeWASocket({
       version,
       logger,
       browser: Browsers.ubuntu('Chrome'),
@@ -265,7 +658,16 @@ async function initWhatsApp() {
       },
     });
 
-    sock.ev.process(async (events) => {
+    if (generation !== socketGeneration || shuttingDown) {
+      try { mySock.end?.(); } catch {}
+      return;
+    }
+    sock = mySock;
+
+    mySock.ev.process(async (events) => {
+      // A superseded socket (restart/logout bumped the generation) must not
+      // touch shared state or schedule reconnects.
+      if (generation !== socketGeneration || shuttingDown) return;
       // Credentials updated
       if (events['creds.update']) {
         await saveCreds();
@@ -278,13 +680,16 @@ async function initWhatsApp() {
 
         if (qr) {
           currentQR = qr;
+          currentQrUpdatedAt = new Date().toISOString();
+          lastDisconnectCode = null;
           try {
-            currentQRDataUrl = await QRCode.toDataURL(qr);
+            currentQRDataUrl = await QRCode.toDataURL(qr, { width: 560, margin: 2 });
           } catch (e) {
             console.error('Failed to generate QR data URL:', e);
           }
 
           connectionStatus = 'qr_ready';
+          persistLocalQrSnapshot();
           console.log('\n================ WhatsApp QR Code ================');
           console.log('Scan this QR code with WhatsApp on your phone:');
           qrcodeTerminal.generate(qr, { small: true });
@@ -302,12 +707,15 @@ async function initWhatsApp() {
           connectionStatus = 'connected';
           currentQR = null;
           currentQRDataUrl = null;
+          currentQrUpdatedAt = new Date().toISOString();
+          lastDisconnectCode = null;
 
           userInfo = {
-            id: sock.user?.id || '',
-            phone: (sock.user?.id || '').replace(/@.*$/, '').replace(/:\d+/, ''),
-            name: sock.user?.name || sock.user?.notify || 'WhatsApp User',
+            id: mySock.user?.id || '',
+            phone: stripAtDomain(mySock.user?.id || '').replace(/:\d+/, ''),
+            name: mySock.user?.name || mySock.user?.notify || 'WhatsApp User',
           };
+          persistLocalQrSnapshot();
 
           console.log(`\n🎉 [Baileys] Successfully connected as ${userInfo.phone} (${userInfo.name})!\n`);
           broadcastSSE({
@@ -322,7 +730,14 @@ async function initWhatsApp() {
 
         if (connection === 'close') {
           const statusCode = lastDisconnect?.error?.output?.statusCode;
+          lastDisconnectCode = statusCode || null;
           console.log(`[Baileys] Connection closed. Status Code: ${statusCode}`);
+
+          // This socket is done: detach it and invalidate its generation so
+          // no second close event (e.g. from our own end() call) re-enters.
+          if (sock === mySock) sock = null;
+          socketGeneration += 1;
+          try { mySock.end?.(); } catch {}
 
           if (statusCode === DisconnectReason.loggedOut) {
             console.log('[Baileys] Logged out. Clearing credentials...');
@@ -330,16 +745,18 @@ async function initWhatsApp() {
             userInfo = null;
             currentQR = null;
             currentQRDataUrl = null;
+            persistLocalQrSnapshot();
             try {
               fs.rmSync(AUTH_DIR, { recursive: true, force: true });
             } catch (e) {}
             broadcastSSE({ type: 'status', status: 'disconnected', reason: 'logged_out' });
-            setTimeout(() => initWhatsApp(), 2000);
+            scheduleSocketReconnect(2000);
           } else {
             connectionStatus = 'connecting';
+            persistLocalQrSnapshot();
             broadcastSSE({ type: 'status', status: 'connecting' });
             console.log('[Baileys] Reconnecting in 3 seconds...');
-            setTimeout(() => initWhatsApp(), 3000);
+            scheduleSocketReconnect(3000);
           }
         }
       }
@@ -347,12 +764,17 @@ async function initWhatsApp() {
       // Incoming messages
       if (events['messages.upsert']) {
         const upsert = events['messages.upsert'];
+        const isHistorySync = upsert.type && upsert.type !== 'notify';
         for (const msg of upsert.messages) {
           if (!msg.message) continue;
+          const msgId = msg.key?.id;
+          if (msgId && !markInboundSeen(msgId)) {
+            continue;
+          }
 
           // Cache raw message for retries
-          if (msg.key.id) {
-            rawMessageMap.set(msg.key.id, msg.message);
+          if (msgId) {
+            rawMessageMap.set(msgId, msg.message);
             if (rawMessageMap.size > 500) {
               const firstKey = rawMessageMap.keys().next().value;
               rawMessageMap.delete(firstKey);
@@ -361,23 +783,35 @@ async function initWhatsApp() {
 
           const remoteJid = msg.key.remoteJid;
           if (!remoteJid || isJidBroadcast(remoteJid) || isJidNewsletter(remoteJid)) continue;
+          // Canonical phone JID (H-B3): prefer the Alt forms Baileys carries
+          // so @lid and @s.whatsapp.net turns of one conversation key alike.
+          const canonicalJid = resolveCanonicalJid(msg.key, AUTH_DIR);
 
           const unwrappedMsg = unwrapMessage(msg.message);
           let text = extractMessageText(unwrappedMsg);
           let locationData = null;
           let isVoiceNote = false;
 
-          // 1. Process Voice Note / Audio Message
+          // 1. Process Voice Note / Audio Message — live inbound INDIVIDUAL
+          // messages only (M16): history-sync replays and the shopkeeper's own
+          // fromMe audio must never burn a transcription (seconds of CPU/API
+          // each) nor inject text into chats the bot does not serve; group
+          // audio is likewise left alone here since the bot only engages in
+          // individual chats. isVoiceNote still records what arrived.
           if (unwrappedMsg?.audioMessage) {
             isVoiceNote = true;
-            try {
-              const transcribed = await transcribeAudioMessage(unwrappedMsg.audioMessage);
-              if (transcribed) {
-                text = transcribed;
-                console.log(`[Voice Note -> Text]: "${transcribed}"`);
+            const needsTranscription =
+              !isHistorySync && !msg.key.fromMe && !remoteJid.endsWith('@g.us') && !text;
+            if (needsTranscription) {
+              try {
+                const transcribed = await transcribeAudioMessage(unwrappedMsg.audioMessage);
+                if (transcribed) {
+                  text = transcribed;
+                  console.log(`[Voice Note -> Text]: "${transcribed}"`);
+                }
+              } catch (audioErr) {
+                console.error('[Voice Note Error]:', audioErr.message);
               }
-            } catch (audioErr) {
-              console.error('[Voice Note Error]:', audioErr.message);
             }
           }
 
@@ -399,12 +833,17 @@ async function initWhatsApp() {
           const isGroup = remoteJid.endsWith('@g.us');
           const pushName = msg.pushName || '';
           const timestamp = Number(msg.messageTimestamp) * 1000 || Date.now();
-          const customerPhone = resolvePhoneNumber(remoteJid, AUTH_DIR);
+          const customerPhone =
+            resolvePhoneNumber(canonicalJid || remoteJid, AUTH_DIR) ||
+            resolvePhoneNumber(remoteJid, AUTH_DIR);
 
           const messageRecord = {
             id: msg.key.id,
             remoteJid,
-            from: customerPhone || remoteJid.replace(/@.*$/, ''),
+            // Passed through to dukanBot.handleMessage, which keys all
+            // cart/session/shop state by this instead of the raw remoteJid.
+            canonicalJid: canonicalJid || remoteJid,
+            from: customerPhone || stripAtDomain(remoteJid),
             fromMe,
             senderJid: msg.key.participant || remoteJid,
             pushName,
@@ -432,25 +871,55 @@ async function initWhatsApp() {
             message: messageRecord,
           });
 
-          // Forward to n8n webhook if it's an incoming message
-          if (!fromMe && (text || locationData)) {
+          // Forward to n8n webhook if it's an incoming live message
+          if (!fromMe && !isHistorySync && (text || locationData)) {
             forwardToN8n(messageRecord);
 
             // Dukan AI Bot order automation (for individual customer chats)
             if (!isGroup) {
-              if (!dukanBot.shouldEngage(remoteJid, text)) {
-                // Not engaged: the bot only answers after the customer sends "/hey".
-                // Personal contacts messaging the shopkeeper's number are left untouched.
-                console.log(`[Dukan Bot] Ignored (no "/hey" trigger): ${remoteJid}`);
-              } else {
+              const turnKey = canonicalJid || customerPhone || remoteJid;
+              void enqueueCustomerTurn(turnKey, async () => {
+                // Guard against Baileys delivering an identical /hey trigger twice across @lid and @s.whatsapp.net
+                const normText = String(text || '').trim().toLowerCase();
+                if (/^\/hey\b/.test(normText)) {
+                  const prevAt = recentTriggerReplies.get(turnKey) || 0;
+                  if (Date.now() - prevAt < 4000) {
+                    console.log(`[Dukan Bot] Suppressed duplicate /hey for ${turnKey} (${remoteJid})`);
+                    return;
+                  }
+                  recentTriggerReplies.set(turnKey, Date.now());
+                }
+
+                // A location pin is itself an engagement signal (L2 partial):
+                // a customer who pinned their address means to order there,
+                // even if they never sent "/hey". The idle session sweeper in
+                // dukanBot remains deferred to the 3B follow-up.
+                if (!locationData && !dukanBot.shouldEngage(canonicalJid || remoteJid, text)) {
+                  // Not engaged: the bot only answers after the customer sends "/hey".
+                  // Personal contacts messaging the shopkeeper's number are left untouched.
+                  console.log(`[Dukan Bot] Ignored (no "/hey" trigger): ${remoteJid}`);
+                  return;
+                }
+                // Order-path isolation (M13): the bot reply, the cloud mirror,
+                // the FCM push and the SSE broadcast each get their own
+                // try/catch, so a failed WhatsApp reply send can no longer
+                // skip mirroring/pushing an order that was already created.
+                let botResult = null;
                 try {
-                  const botResult = await dukanBot.handleMessage(messageRecord, sock, locationData);
-                  if (botResult?.reply) {
-                    const replyResult = await sock.sendMessage(remoteJid, { text: botResult.reply });
+                  botResult = await dukanBot.handleMessage(messageRecord, mySock, locationData);
+                } catch (botErr) {
+                  console.error('[Dukan Bot Error]:', botErr);
+                  return;
+                }
+
+                if (botResult?.reply) {
+                  try {
+                    const replyResult = await mySock.sendMessage(remoteJid, { text: botResult.reply });
                     const botReplyRecord = {
                       id: replyResult?.key?.id || ('bot-' + Date.now()),
                       remoteJid,
-                      from: customerPhone || remoteJid.replace(/@.*$/, ''),
+                      canonicalJid: canonicalJid || remoteJid,
+                      from: customerPhone || stripAtDomain(remoteJid),
                       fromMe: true,
                       pushName: 'Dukan Assistant',
                       text: botResult.reply,
@@ -461,28 +930,48 @@ async function initWhatsApp() {
                     };
                     store.addMessage(botReplyRecord);
                     broadcastSSE({ type: 'new_message', message: botReplyRecord });
+                  } catch (replyErr) {
+                    console.error('[Dukan Bot] Failed to send bot reply:', replyErr?.message || replyErr);
                   }
+                }
 
-                  if (botResult?.newOrder) {
-                    console.log(`\n🛎️ [Dukan] NEW ORDER CREATED & BROADCAST!`);
-                    console.log(`   Order ID: #${botResult.newOrder.id}`);
-                    console.log(`   Customer: ${botResult.newOrder.customerName} (${botResult.newOrder.customerPhone})`);
-                    console.log(`   Address:  ${botResult.newOrder.deliveryAddress}`);
-                    console.log(`   Items:    ${(botResult.newOrder.items || []).map(it => `${it.quantity}x ${it.name} (₹${it.price || 0})`).join(', ')}`);
-                    console.log(`   Total:    ₹${botResult.newOrder.totalAmount}\n`);
+                if (botResult?.newOrder) {
+                  console.log(`\n🛎️ [Dukan] NEW ORDER CREATED & BROADCAST!`);
+                  console.log(`   Order ID: #${botResult.newOrder.id}`);
+                  console.log(`   Customer: ${botResult.newOrder.customerName} (${botResult.newOrder.customerPhone})`);
+                  console.log(`   Address:  ${botResult.newOrder.deliveryAddress}`);
+                  console.log(`   Items:    ${(botResult.newOrder.items || []).map(it => `${it.quantity}x ${it.name} (₹${it.price || 0})`).join(', ')}`);
+                  console.log(`   Total:    ₹${botResult.newOrder.totalAmount}\n`);
+                  try {
                     // Mirror into Supabase so the shopkeeper's app sees it too.
                     const mirror = await mirrorOrder(botResult.newOrder);
                     if (mirror.ok) console.log(`   Mirrored to Supabase (shop ${botResult.newOrder.userId}).`);
                     else if (!mirror.skipped) console.warn(`   ⚠️ Supabase mirror failed: ${mirror.error}`);
+                  } catch (mirrorErr) {
+                    console.error('[Dukan Bot] Order mirror failed:', mirrorErr?.message || mirrorErr);
+                  }
+                  try {
+                    // Trigger real high-priority FCM push alert to the shopkeeper's phone(s).
+                    void sendNewOrderPush(botResult.newOrder)
+                      .then((pushRes) => {
+                        if (pushRes.sent > 0) {
+                          console.log(`   📲 FCM Push sent to ${pushRes.sent} device(s) for Order #${botResult.newOrder.id}`);
+                        }
+                      })
+                      .catch((pushErr) => console.error('[Dukan Bot] New-order push failed:', pushErr?.message || pushErr));
+                  } catch (pushErr) {
+                    console.error('[Dukan Bot] New-order push failed:', pushErr?.message || pushErr);
+                  }
+                  try {
                     broadcastSSE({
                       type: 'dukan_new_order',
                       order: botResult.newOrder,
                     });
+                  } catch (sseErr) {
+                    console.error('[Dukan Bot] New-order SSE broadcast failed:', sseErr?.message || sseErr);
                   }
-                } catch (botErr) {
-                  console.error('[Dukan Bot Error]:', botErr);
                 }
-              }
+              });
             }
           }
         }
@@ -490,9 +979,20 @@ async function initWhatsApp() {
     });
   } catch (err) {
     console.error('[Baileys] Error starting socket:', err);
-    connectionStatus = 'disconnected';
-    broadcastSSE({ type: 'status', status: connectionStatus, error: err.message });
-    setTimeout(() => initWhatsApp(), 5000);
+    if (generation === socketGeneration) {
+      if (sock === mySock) sock = null;
+      connectionStatus = 'disconnected';
+      broadcastSSE({ type: 'status', status: connectionStatus, error: err.message });
+      scheduleSocketReconnect(5000);
+    }
+  } finally {
+    socketInitInFlight = false;
+    if (socketReinitPending) {
+      socketReinitPending = false;
+      // A re-init was requested mid-flight: drop it if this init produced a
+      // socket (that init IS the request), otherwise re-queue immediately.
+      if (!sock && !reconnectTimer && !shuttingDown) scheduleSocketReconnect(0);
+    }
   }
 }
 
@@ -503,7 +1003,7 @@ async function initWhatsApp() {
 // `user.id` used to be returned here, and a WhatsApp id is a JID: that
 // published the shopkeeper's phone number to anyone who asked. The settings
 // screen reads the linked number from the authenticated SSE `init` payload.
-app.get('/api/status', (req, res) => {
+app.get('/api/status', publicStatusRateLimiter, (req, res) => {
   res.json({
     status: connectionStatus,
     timestamp: new Date().toISOString(),
@@ -530,620 +1030,257 @@ function aiConfig() {
   return cfg;
 }
 
+const checkDailyAiQuota = createDailyAiQuotaLimiter({
+  env: process.env,
+  isVerifiedAccount: (userId) => verifyOwnerHasBusinessProfile(userId),
+});
+
+// How long a streamed AI response may go quiet before the proxy aborts the
+// upstream and ends the client response (L18). The 3A per-candidate deadline
+// is cleared once headers arrive; without an idle bound a trickling or
+// stalled upstream body could hold the client (and the quota slot) forever.
+export const AI_SSE_IDLE_TIMEOUT_MS = 30_000;
+
+function createSseRedactionStream(onChunk = null) {
+  let buf = '';
+  return new Transform({
+    transform(chunk, _enc, cb) {
+      if (typeof onChunk === 'function') { try { onChunk(); } catch {} }
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      const out = lines.map((line) => sanitizeAiSseLine(line)).join('\n');
+      if (out) this.push(`${out}\n`);
+      cb();
+    },
+    flush(cb) {
+      if (buf) this.push(sanitizeAiSseLine(buf));
+      cb();
+    },
+  });
+}
+
 app.post('/api/ai/chat/completions', async (req, res) => {
-  const apiKey = process.env.OPENROUTER_API_KEY || '';
-  if (!apiKey) {
+  const quota = await checkDailyAiQuota({
+    userId: req.auth?.userId,
+    isOperator: Boolean(req.auth?.isOperator),
+  });
+  if (!quota.allowed) {
+    res.setHeader('Retry-After', String(quota.retryAfterSec));
+    return res.status(429).json({ error: 'daily_ai_quota_exceeded', limit: quota.limit });
+  }
+  const sanitized = sanitizeAiProxyBody(req.body);
+  if (!sanitized.ok) {
+    return res.status(400).json({ error: sanitized.error });
+  }
+  const hasServerAiKey = Boolean(
+    process.env.OPENCODE_API_KEY || process.env.OPENROUTER_API_KEY || process.env.GROQ_API_KEY
+  );
+  if (!hasServerAiKey) {
+    return res.status(503).json({ error: 'ai_not_configured' });
+  }
+  const sessionId = req.auth?.userId ? `pos-${req.auth.userId}` : 'dukaan-pos-proxy';
+  // Client disconnect aborts whichever upstream attempt is in flight,
+  // including a streaming response body (H-B6).
+  const clientCtrl = new AbortController();
+  const onClientClose = () => { try { clientCtrl.abort(); } catch {} };
+  res.once('close', onClientClose);
+  const candidates = buildAiCandidateRequests({
+    body: sanitized.body,
+    env: process.env,
+    referer: `${req.protocol}://${req.get('host')}`,
+    title: 'Dukaan.AI',
+    sessionId,
+    signal: clientCtrl.signal,
+  });
+
+  if (candidates.length === 0) {
+    res.off('close', onClientClose);
     return res.status(503).json({ error: 'ai_not_configured' });
   }
 
-  try {
-    const { url, init } = buildUpstreamRequest({
-      body: req.body,
-      apiKey,
-      referer: `${req.protocol}://${req.get('host')}`,
-      title: 'Dukaan.AI',
-      ...aiConfig(),
-    });
+  let lastStatus = 502;
+  let lastText = '';
+  let lastContentType = 'application/json';
 
-    const upstream = await fetch(url, init);
-    res.status(upstream.status);
-    const contentType = upstream.headers.get('content-type');
-    if (contentType) res.setHeader('Content-Type', contentType);
-
-    if (req.body && req.body.stream && upstream.ok && upstream.body) {
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('X-Accel-Buffering', 'no');
-      Readable.fromWeb(upstream.body).pipe(res);
-      return;
-    }
-
-    res.send(await upstream.text());
-  } catch (err) {
-    console.error('[AI Proxy] upstream failed:', err?.message || err);
-    if (!res.headersSent) res.status(502).json({ error: 'ai_upstream_failed' });
-  }
-});
-
-// Current QR Code
-app.get('/api/qr', (req, res) => {
-  res.json({
-    status: connectionStatus,
-    qr: currentQRDataUrl,
-    raw: currentQR,
-  });
-});
-
-// Refresh QR Code manually
-app.post('/api/refresh-qr', async (req, res) => {
-  try {
-    if (sock && connectionStatus !== 'connected') {
-      try {
-        sock.end();
-      } catch (e) {}
-    }
-    // Clean partial credentials if not fully registered
+  for (const candidate of candidates) {
+    if (clientCtrl.signal.aborted) break;
+    // Per-candidate deadline (AbortController+timer, restRequest pattern),
+    // linked to the client-disconnect signal above.
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new Error('AI upstream timeout')), AI_UPSTREAM_TIMEOUT_MS);
+    timer.unref?.();
+    const onClientAbort = () => { try { ctrl.abort(clientCtrl.signal.reason); } catch {} };
+    if (clientCtrl.signal.aborted) onClientAbort();
+    else clientCtrl.signal.addEventListener('abort', onClientAbort, { once: true });
+    let streamingHandedOff = false;
     try {
-      if (fs.existsSync(AUTH_DIR)) {
-        const credsPath = path.join(AUTH_DIR, 'creds.json');
-        if (fs.existsSync(credsPath)) {
-          const credsData = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
-          if (!credsData.registered) {
-            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-          }
-        }
-      }
-    } catch (e) {}
+      const upstream = await fetch(candidate.url, { ...candidate.init, signal: ctrl.signal });
+      const contentType = upstream.headers.get('content-type') || 'application/json';
 
-    initWhatsApp();
-    res.json({ success: true, message: 'Refreshing QR code...' });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Request 8-digit Pairing Code for linking via Phone Number
-app.post('/api/pairing-code', async (req, res) => {
-  const { phoneNumber } = req.body;
-  if (!phoneNumber) {
-    return res.status(400).json({ error: 'Missing phoneNumber' });
-  }
-
-  const cleanNumber = phoneNumber.toString().replace(/\D/g, '');
-  if (!sock) {
-    return res.status(500).json({ error: 'WhatsApp socket not initialized yet' });
-  }
-
-  try {
-    const code = await sock.requestPairingCode(cleanNumber);
-    console.log(`[Baileys] Pairing code for ${cleanNumber}: ${code}`);
-    res.json({ success: true, code });
-  } catch (err) {
-    console.error('[Baileys] Failed to generate pairing code:', err);
-    res.status(500).json({ error: err.message || 'Failed to request pairing code' });
-  }
-});
-
-// Send Message (Ideal for n8n HTTP Request node!)
-app.post('/api/send', async (req, res) => {
-  const { to, message } = req.body;
-
-  if (!to || !message) {
-    return res.status(400).json({
-      error: 'Missing required fields',
-      required: { to: 'Phone number (e.g. 919876543210)', message: 'Text message string' },
-    });
-  }
-
-  if (connectionStatus !== 'connected' || !sock) {
-    return res.status(503).json({
-      error: 'WhatsApp is not connected. Scan QR code or pair device first.',
-      status: connectionStatus,
-    });
-  }
-
-  const jid = formatJid(to);
-  if (!jid) {
-    return res.status(400).json({ error: 'Invalid phone number / JID format' });
-  }
-
-  try {
-    const result = await sock.sendMessage(jid, { text: message.toString() });
-
-    const messageRecord = {
-      id: result.key.id,
-      remoteJid: jid,
-      from: jid.replace(/@.*$/, ''),
-      fromMe: true,
-      pushName: userInfo?.name || 'Me',
-      text: message.toString(),
-      timestamp: Date.now(),
-      isGroup: jid.endsWith('@g.us'),
-      status: 'SENT',
-    };
-
-    store.addMessage(messageRecord);
-    broadcastSSE({ type: 'new_message', message: messageRecord });
-
-    console.log(`[API Send] Message sent to ${jid}: "${message.slice(0, 30)}${message.length > 30 ? '...' : ''}"`);
-
-    res.json({
-      success: true,
-      messageId: result.key.id,
-      to: jid,
-      timestamp: messageRecord.timestamp,
-    });
-  } catch (err) {
-    console.error(`[API Send] Failed to send message to ${jid}:`, err);
-    res.status(500).json({ error: err.message || 'Failed to send message' });
-  }
-});
-
-// Chats List
-app.get('/api/chats', (req, res) => {
-  res.json({ chats: store.getChats() });
-});
-
-// Messages in a Chat
-app.get('/api/chats/:jid/messages', (req, res) => {
-  const jid = req.params.jid;
-  store.markChatRead(jid);
-  res.json({ messages: store.getMessages(jid) });
-});
-
-// Mark Chat as Read
-app.post('/api/chats/:jid/read', (req, res) => {
-  store.markChatRead(req.params.jid);
-  res.json({ success: true });
-});
-
-// Configure n8n Webhook URL
-app.get('/api/webhook', (req, res) => {
-  res.json({ webhookUrl: n8nWebhookUrl });
-});
-
-app.post('/api/webhook', (req, res) => {
-  const { webhookUrl } = req.body;
-  n8nWebhookUrl = (webhookUrl || '').trim();
-
-  // Update .env file
-  try {
-    const envPath = path.resolve(process.cwd(), '.env');
-    let envContent = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
-    if (envContent.includes('N8N_WEBHOOK_URL=')) {
-      envContent = envContent.replace(/N8N_WEBHOOK_URL=.*/g, `N8N_WEBHOOK_URL=${n8nWebhookUrl}`);
-    } else {
-      envContent += `\nN8N_WEBHOOK_URL=${n8nWebhookUrl}\n`;
-    }
-    fs.writeFileSync(envPath, envContent);
-  } catch (err) {
-    console.error('Failed to write .env:', err.message);
-  }
-
-  broadcastSSE({ type: 'config', n8nWebhookUrl });
-  res.json({ success: true, webhookUrl: n8nWebhookUrl });
-});
-
-// Test n8n Webhook
-app.post('/api/webhook/test', async (req, res) => {
-  if (!n8nWebhookUrl) {
-    return res.status(400).json({ error: 'No n8n Webhook URL configured' });
-  }
-
-  const testPayload = {
-    event: 'test.webhook',
-    from: '919876543210',
-    fromJid: '919876543210@s.whatsapp.net',
-    name: 'WhatsApp Test Contact',
-    text: 'Hello from WhatsApp Baileys! If you see this in n8n, your webhook is working perfectly.',
-    timestamp: new Date().toISOString(),
-    isTest: true,
-  };
-
-  try {
-    const startTime = Date.now();
-    const response = await fetch(n8nWebhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(testPayload),
-    });
-    const duration = Date.now() - startTime;
-
-    const logEntry = {
-      id: Date.now().toString(),
-      timestamp: new Date().toISOString(),
-      event: 'test.webhook',
-      from: 'Test Event',
-      name: 'n8n Connectivity Test',
-      text: testPayload.text,
-      status: response.ok ? 'success' : 'failed',
-      responseCode: response.status,
-      durationMs: duration,
-    };
-    webhookLogs.unshift(logEntry);
-    broadcastSSE({ type: 'webhook_log', log: logEntry });
-
-    res.json({
-      success: response.ok,
-      status: response.status,
-      statusText: response.statusText,
-      durationMs: duration,
-    });
-  } catch (err) {
-    res.status(500).json({
-      success: false,
-      error: err.message,
-    });
-  }
-});
-
-// Webhook Logs
-app.get('/api/webhook/logs', (req, res) => {
-  res.json({ logs: webhookLogs });
-});
-
-// Logout & Clear Session
-app.post('/api/logout', async (req, res) => {
-  try {
-    if (sock) {
-      await sock.logout().catch(() => {});
-      sock.end();
-    }
-  } catch (e) {}
-
-  try {
-    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-  } catch (e) {}
-
-  connectionStatus = 'disconnected';
-  userInfo = null;
-  currentQR = null;
-  currentQRDataUrl = null;
-
-  broadcastSSE({ type: 'status', status: 'disconnected', reason: 'manual_logout' });
-  setTimeout(() => initWhatsApp(), 1500);
-
-  res.json({ success: true, message: 'Logged out. Initializing new QR code...' });
-});
-
-// ======================== DUKAN SHOPKEEPER & ORDER APIS ========================
-
-// Get AI Config
-app.get('/api/dukan/ai-config', (req, res) => {
-  const hasGroq = Boolean(process.env.GROQ_API_KEY && process.env.GROQ_API_KEY.trim());
-  res.json({
-    hasApiKey: hasGroq || Boolean(process.env.OPENROUTER_API_KEY && process.env.OPENROUTER_API_KEY.trim()),
-    model: hasGroq ? (process.env.GROQ_MODEL || 'qwen/qwen3.8-27b') : (process.env.OPENROUTER_MODEL || 'openrouter/free'),
-    provider: hasGroq ? 'Groq' : 'OpenRouter'
-  });
-});
-
-// Update AI Config (Save Groq or OpenRouter Key & Model)
-app.post('/api/dukan/ai-config', (req, res) => {
-  const { apiKey, model, provider } = req.body;
-  const isGroq = provider === 'Groq' || (apiKey && apiKey.trim().startsWith('gsk_'));
-
-  if (isGroq) {
-    if (apiKey !== undefined) process.env.GROQ_API_KEY = apiKey.trim();
-    if (model) process.env.GROQ_MODEL = model.trim();
-  } else {
-    if (apiKey !== undefined) process.env.OPENROUTER_API_KEY = apiKey.trim();
-    if (model) process.env.OPENROUTER_MODEL = model.trim();
-  }
-
-  // Persist to .env
-  try {
-    const envPath = path.resolve(process.cwd(), '.env');
-    let envContent = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
-
-    if (isGroq) {
-      if (envContent.includes('GROQ_API_KEY=')) {
-        envContent = envContent.replace(/GROQ_API_KEY=.*/g, `GROQ_API_KEY=${process.env.GROQ_API_KEY || ''}`);
-      } else {
-        envContent += `\nGROQ_API_KEY=${process.env.GROQ_API_KEY || ''}\n`;
-      }
-      if (envContent.includes('GROQ_MODEL=')) {
-        envContent = envContent.replace(/GROQ_MODEL=.*/g, `GROQ_MODEL=${process.env.GROQ_MODEL || 'qwen/qwen3.8-27b'}`);
-      } else {
-        envContent += `\nGROQ_MODEL=${process.env.GROQ_MODEL || 'qwen/qwen3.8-27b'}\n`;
-      }
-    } else {
-      if (envContent.includes('OPENROUTER_API_KEY=')) {
-        envContent = envContent.replace(/OPENROUTER_API_KEY=.*/g, `OPENROUTER_API_KEY=${process.env.OPENROUTER_API_KEY || ''}`);
-      } else {
-        envContent += `\nOPENROUTER_API_KEY=${process.env.OPENROUTER_API_KEY || ''}\n`;
-      }
-      if (envContent.includes('OPENROUTER_MODEL=')) {
-        envContent = envContent.replace(/OPENROUTER_MODEL=.*/g, `OPENROUTER_MODEL=${process.env.OPENROUTER_MODEL || 'openrouter/free'}`);
-      } else {
-        envContent += `\nOPENROUTER_MODEL=${process.env.OPENROUTER_MODEL || 'openrouter/free'}\n`;
-      }
-    }
-
-    fs.writeFileSync(envPath, envContent);
-  } catch (err) {
-    console.error('Failed to update .env:', err.message);
-  }
-
-  const hasGroq = Boolean(process.env.GROQ_API_KEY && process.env.GROQ_API_KEY.trim());
-  res.json({
-    success: true,
-    hasApiKey: hasGroq || Boolean(process.env.OPENROUTER_API_KEY && process.env.OPENROUTER_API_KEY.trim()),
-    model: hasGroq ? (process.env.GROQ_MODEL || 'qwen/qwen3.8-27b') : (process.env.OPENROUTER_MODEL || 'openrouter/free'),
-    provider: hasGroq ? 'Groq' : 'OpenRouter'
-  });
-});
-
-// Test AI Connection (Groq or OpenRouter)
-app.post('/api/dukan/ai-test', async (req, res) => {
-  const groqKey = (process.env.GROQ_API_KEY || '').trim();
-  const groqModel = (process.env.GROQ_MODEL || 'qwen/qwen3.8-27b').trim();
-  const openRouterKey = (process.env.OPENROUTER_API_KEY || '').trim();
-  const openRouterModel = (process.env.OPENROUTER_MODEL || 'openrouter/free').trim();
-
-  if (groqKey) {
-    try {
-      const startTime = Date.now();
-      const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${groqKey}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          model: groqModel,
-          messages: [
-            { role: 'system', content: 'You are Bhaiya from Dukan shop. Reply in 1 warm sentence in Hinglish.' },
-            { role: 'user', content: 'Bhaiya, Maggi hai kya?' }
-          ],
-          temperature: 0.6,
-          max_completion_tokens: 100,
-          top_p: 0.95
-        })
-      });
-
-      const data = await response.json();
-      const durationMs = Date.now() - startTime;
-
-      if (!response.ok) {
-        return res.status(response.status).json({
-          success: false,
-          error: data.error?.message || `HTTP ${response.status}`,
-          durationMs
+      if (sanitized.body.stream && upstream.ok && upstream.body) {
+        res.status(upstream.status);
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('X-Accel-Buffering', 'no');
+        // Headers arrived inside the deadline; the body is now bounded by
+        // the client-disconnect abort, the idle timer armed below (L18),
+        // and the stream error handlers.
+        clearTimeout(timer);
+        const upstreamStream = Readable.fromWeb(upstream.body);
+        // Idle bound on the body stream (L18): reset on every upstream chunk
+        // (via the redaction transform); on expiry abort the upstream fetch
+        // and end the client response. The 3A error handlers below are
+        // preserved — a destroy may surface through them, which is fine.
+        let idleTimer = null;
+        let redactionStream;
+        const armIdleTimer = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) stream idle for ${AI_SSE_IDLE_TIMEOUT_MS}ms; aborting upstream`);
+            try { ctrl.abort(new Error('AI upstream stream idle timeout')); } catch {}
+            try { upstreamStream.destroy(); } catch {}
+            try { redactionStream?.destroy(); } catch {}
+            if (!res.writableEnded && !res.destroyed) { try { res.end(); } catch {} }
+          }, AI_SSE_IDLE_TIMEOUT_MS);
+          idleTimer.unref?.();
+        };
+        redactionStream = createSseRedactionStream(armIdleTimer);
+        let streamCleaned = false;
+        const cleanupStream = () => {
+          if (streamCleaned) return;
+          streamCleaned = true;
+          clearTimeout(timer);
+          if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+          clientCtrl.signal.removeEventListener?.('abort', onClientAbort);
+          res.off('error', onStreamError);
+        };
+        const onStreamError = (streamErr) => {
+          console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) stream error:`, streamErr?.message || streamErr);
+          cleanupStream();
+          try { upstreamStream.destroy(); } catch {}
+          try { redactionStream.destroy(); } catch {}
+          if (!res.writableEnded && !res.destroyed) { try { res.end(); } catch {} }
+        };
+        upstreamStream.on('error', onStreamError);
+        redactionStream.on('error', onStreamError);
+        res.on('error', onStreamError);
+        const onResClose = () => {
+          cleanupStream();
+          try { ctrl.abort(); } catch {}
+          try { upstreamStream.destroy(); } catch {}
+        };
+        res.once('close', onResClose);
+        res.once('finish', () => {
+          cleanupStream();
+          res.off('close', onResClose);
         });
+        armIdleTimer();
+        upstreamStream.pipe(redactionStream).pipe(res);
+        streamingHandedOff = true;
+        return;
       }
 
-      const reply = data.choices?.[0]?.message?.content || 'No text returned';
-      return res.json({
-        success: true,
-        model: groqModel,
-        provider: 'Groq',
-        reply,
-        durationMs
-      });
+      const rawText = await upstream.text();
+      if (upstream.ok) {
+        let hasUsableContent = true;
+        try {
+          const parsed = JSON.parse(rawText);
+          const content = parsed?.choices?.[0]?.message?.content;
+          if (typeof content === 'string' && !content.trim()) {
+            hasUsableContent = false;
+          }
+        } catch {
+          // Non-JSON ok response is passed through as-is
+        }
+        if (hasUsableContent) {
+          res.status(upstream.status);
+          res.setHeader('Content-Type', contentType);
+          res.send(sanitizeAiRawText(rawText));
+          return;
+        }
+        console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) returned empty content; trying fallback.`);
+        lastStatus = 502;
+        lastText = sanitizeAiRawText(rawText);
+        lastContentType = contentType;
+        continue;
+      }
+
+      console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) HTTP ${upstream.status}`);
+      lastStatus = upstream.status;
+      lastText = sanitizeAiRawText(rawText);
+      lastContentType = contentType;
     } catch (err) {
-      return res.status(500).json({ success: false, error: err.message });
+      console.warn(`[AI Proxy] ${candidate.provider} (${candidate.model}) failed:`, err?.message || err);
+      if (clientCtrl.signal.aborted) break;
+    } finally {
+      if (!streamingHandedOff) {
+        clearTimeout(timer);
+        clientCtrl.signal.removeEventListener?.('abort', onClientAbort);
+      }
     }
   }
 
-  if (!openRouterKey) {
-    return res.status(400).json({ success: false, error: 'No Groq or OpenRouter API key configured yet.' });
-  }
-
-  try {
-    const startTime = Date.now();
-    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${openRouterKey}`,
-        'HTTP-Referer': 'http://localhost:3000',
-        'X-Title': 'Dukan AI Assistant',
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        model: openRouterModel,
-        messages: [
-          { role: 'system', content: 'You are Bhaiya from Dukan shop. Reply in 1 warm sentence in Hinglish.' },
-          { role: 'user', content: 'Bhaiya, Maggi hai kya?' }
-        ],
-        max_tokens: 60
-      })
-    });
-
-    const data = await response.json();
-    const durationMs = Date.now() - startTime;
-
-    if (!response.ok) {
-      return res.status(response.status).json({
-        success: false,
-        error: data.error?.message || `HTTP ${response.status}`,
-        durationMs
-      });
+  res.off('close', onClientClose);
+  if (!res.headersSent) {
+    res.status(lastStatus);
+    if (lastText) {
+      res.setHeader('Content-Type', lastContentType);
+      res.send(lastText);
+    } else {
+      res.json({ error: 'ai_upstream_failed' });
     }
-
-    const reply = data.choices?.[0]?.message?.content || 'No text returned';
-    res.json({
-      success: true,
-      model: openRouterModel,
-      provider: 'OpenRouter',
-      reply,
-      durationMs
-    });
-  } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Get Catalog
-app.get('/api/dukan/catalog', (req, res) => {
-  res.json({ catalog: dukanCatalog.getAll() });
+registerWhatsappOpsRoutes(app, {
+  rootEnvPath: ROOT_ENV_PATH,
+  authDir: AUTH_DIR,
+  getSock: () => sock,
+  getStatus: () => connectionStatus,
+  getQr: () => ({ dataUrl: currentQRDataUrl, raw: currentQR }),
+  getUserInfo: () => userInfo,
+  getWebhookUrl: () => n8nWebhookUrl,
+  setWebhookUrl: (url) => { n8nWebhookUrl = url; },
+  getWebhookLogs: () => webhookLogs,
+  clearSessionState: () => {
+    connectionStatus = 'disconnected';
+    userInfo = null;
+    currentQR = null;
+    currentQRDataUrl = null;
+  },
+  restartPairing: restartWhatsAppPairing,
+  initWhatsApp,
+  formatJid,
+  broadcastSSE,
+  evictAuthToken: apiAuth.evict,
+  scheduleReconnect: scheduleSocketReconnect,
+  endSocket: endCurrentSocket,
 });
 
-// Bulk Sync Catalog from Shopkeeper POS
-app.post('/api/dukan/catalog/sync', (req, res) => {
-  const { products } = req.body;
-  if (!products || !Array.isArray(products)) {
-    return res.status(400).json({ error: 'Array of products is required' });
+registerDukanOrderRoutes(app, {
+  getSock: () => sock,
+  broadcastSSE,
+  mirrorOrderQuietly,
+});
+
+// Max simultaneous SSE connections per user (L3). Browsers/tabs reconnect;
+// without a cap a buggy client (or a leaked tab farm) accumulates unbounded
+// sockets + heartbeat intervals. Over the cap the OLDEST connection for
+// that user is dropped (it reconnects and re-inits) rather than refusing
+// the newest tab outright.
+export const MAX_SSE_CLIENTS_PER_USER = 5;
+
+function dropOldestSseClientFor(userKey) {
+  for (const candidate of sseClients) {
+    if (String(candidate.userId || 'anon') !== userKey) continue;
+    sseClients.delete(candidate);
+    if (candidate.heartbeat) { try { clearInterval(candidate.heartbeat); } catch {} }
+    try { candidate.res?.end?.(); } catch {}
+    return true;
   }
-  const updatedCatalog = dukanCatalog.syncFromStore(products);
-  broadcastSSE({ type: 'dukan_catalog_updated' });
-  console.log(`[Dukan Catalog] Synced ${updatedCatalog.length} products from store.`);
-  res.json({ success: true, count: updatedCatalog.length, catalog: updatedCatalog });
-});
-
-// Add Product to Catalog
-app.post('/api/dukan/catalog', (req, res) => {
-  const { name, category, price, unit, inStock } = req.body;
-  if (!name || !price) {
-    return res.status(400).json({ error: 'Name and price are required' });
-  }
-  const item = dukanCatalog.addProduct({ name, category, price, unit, inStock });
-  broadcastSSE({ type: 'dukan_catalog_updated' });
-  res.json({ success: true, product: item });
-});
-
-// Update Product
-app.put('/api/dukan/catalog/:id', (req, res) => {
-  const updated = dukanCatalog.updateProduct(req.params.id, req.body);
-  if (!updated) return res.status(404).json({ error: 'Product not found' });
-  broadcastSSE({ type: 'dukan_catalog_updated' });
-  res.json({ success: true, product: updated });
-});
-
-// Delete Product
-app.delete('/api/dukan/catalog/:id', (req, res) => {
-  const ok = dukanCatalog.deleteProduct(req.params.id);
-  broadcastSSE({ type: 'dukan_catalog_updated' });
-  res.json({ success: ok });
-});
-
-// Get Orders — scoped to the requesting account. `?scope=all` is the operator
-// console's explicit cross-shop view; an unowned/unidentified request gets [].
-app.get('/api/dukan/orders', (req, res) => {
-  res.json({ orders: selectOrders(ordersQueryFor(req)) });
-});
-
-// Get Dukan Stats
-app.get('/api/dukan/stats', (req, res) => {
-  const all = selectOrders(ordersQueryFor(req));
-  const pending = all.filter(o => o.status === 'PENDING').length;
-  const accepted = all.filter(o => o.status === 'ACCEPTED' || o.status === 'PREPARING' || o.status === 'OUT_FOR_DELIVERY').length;
-  const delivered = all.filter(o => o.status === 'DELIVERED').length;
-  const totalRevenue = all
-    .filter(o => o.status === 'DELIVERED' || o.status === 'ACCEPTED' || o.status === 'OUT_FOR_DELIVERY')
-    .reduce((sum, o) => sum + (o.totalAmount || 0), 0);
-
-  res.json({
-    totalOrders: all.length,
-    pending,
-    accepted,
-    delivered,
-    totalRevenue,
-    catalogItems: dukanCatalog.getAll().length
-  });
-});
-
-// Accept Order
-app.post('/api/dukan/orders/:id/accept', async (req, res) => {
-  const existing = dukanOrders.getById(req.params.id);
-  if (!existing) return res.status(404).json({ error: 'Order not found' });
-  if (dukanOrders.isFinalStatus(existing.status)) {
-    return res.status(409).json({ error: 'order_already_final', status: existing.status });
-  }
-  const order = dukanOrders.updateStatus(req.params.id, 'ACCEPTED');
-  if (!order) return res.status(404).json({ error: 'Order not found' });
-
-  // Notify customer on WhatsApp
-  try {
-    await notifyCustomer(sock, order, 'accepted');
-  } catch (e) {
-    console.error('Failed to notify customer of acceptance:', e.message);
-  }
-
-  await mirrorOrderQuietly(order);
-  broadcastSSE({ type: 'dukan_order_updated', order });
-  console.log(`[Dukan] Order #${order.id} ACCEPTED by shopkeeper.`);
-  res.json({ success: true, order });
-});
-
-// Out for Delivery / At Doorstep
-app.post('/api/dukan/orders/:id/ready', async (req, res) => {
-  const existing = dukanOrders.getById(req.params.id);
-  if (!existing) return res.status(404).json({ error: 'Order not found' });
-  if (dukanOrders.isFinalStatus(existing.status)) {
-    return res.status(409).json({ error: 'order_already_final', status: existing.status });
-  }
-  const order = dukanOrders.updateStatus(req.params.id, 'OUT_FOR_DELIVERY');
-  if (!order) return res.status(404).json({ error: 'Order not found' });
-
-  if (sock && order.customerJid) {
-    try {
-      await notifyCustomer(sock, order, 'atPickup');
-      console.log(`[Dukan] Sent doorstep notification for Order #${order.id} to ${order.customerJid}`);
-    } catch (e) {
-      console.error('Failed to notify customer of delivery partner at doorstep:', e.message);
-    }
-
-    // Order conversation is over, so close the bot chat now instead of leaving it
-    // open for the full 12-minute idle window. Another order needs a fresh "/hey".
-    dukanBot.closeConversation(order.customerJid);
-  }
-
-  await mirrorOrderQuietly(order);
-  broadcastSSE({ type: 'dukan_order_updated', order });
-  res.json({ success: true, order });
-});
-
-// Mark Delivered
-app.post('/api/dukan/orders/:id/delivered', async (req, res) => {
-  const existing = dukanOrders.getById(req.params.id);
-  if (!existing) return res.status(404).json({ error: 'Order not found' });
-  if (dukanOrders.isFinalStatus(existing.status)) {
-    return res.status(409).json({ error: 'order_already_final', status: existing.status });
-  }
-  const order = dukanOrders.updateStatus(req.params.id, 'DELIVERED');
-  if (!order) return res.status(404).json({ error: 'Order not found' });
-
-  if (sock && order.customerJid) {
-    try {
-      await notifyCustomer(sock, order, 'delivered');
-      console.log(`[Dukan] Sent delivered notification for Order #${order.id} to ${order.customerJid}`);
-    } catch (e) {
-      console.error('Failed to notify customer of delivery completion:', e.message);
-    }
-
-    dukanBot.closeConversation(order.customerJid);
-  }
-
-  await mirrorOrderQuietly(order);
-  broadcastSSE({ type: 'dukan_order_updated', order });
-  res.json({ success: true, order });
-});
-
-// Reject Order
-app.post('/api/dukan/orders/:id/reject', async (req, res) => {
-  const existing = dukanOrders.getById(req.params.id);
-  if (!existing) return res.status(404).json({ error: 'Order not found' });
-  if (dukanOrders.isFinalStatus(existing.status)) {
-    return res.status(409).json({ error: 'order_already_final', status: existing.status });
-  }
-  const reason = req.body.reason || 'Item temporarily unavailable';
-  const order = dukanOrders.updateStatus(req.params.id, 'REJECTED', { rejectReason: reason });
-  if (!order) return res.status(404).json({ error: 'Order not found' });
-
-  if (sock && order.customerJid) {
-    try {
-      await notifyCustomer(sock, order, 'rejected', { reason });
-    } catch (e) {
-      console.error('Failed to notify customer of rejection:', e.message);
-    }
-
-    dukanBot.closeConversation(order.customerJid);
-  }
-
-  await mirrorOrderQuietly(order);
-  broadcastSSE({ type: 'dukan_order_updated', order });
-  res.json({ success: true, order });
-});
+  return false;
+}
 
 // Server-Sent Events (SSE) for Real-Time Updates
 app.get('/events', apiAuth.run, (req, res) => {
@@ -1152,33 +1289,52 @@ app.get('/events', apiAuth.run, (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
 
-  sseClients.add(res);
+  const client = {
+    res,
+    userId: req.auth?.userId || null,
+    isOperator: Boolean(req.auth?.isOperator),
+    heartbeat: null,
+  };
+  const clientKey = String(client.userId || 'anon');
+  let sameUserCount = 0;
+  for (const other of sseClients) {
+    if (String(other.userId || 'anon') === clientKey) sameUserCount += 1;
+  }
+  while (sameUserCount >= MAX_SSE_CLIENTS_PER_USER && dropOldestSseClientFor(clientKey)) {
+    sameUserCount -= 1;
+  }
+  sseClients.add(client);
 
-  // Send initial state immediately
+  // Only operators receive the linked WhatsApp user details, QR code, and webhook config.
+  const operatorUser = userInfo ? { name: userInfo.name, phone: userInfo.phone } : null;
   res.write(
     `data: ${JSON.stringify({
       type: 'init',
       status: connectionStatus,
-      // Authenticated stream, so the linked account may be named here. The
-      // public /api/status deliberately carries none of this.
-      user: userInfo ? { name: userInfo.name, phone: userInfo.phone } : null,
-      qr: currentQRDataUrl,
-      n8nWebhookUrl,
+      user: client.isOperator ? operatorUser : null,
+      qr: client.isOperator ? currentQRDataUrl : null,
+      n8nWebhookUrl: client.isOperator ? n8nWebhookUrl : '',
     })}\n\n`
   );
 
-  // Heartbeat ping every 25s
+  // Heartbeat ping every 25s. A failed write means the socket is gone:
+  // clear the interval (stored on the client so the L3 cap-drop can clear
+  // it too), drop the client, and end the response.
   const heartbeat = setInterval(() => {
     try {
       res.write(': ping\n\n');
     } catch (e) {
       clearInterval(heartbeat);
+      if (client.heartbeat === heartbeat) client.heartbeat = null;
+      sseClients.delete(client);
+      try { res.end(); } catch {}
     }
   }, 25000);
+  client.heartbeat = heartbeat;
 
   req.on('close', () => {
     clearInterval(heartbeat);
-    sseClients.delete(res);
+    sseClients.delete(client);
   });
 });
 
@@ -1186,7 +1342,7 @@ app.get('/events', apiAuth.run, (req, res) => {
 installPosRoutes(app, DIST_DIR);
 
 // Start Server & WhatsApp Socket
-app.listen(PORT, () => {
+httpServer = app.listen(PORT, () => {
   console.log(`\n======================================================`);
   console.log(`🚀 WhatsApp Baileys + n8n Bridge running!`);
   console.log(`📱 POS app:       http://localhost:${PORT}`);
@@ -1196,4 +1352,97 @@ app.listen(PORT, () => {
   console.log(`======================================================\n`);
 
   initWhatsApp();
+
+  // Background Supabase Order-Status Bridge: ensures mobile/MCP status changes
+  // dispatch customer WhatsApp updates (and new MCP orders fire FCM pushes) even
+  // when the mobile tunnel was temporarily unreachable during tap/swipe.
+  if (process.env.NODE_ENV !== 'test' && registryStatus() === 'configured') {
+    const cloudBridge = createCloudStatusBridge({
+      localOrders: dukanOrders,
+      onNewOrderPush: async (newCloudOrder) => {
+        await sendNewOrderPush(newCloudOrder);
+        broadcastSSE({ type: 'dukan_new_order', order: newCloudOrder });
+      },
+      onOrderUpdated: (updatedOrder) => {
+        broadcastSSE({ type: 'dukan_order_updated', order: updatedOrder });
+      },
+    });
+    let bridgeBusy = false;
+    const pollBridge = async () => {
+      if (shuttingDown || bridgeBusy || connectionStatus !== 'connected' || !sock) return;
+      bridgeBusy = true;
+      try {
+        const rows = await fetchRecentOrdersForBridge(80);
+        if (rows) {
+          const out = await cloudBridge.processSnapshot({ rows, sock });
+          if (out.notifiedCount > 0) {
+            console.log(`[CloudBridge] Dispatched ${out.notifiedCount} customer WhatsApp status update(s).`);
+          }
+        }
+      } catch (err) {
+        console.warn('[CloudBridge] Poll warning:', err?.message || err);
+      } finally {
+        bridgeBusy = false;
+      }
+    };
+    setTimeout(() => void pollBridge(), 3000);
+    bridgeInterval = setInterval(() => void pollBridge(), 5000);
+  }
 });
+
+// Graceful shutdown on SIGTERM/SIGINT: flush the stores (the chat/message
+// store's flush forces its debounced write), stop the status bridge, end
+// the Baileys socket, close HTTP (ending SSE clients first so close() can
+// complete), then exit. Idempotent — a second signal is ignored — and a
+// forced exit after 3s guarantees the process goes away even if a socket
+// or timer refuses to drain.
+async function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  cancelScheduledReconnect();
+  socketGeneration += 1;
+  console.log(`\n[Shutdown] ${signal} received — flushing stores and closing...`);
+  const forceExit = setTimeout(() => {
+    console.warn('[Shutdown] Graceful close timed out; forcing exit.');
+    process.exit(0);
+  }, 3000);
+
+  for (const flushStore of [store, dukanOrders, dukanCatalog]) {
+    try {
+      flushStore.flush?.();
+    } catch (err) {
+      console.warn('[Shutdown] Store flush failed:', err?.message || err);
+    }
+  }
+
+  if (bridgeInterval) {
+    clearInterval(bridgeInterval);
+    bridgeInterval = null;
+  }
+
+  try {
+    const closingSock = sock;
+    sock = null;
+    closingSock?.end?.();
+  } catch {}
+
+  for (const client of [...sseClients]) {
+    try { client.res.end(); } catch {}
+  }
+  sseClients.clear();
+
+  if (!httpServer) {
+    clearTimeout(forceExit);
+    process.exit(0);
+    return;
+  }
+  httpServer.close(() => {
+    clearTimeout(forceExit);
+    process.exit(0);
+  });
+  try {
+    httpServer.closeIdleConnections?.();
+  } catch {}
+}
+process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => void gracefulShutdown('SIGINT'));

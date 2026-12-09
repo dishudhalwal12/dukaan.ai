@@ -31,6 +31,10 @@ import {
   extractStatedQuantity,
   looksLikeAddress,
   mentionsProduct,
+  asksPermissionAboutChange,
+  deterministicReplyFallback,
+  validateReply,
+  cartDeliveryAddress,
   reconcileMissedActions,
   dukanBot,
 } from './dukanBot.js';
@@ -407,5 +411,221 @@ ok('Test 26: closeConversation silences a post-delivery "thank you"', () => {
   assert.strictEqual(dukanBot.shouldEngage(jid, 'ok'), false, 'nothing else may re-engage either');
   assert.strictEqual(dukanBot.shouldEngage(jid, '/hey'), true, '"/hey" still starts a new order');
 });
+
+// Test 27 (H-B5): permission suppression needs a permission phrase ABOUT the
+// change in the same sentence — a bare "?" anywhere no longer suppresses.
+ok('Test 27: asksPermissionAboutChange only fires for permission about the change', () => {
+  assert.strictEqual(asksPermissionAboutChange('Shall I add 2 Maggi to your cart?'), true);
+  assert.strictEqual(asksPermissionAboutChange('Would you like me to add it?'), true);
+  assert.strictEqual(asksPermissionAboutChange('Want me to add 2 Maggi?'), true);
+  assert.strictEqual(asksPermissionAboutChange('Adding 2 Maggi for you. Anything else?'), false, 'a bare trailing question is not permission');
+  assert.strictEqual(asksPermissionAboutChange('Added 2 Maggi. Would you like anything else?'), false);
+  assert.strictEqual(asksPermissionAboutChange('I have added the Maggi. Should I place your order?'), false, 'asking about placement is not asking about the add');
+  assert.strictEqual(asksPermissionAboutChange('Added 2 Maggi for you.'), false);
+  assert.strictEqual(asksPermissionAboutChange(''), false);
+});
+
+// Test 28 (H-B5): the safety net now fires behind a bare "?" but still stands
+// down when the model genuinely asks before adding (shop connected both ways).
+ok('Test 28: reconcile fires despite a bare "?", not despite a real permission ask', () => {
+  resetAllContext();
+  const jid = JID('reconcile-bare-q');
+  activeShops.set(jid, {
+    shopId: 'local',
+    shopName: 'Dukaan Store',
+    userId: 'dev-owner',
+    catalog: dukanCatalog.getAll(),
+  });
+  const fired = reconcileMissedActions('add 2 maggi please', 'Adding 2 Maggi for you. Anything else?', [], jid, 'T', '0', null);
+  assert.ok(fired && fired.cart, 'a bare "?" must not suppress the safety net');
+  assert.strictEqual(fired.cart.items.length, 1);
+  assert.strictEqual(fired.cart.items[0].quantity, 2);
+
+  const asked = reconcileMissedActions('2 maggi please', 'Shall I add 2 Maggi to your cart?', [], jid, 'T', '0', null);
+  assert.strictEqual(asked, null, 'a real permission question must not change the cart');
+  assert.strictEqual(customerCarts.get(jid).items[0].quantity, 2, 'cart untouched by the suppressed turn');
+
+  customerCarts.delete(jid);
+  activeShops.delete(jid);
+});
+
+// Test 29 (H-B5): mentionsProduct checks every name token and the item
+// keywords (incl. multi-word phrases), while generic descriptors still name
+// nothing — the no-invented-products guard from Test 24/25 is preserved.
+ok('Test 29: mentionsProduct matches name tokens and keywords, not generic words', () => {
+  const amul = { name: 'Amul Taaza Milk', keywords: ['milk', 'doodh', 'amul', 'taaza'] };
+  assert.strictEqual(mentionsProduct('taaza doodh dena', amul), true, 'second name token counts');
+  assert.strictEqual(mentionsProduct('doodh bhej do', amul), true, 'keyword counts');
+  const tea = { name: 'Red Label Tea (Chai Patti)', keywords: ['tea', 'chai', 'chai patti', 'red label'] };
+  assert.strictEqual(mentionsProduct('chai patti dena', tea), true, 'multi-word keyword phrase counts');
+  const eggs = { name: 'Farm Fresh Eggs', keywords: ['egg', 'eggs', 'ande'] };
+  assert.strictEqual(mentionsProduct('ande dena', eggs), true, 'non-first keyword counts');
+  const soap = {
+    name: 'Lifebuoy Total 10 Germ Protection Soap (125g)',
+    keywords: ['lifebuoy total 10 germ protection soap (125g)', 'lifebuoy', 'soap'],
+  };
+  assert.strictEqual(mentionsProduct('just 2 maggi total, remove nothing', soap), false, 'generic "total" still names nothing');
+  assert.strictEqual(mentionsProduct('add 2 lifebuoy soap', soap), true);
+  assert.strictEqual(mentionsProduct('anything', null), false);
+});
+
+// Test 30 (M9): the deterministic fallback is sendable and catalog-grounded.
+ok('Test 30: deterministicReplyFallback is grounded, else the canned line', () => {
+  const grounded = deterministicReplyFallback('maggi chahiye', dukanCatalog.getAll());
+  assert.ok(/maggi/i.test(grounded), 'fallback lists real catalog matches');
+  assert.strictEqual(validateReply(grounded).ok, true, 'fallback must pass the reply gate');
+  const canned = deterministicReplyFallback('maggi chahiye', []);
+  assert.strictEqual(canned, 'Got it. What else do you need?');
+  assert.strictEqual(validateReply(canned).ok, true);
+});
+
+// Test 31 (M11): explicit confirm with no address anywhere refuses, keeps the
+// cart, and prompts; once an address exists the same confirm places the order.
+{
+  assert.strictEqual(cartDeliveryAddress({ deliveryAddress: 'Address not specified' }), '', 'the old sentinel counts as missing');
+  assert.strictEqual(cartDeliveryAddress({ deliveryAddress: '', location: { fullDescription: 'Model Town pin' } }), 'Model Town pin');
+  assert.strictEqual(cartDeliveryAddress({ deliveryAddress: '  House 1  ' }), 'House 1');
+
+  const maggi = dukanCatalog.search('maggi')[0];
+  assert.ok(maggi);
+  const jid = JID('confirm-no-address');
+  activeShops.set(jid, {
+    shopId: 'local',
+    shopName: 'Dukaan Store',
+    userId: 'dev-owner',
+    catalog: dukanCatalog.getAll(),
+  });
+  customerCarts.set(jid, {
+    items: [{ id: maggi.id, name: maggi.name, price: maggi.price, unit: maggi.unit, quantity: 2, total: maggi.price * 2 }],
+    totalAmount: maggi.price * 2,
+    customerName: 'Tester',
+    deliveryAddress: '',
+    location: null,
+    updatedAt: Date.now(),
+    status: 'staged',
+  });
+
+  const refused = await dukanBot.handleMessage(
+    { remoteJid: jid, text: 'confirm', from: '919999999901', pushName: 'Tester' },
+    null,
+    null
+  );
+  assert.strictEqual(refused.newOrder, null, 'no order may be created without an address');
+  assert.ok(/delivery address/i.test(refused.reply), 'the customer is asked for the address');
+  assert.ok(customerCarts.has(jid), 'the cart stays intact for the next turn');
+  assert.strictEqual(customerCarts.get(jid).items.length, 1);
+
+  customerCarts.get(jid).deliveryAddress = 'House 12, Test Street, Model Town, Jaipur';
+  const placed = await dukanBot.handleMessage(
+    { remoteJid: jid, text: 'confirm', from: '919999999901', pushName: 'Tester' },
+    null,
+    null
+  );
+  assert.ok(placed.newOrder, 'with an address saved the same confirm places the order');
+  assert.strictEqual(placed.newOrder.deliveryAddress, 'House 12, Test Street, Model Town, Jaipur');
+  assert.strictEqual(placed.newOrder.totalAmount, maggi.price * 2);
+
+  customerCarts.delete(jid);
+  activeShops.delete(jid);
+  passed++;
+  console.log('✓ Test 31: explicit confirm refuses without an address and keeps the cart');
+}
+
+// Test 32 (Batch 7, salvaged from scripts/test_hinglish_short_messages.js #2):
+// Hinglish item queries resolve deterministically through the offline
+// catalog fallback, with no AI call. Only items the default catalog actually
+// stocks are asserted — the orphan's Amul Gold ₹66, tel/dahi/lal mirch/
+// colgate/sugar-free queries target products the default catalog does not
+// carry, so they were dropped with the file.
+ok('Test 32: Hinglish queries ground in the catalog fallback (doodh/ande/chai patti)', () => {
+  const catalog = dukanCatalog.getAll();
+  const doodh = deterministicReplyFallback('doodh hai kya?', catalog);
+  assert.ok(doodh.includes('Amul Taaza Milk') && doodh.includes('₹27'), '"doodh" resolves to Amul Taaza Milk ₹27');
+  const ande = deterministicReplyFallback('ande hain kya?', catalog);
+  assert.ok(ande.includes('Farm Fresh Eggs') && ande.includes('₹42'), '"ande" resolves to Farm Fresh Eggs ₹42');
+  const chai = deterministicReplyFallback('chai patti ka rate batao', catalog);
+  assert.ok(chai.includes('Red Label Tea') && chai.includes('₹110'), '"chai patti" resolves to Red Label Tea ₹110 first');
+});
+
+// Test 33 (Batch 7, salvaged from test_hinglish_short_messages.js #7): the
+// exact shortform "rehne do" is the deterministic cancel. The orphan's longer
+// "rehne do bhai abhi nahi chahiye" does not match the explicit-cancel regex
+// and falls to the model path, so it was dropped with the file.
+{
+  const jid = JID('hinglish-rehne-do');
+  activeShops.set(jid, {
+    shopId: 'local',
+    shopName: 'Dukaan Store',
+    userId: 'dev-owner',
+    catalog: dukanCatalog.getAll(),
+  });
+  customerCarts.set(jid, {
+    items: [{ id: 'p1', name: 'Maggi 2-Minute Noodles', price: 15, quantity: 2, total: 30 }],
+    totalAmount: 30,
+    customerName: 'Tester',
+    deliveryAddress: '',
+    location: null,
+    updatedAt: Date.now(),
+    status: 'staged',
+  });
+  const res = await dukanBot.handleMessage(
+    { remoteJid: jid, text: 'rehne do', from: '919999999932', pushName: 'Tester' },
+    null,
+    null
+  );
+  assert.strictEqual(res.newOrder, null, 'cancelling creates no order');
+  assert.ok(res.reply.includes('cart is cleared'), 'the customer is told the cart is cleared');
+  assert.strictEqual(customerCarts.has(jid), false, 'the staged cart is gone');
+  activeShops.delete(jid);
+  passed++;
+  console.log('✓ Test 33: Hinglish "rehne do" clears the cart deterministically');
+}
+
+// Test 34 (Batch 7, salvaged from test_hinglish_short_messages.js #8/#9/#10):
+// a hypothetical-cancel question must not cancel or order, a negative
+// "nahi abhi confirm mat karna" must not order, and the exact affirmative
+// "haan bhej do" places the order. The orphan's longer affirmative
+// ("haan bhej do confirm hai") does not match the explicit-confirm regex and
+// falls to the model path, so only the exact shortform is asserted; the
+// "Policy Explanation" wording exists nowhere in production code.
+{
+  const jid = JID('hinglish-confirm');
+  activeShops.set(jid, {
+    shopId: 'local',
+    shopName: 'Dukaan Store',
+    userId: 'dev-owner',
+    catalog: dukanCatalog.getAll(),
+  });
+  const maggi = dukanCatalog.search('maggi')[0];
+  assert.ok(maggi);
+  customerCarts.set(jid, {
+    items: [{ id: maggi.id, name: maggi.name, price: maggi.price, unit: maggi.unit, quantity: 2, total: maggi.price * 2 }],
+    totalAmount: maggi.price * 2,
+    customerName: 'Tester',
+    deliveryAddress: 'House 12, Test Street, Model Town, Jaipur',
+    location: null,
+    updatedAt: Date.now(),
+    status: 'staged',
+  });
+  const send = (text) => dukanBot.handleMessage({ remoteJid: jid, text, from: '919999999933', pushName: 'Tester' }, null, null);
+
+  const hypo = await send('agar order cancel karein to kya hota hai?');
+  assert.strictEqual(hypo.newOrder, null, 'asking about cancelling places no order');
+  assert.ok(customerCarts.has(jid), 'asking about cancelling keeps the cart');
+
+  const negative = await send('nahi abhi confirm mat karna');
+  assert.strictEqual(negative.newOrder, null, 'a negative confirmation places no order');
+  assert.ok(customerCarts.has(jid), 'a negative confirmation keeps the cart');
+
+  const placed = await send('haan bhej do');
+  assert.ok(placed.newOrder, 'the exact affirmative places the order');
+  assert.strictEqual(placed.newOrder.totalAmount, maggi.price * 2);
+  assert.ok(placed.reply.includes(`#${placed.newOrder.id}`), 'the confirmation carries the order id');
+  assert.strictEqual(customerCarts.has(jid), false, 'the cart is consumed by the order');
+
+  activeShops.delete(jid);
+  passed++;
+  console.log('✓ Test 34: Hinglish hypo-cancel keeps the cart, negative confirm orders nothing, "haan bhej do" orders');
+}
 
 console.log(`\n✓✓ ALL ${passed} TRIGGER GATE TESTS PASSED`);

@@ -5,22 +5,27 @@
  * cannot know: the caller's IP (hashed, never stored) and the geography derived
  * from it.
  *
- * No service-role key is used or needed. The function acts AS THE CALLER, with
- * their access token, so the insert is subject to the same row-level security as
- * a write from the app: `user_id` is taken from the verified token and a caller
- * cannot file a session under another shop.
+ * The caller is authenticated with their own token (anon client + getUser),
+ * and `user_id` is taken from that verified identity — never from the body —
+ * so a caller cannot file a session under another shop. The WRITE itself uses
+ * the service role (Batch 4, H-M6): the ip-derived / client_ip_hash block and
+ * captured_by are server-only columns, and the provenance trigger on
+ * device_sessions strips them from any authenticated-role write. Using the
+ * service key here is safe precisely because authentication already happened
+ * above and the only identity in the row is the verified token's.
  *
  * The request body is untrusted and is filtered to the client-owned columns
- * before it reaches the table.
+ * before it reaches the table. Writes are throttled per verified user.
  *
  * Deploy:  supabase functions deploy capture-session
- * No secrets to set — SUPABASE_URL and SUPABASE_ANON_KEY are injected by the
- * platform, and the caller's own token authorises the write.
+ * No secrets to set — SUPABASE_URL, SUPABASE_ANON_KEY and
+ * SUPABASE_SERVICE_ROLE_KEY are injected by the platform.
  */
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import {
   buildServerFields,
+  createUserWindowLimiter,
   extractClientIp,
   lookupIpGeo,
   pickSessionColumns,
@@ -38,6 +43,11 @@ function json(body: unknown, status = 200): Response {
     headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
   });
 }
+
+// Per-verified-user throttle (Batch 4): a session is one row per app load, so
+// 30/min is generous headroom that still stops a token flooding the table
+// (and the ip-api lookup behind it). In-memory per warm instance, capped.
+const rateLimited = createUserWindowLimiter({ maxPerWindow: 30, windowMs: 60_000, maxKeys: 5000 });
 
 Deno.serve(async (request: Request): Promise<Response> => {
   if (request.method === 'OPTIONS') {
@@ -68,6 +78,18 @@ Deno.serve(async (request: Request): Promise<Response> => {
     return json({ error: 'unauthorized' }, 401);
   }
 
+  if (rateLimited(userData.user.id)) {
+    return json({ error: 'too many requests' }, 429);
+  }
+
+  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+  if (!serviceRoleKey) {
+    return json({ error: 'edge function is not configured' }, 500);
+  }
+  const admin = createClient(supabaseUrl, serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+
   let payload: unknown;
   try {
     payload = await request.json();
@@ -82,7 +104,7 @@ Deno.serve(async (request: Request): Promise<Response> => {
 
   const serverFields = await buildServerFields(extractClientIp(request.headers), lookupIpGeo);
 
-  const { error: writeError } = await supabase.from('device_sessions').upsert(
+  const { error: writeError } = await admin.from('device_sessions').upsert(
     {
       ...session,
       ...serverFields,
@@ -93,7 +115,10 @@ Deno.serve(async (request: Request): Promise<Response> => {
   );
 
   if (writeError) {
-    return json({ error: writeError.message }, 400);
+    // Raw PostgREST text (constraint names, column lists) is an operator
+    // detail; the collector only needs to know the save did not land.
+    console.warn('capture-session write failed:', writeError.message);
+    return json({ error: 'could not save session' }, 400);
   }
 
   return json({ ok: true, captured_by: 'edge_function' });

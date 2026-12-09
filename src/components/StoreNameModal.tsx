@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { XIcon } from './Icons.tsx';
+import { useAndroidBackClose } from '../utils/mobileViewport.ts';
 
 interface StoreNameModalProps {
   isOpen: boolean;
@@ -10,6 +11,7 @@ interface StoreNameModalProps {
 const StoreNameModal: React.FC<StoreNameModalProps> = ({ isOpen, onClose, onSave }) => {
   const [name, setName] = useState('');
   const [error, setError] = useState('');
+  useAndroidBackClose(isOpen, onClose);
 
   useEffect(() => {
     // Reset form when opening
@@ -38,7 +40,7 @@ const StoreNameModal: React.FC<StoreNameModalProps> = ({ isOpen, onClose, onSave
         aria-hidden="true"
       />
       <div
-        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-50 transform transition-transform duration-300 ease-in-out ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
+        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-50 transform transition-transform duration-300 ease-in-out max-h-[calc(100dvh-env(safe-area-inset-top)-var(--kb-height,0px)-12px)] overflow-y-auto overscroll-contain pb-[calc(1.25rem+env(safe-area-inset-bottom)+var(--kb-height,0px))] ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="store-name-modal-title"
@@ -47,7 +49,7 @@ const StoreNameModal: React.FC<StoreNameModalProps> = ({ isOpen, onClose, onSave
           <h3 id="store-name-modal-title" className="text-lg font-bold text-white">
             Set Your Store Name
           </h3>
-          <button onClick={onClose} className="text-neutral-400 hover:text-white" aria-label="Close">
+          <button onClick={onClose} className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center text-neutral-400 hover:text-white" aria-label="Close">
             <XIcon className="w-6 h-6" />
           </button>
         </div>
@@ -59,7 +61,7 @@ const StoreNameModal: React.FC<StoreNameModalProps> = ({ isOpen, onClose, onSave
         <form onSubmit={(e) => { e.preventDefault(); handleSave(); }} className="space-y-4">
           <div>
             <label htmlFor="store-name" className="text-sm font-medium text-neutral-400">Store Name</label>
-            <input id="store-name" type="text" value={name} onChange={e => setName(e.target.value)} placeholder="e.g. Sunil's Kirana Store" className="w-full bg-[#2D2D2D] mt-1 text-white rounded-md p-2 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
+            <input id="store-name" type="text" value={name} onChange={e => setName(e.target.value)} placeholder="e.g. Sunil's Kirana Store" className="w-full bg-[#2D2D2D] mt-1 text-white text-base rounded-md p-2.5 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
           </div>
 
           {error && <p className="text-sm text-red-400">{error}</p>}

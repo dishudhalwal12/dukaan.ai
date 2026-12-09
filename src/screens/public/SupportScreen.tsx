@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import PublicShell, { PublicSection } from '../../components/PublicShell.tsx';
 import { setPageMeta } from '../../utils/pageMeta.ts';
 import { formatWhatsAppNumber, normaliseWhatsAppNumber } from '../../config/support.ts';
+import { isTauri, openExternalUrl } from '../../utils/nativeBridge.ts';
 
 /**
  * Support page, also the contact URL a store reviewer will open.
@@ -34,6 +35,7 @@ const SupportScreen: React.FC = () => {
           {SUPPORT_EMAIL && (
             <a
               href={`mailto:${SUPPORT_EMAIL}`}
+              onClick={(e) => { if (isTauri()) { e.preventDefault(); void openExternalUrl(`mailto:${SUPPORT_EMAIL}`); } }}
               className="rounded-xl bg-[#E6E6FA] px-4 py-2.5 text-sm font-bold text-black hover:opacity-90"
             >
               Email {SUPPORT_EMAIL}
@@ -44,6 +46,7 @@ const SupportScreen: React.FC = () => {
               href={`https://wa.me/${SUPPORT_WHATSAPP}`}
               target="_blank"
               rel="noreferrer"
+              onClick={(e) => { if (isTauri()) { e.preventDefault(); void openExternalUrl(`https://wa.me/${SUPPORT_WHATSAPP}`); } }}
               className="rounded-xl border border-neutral-700 px-4 py-2.5 text-sm font-bold text-neutral-200 hover:bg-neutral-800"
             >
               WhatsApp {formatWhatsAppNumber(SUPPORT_WHATSAPP)}

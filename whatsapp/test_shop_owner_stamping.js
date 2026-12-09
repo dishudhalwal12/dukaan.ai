@@ -58,13 +58,27 @@ console.log('✓ Test 1b Passed: registry owner is required, never invented');
 console.log('\nTest 2: CREATE_ORDER stamps the matched shop owner');
 withShop('owner-42');
 const jsonReply =
-  '```json\n{"action":"CREATE_ORDER","items":[{"name":"Parle-G Biscuits","quantity":2}]}\n```';
+  '```json\n{"action":"CREATE_ORDER","deliveryAddress":"Test Street 1","items":[{"name":"Parle-G Biscuits","quantity":2}]}\n```';
 const parsed = parseOpenRouterReply(jsonReply, jid, '919999999999', 'Cust', 'confirm', null);
 assert.ok(parsed.newOrder, 'order should be created');
 assert.strictEqual(parsed.newOrder.userId, 'owner-42', 'order must carry the shop owner');
 assert.strictEqual(dukanOrders.getByOwner('owner-42').length, 1, 'owner sees the order');
 assert.deepStrictEqual(dukanOrders.getByOwner('someone-else'), [], 'a different account sees nothing');
 console.log('✓ Test 2 Passed: bot order is owned by the matched shop');
+
+// ── Test 2b: legacy CREATE_ORDER without any address → refused (M11 parity) ──
+console.log('\nTest 2b: CREATE_ORDER with no delivery address anywhere is refused');
+{
+  withShop('owner-42'); // Test 2's order closed the conversation (shop included)
+  const noAddress = parseOpenRouterReply(
+    '```json\n{"action":"CREATE_ORDER","items":[{"name":"Parle-G Biscuits","quantity":1}]}\n```',
+    jid, '919999999999', 'Cust', 'confirm', null
+  );
+  assert.strictEqual(noAddress.newOrder, null, 'no address anywhere → no order');
+  assert.ok(/delivery address/.test(noAddress.reply), 'reply asks for the address');
+  assert.strictEqual(dukanOrders.getByOwner('owner-42').length, 1, 'refusal created nothing');
+  console.log('✓ Test 2b Passed: legacy parser obeys the address rule');
+}
 
 // ── Test 3: no matched shop → NO order is created (fail closed) ───────────────
 // Ruling (T6): an order with no owner is visible to nobody on a shared backend,

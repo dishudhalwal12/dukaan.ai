@@ -111,7 +111,7 @@ ok('an unreachable auth endpoint leaves traffic on the configured key');
 const verifier = {
   async verifyAccessToken(token) {
     if (token !== 'good-token') throw new OAuthError('invalid_token', 'bad token');
-    return { token, clientId: 'c', scopes: [], expiresAt: Math.floor(Date.now() / 1000) + 3600, extra: { userId: 'u1' } };
+    return { token, clientId: 'c', scopes: ['dukan:read', 'dukan:write'], expiresAt: Math.floor(Date.now() / 1000) + 3600, extra: { userId: 'u1' } };
   },
 };
 
@@ -141,8 +141,10 @@ const brokenHandler = createFetchHandler(handlerConfig(), {
 const brokenHealth = await brokenHandler.fetch(new Request('http://localhost:8787/health'));
 const brokenHealthBody = await brokenHealth.json();
 assert.strictEqual(brokenHealth.status, 200, 'liveness stays 200 so /health can still be read');
-assert.strictEqual(brokenHealthBody.supabaseKey, 'invalid');
-assert.match(brokenHealthBody.warning || '', /SUPABASE_ANON_KEY/);
+// Batch 4 (L3): /health no longer publishes the anon-key verdict (recon on an
+// unauthenticated endpoint). The probe still protects the MCP path below.
+assert.strictEqual(brokenHealthBody.supabaseKey, undefined, 'health does not name the key verdict');
+assert.ok(!('warning' in brokenHealthBody), 'health carries no config warning');
 assert.ok(!JSON.stringify(brokenHealthBody).includes(rotatedKey), '/health never echoes a key');
 
 const blocked = await brokenHandler.fetch(
@@ -163,7 +165,7 @@ const healedHandler = createFetchHandler(handlerConfig({ anonKeys: [rotatedKey, 
   fetchImpl: async (url, init) => new Response('{}', { status: init?.headers?.apikey === validKey ? 200 : 401 }),
 });
 const healedHealth = await (await healedHandler.fetch(new Request('http://localhost:8787/health'))).json();
-assert.strictEqual(healedHealth.supabaseKey, 'ok', 'the fallback copy healed the deployment');
+assert.strictEqual(healedHealth.supabaseKey, undefined, 'health stays minimal even when the fallback key works');
 
 const initAllowed = await healedHandler.fetch(
   new Request('http://localhost:8787/mcp', {
@@ -189,7 +191,7 @@ const injected = createFetchHandler(handlerConfig(), {
   },
 });
 const injectedHealth = await (await injected.fetch(new Request('http://localhost:8787/health'))).json();
-assert.strictEqual(injectedHealth.supabaseKey, 'skipped');
+assert.strictEqual(injectedHealth.supabaseKey, undefined);
 ok('tests that inject a repo never trigger a key probe');
 
 // ── 5. A mid-life failure is still translated for the assistant ────────────

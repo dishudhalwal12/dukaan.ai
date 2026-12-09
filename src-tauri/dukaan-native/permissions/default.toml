@@ -1,0 +1,11 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = "Allows reading Android FCM push token and native mobile device telemetry"
+permissions = [
+  "allow-get-fcm-token",
+  "allow-get-mobile-device-info",
+  "allow-get-notification-status",
+  "allow-open-notification-settings",
+  "allow-consume-pending-notification-nav",
+]

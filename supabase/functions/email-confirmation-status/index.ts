@@ -30,19 +30,37 @@
  *
  * The throttle is best-effort: it lives in one warm instance's memory and is
  * reset by a cold start, so it bounds a burst and does not prevent enumeration.
- * If enumeration ever matters, the fix is not a bigger limit — it is to stop
- * keying the answer on an arbitrary address, e.g. hand the waiting device a
- * nonce at signup that the server can look up instead.
+ *
+ * ## Batch 4 (audit H-M4): no bearer token, on purpose
+ *
+ * This function previously required a bearer token whose verified email
+ * matched the queried address — which made it unreachable for exactly the
+ * session-less device it exists for (an unconfirmed user HAS no session, so
+ * the intended caller always got 401). The decision taken in the 2026-12-10
+ * fix plan is to restore the original unauthenticated design and say so
+ * plainly: anyone holding the public anon key can learn whether an arbitrary
+ * address has a confirmed account here. That is a weak email-enumeration
+ * oracle. It is bounded, not eliminated, by one boolean in the response, a
+ * shape check before any database touch, the service-role-only RPC, and the
+ * capped per-IP/per-email throttle below. If enumeration ever matters, the
+ * fix is a signup nonce keyed lookup — not a bigger limit.
  *
  * Deploy:  supabase functions deploy email-confirmation-status
- * Needs:   supabase/email_confirmation.sql applied (the RPC it calls).
+ * Needs:   migrations/2026-12-10_mcp_email_confirmation_rpc.sql applied (the
+ *          RPC; supabase/email_confirmation.sql carries the same definition).
  * Secrets: none to set — SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are injected
  *          by the platform. The service role is required because the RPC is
  *          revoked from anon and authenticated.
  */
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
-import { callerKey, isLikelyEmail, normalizeEmail, parseConfirmedFlag } from './logic.ts';
+import {
+  callerKey,
+  createWindowLimiter,
+  isLikelyEmail,
+  normalizeEmail,
+  parseConfirmedFlag,
+} from './logic.ts';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -59,18 +77,10 @@ function json(body: unknown, status = 200): Response {
 
 // Best-effort throttle, keyed on the hop the platform appended (see callerKey).
 // One instance's memory, reset by a cold start: it bounds a burst, it does not
-// prevent enumeration.
-const WINDOW_MS = 60_000;
-const MAX_PER_WINDOW = 30;
-const hits = new Map<string, number[]>();
-
-function rateLimited(key: string): boolean {
-  const now = Date.now();
-  const recent = (hits.get(key) ?? []).filter((at) => now - at < WINDOW_MS);
-  recent.push(now);
-  hits.set(key, recent);
-  return recent.length > MAX_PER_WINDOW;
-}
+// prevent enumeration. The key map is capped (oldest evicted) so a caller
+// spraying distinct IPs/emails cannot grow a warm instance without bound; the
+// `unknown` bucket is shared by every caller with no usable forwarded-for.
+const rateLimited = createWindowLimiter({ maxPerWindow: 30, windowMs: 60_000, maxKeys: 5000 });
 
 Deno.serve(async (request: Request): Promise<Response> => {
   if (request.method === 'OPTIONS') {
@@ -81,7 +91,7 @@ Deno.serve(async (request: Request): Promise<Response> => {
   }
 
   const caller = callerKey(request.headers.get('x-forwarded-for'));
-  if (rateLimited(caller)) {
+  if (rateLimited(`ip:${caller}`)) {
     return json({ error: 'too many requests' }, 429);
   }
 
@@ -94,9 +104,12 @@ Deno.serve(async (request: Request): Promise<Response> => {
 
   const email = (payload as { email?: unknown })?.email;
   if (!isLikelyEmail(email)) {
-    // Not a lookup failure, and not the caller's business to distinguish: an
-    // address that cannot exist is simply not a confirmed account.
-    return json({ confirmed: false });
+    return json({ error: 'invalid email' }, 400);
+  }
+
+  const normalized = normalizeEmail(email);
+  if (rateLimited(`email:${normalized}`)) {
+    return json({ error: 'too many requests' }, 429);
   }
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL');
@@ -110,7 +123,7 @@ Deno.serve(async (request: Request): Promise<Response> => {
   });
 
   const { data, error } = await admin.rpc('is_email_confirmed', {
-    p_email: normalizeEmail(email),
+    p_email: normalized,
   });
 
   if (error) {

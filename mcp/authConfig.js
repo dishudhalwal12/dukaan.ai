@@ -11,6 +11,40 @@ export function normaliseIssuer(issuer) {
   return String(issuer || '').trim().replace(/\/+$/, '');
 }
 
+export const DEFAULT_MCP_SCOPES = ['dukan:read', 'dukan:write'];
+// Only the `dukan:` scopes exist. The legacy `commerce:*` aliases were dropped
+// (Batch 4, L1): advertising or accepting scopes that nothing issues only
+// widens the accepted-token surface without granting anyone anything real.
+export const READ_MCP_SCOPES = new Set(['dukan:read', 'dukan:write']);
+export const WRITE_MCP_SCOPES = new Set(['dukan:write']);
+export const MUTATING_MCP_TOOLS = new Set([
+  'remember_location',
+  'forget_location',
+  'save_customer_profile',
+  'save_address',
+  'delete_address',
+  'quote_order',
+  'place_order',
+  'cancel_order',
+]);
+
+export function requiresWriteScope(rpcPayload) {
+  const entries = Array.isArray(rpcPayload) ? rpcPayload : rpcPayload ? [rpcPayload] : [];
+  for (const item of entries) {
+    if (item?.method === 'tools/call') {
+      const toolName = String(item?.params?.name || '');
+      if (MUTATING_MCP_TOOLS.has(toolName)) return true;
+    }
+  }
+  return false;
+}
+
+export function hasRequiredScopes(grantedScopes, writeRequired = false) {
+  const list = Array.isArray(grantedScopes) ? grantedScopes : [];
+  const allowedSet = writeRequired ? WRITE_MCP_SCOPES : READ_MCP_SCOPES;
+  return list.some((s) => allowedSet.has(String(s || '').trim()));
+}
+
 /**
  * Builds the RFC 9728 document.
  *
@@ -24,7 +58,7 @@ export function normaliseIssuer(issuer) {
 export function protectedResourceMetadata({
   resourceUrl,
   issuer,
-  scopes = ['openid', 'email', 'profile'],
+  scopes = DEFAULT_MCP_SCOPES,
   documentationUrl,
   allowInsecure = false,
 }) {

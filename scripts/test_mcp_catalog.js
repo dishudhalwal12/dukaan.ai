@@ -20,6 +20,20 @@ assert.strictEqual(parsePriceToPaise(''), null);
 assert.strictEqual(parsePriceToPaise('free'), null);
 assert.strictEqual(parsePriceToPaise(-5), null);
 assert.strictEqual(parsePriceToPaise(0), null);
+// Batch 4 (M1): the anchored parser must not invent a price from free text.
+// The old strip-everything-but-digits read "₹40 for 2" as ₹402.
+assert.strictEqual(parsePriceToPaise('₹40 for 2'), null, 'a second number after the amount is not part of the price');
+assert.strictEqual(parsePriceToPaise('40 for 2'), null);
+assert.strictEqual(parsePriceToPaise('2x40'), null, 'pack math is not a price');
+assert.strictEqual(parsePriceToPaise('40.5.5'), null, 'a second decimal point is garbage, not 40.55');
+assert.strictEqual(parsePriceToPaise('$40'), null, 'an unrecognised currency symbol is not a rupees price');
+assert.strictEqual(parsePriceToPaise('40 dollars'), null);
+assert.strictEqual(parsePriceToPaise('₹40 per piece'), null, 'a unit word after the amount is not part of the price');
+assert.strictEqual(parsePriceToPaise('abc40def'), null);
+assert.strictEqual(parsePriceToPaise('₹40/-'), 4000, 'the Indian /- suffix stays a real price');
+assert.strictEqual(parsePriceToPaise('Rs. 40'), 4000);
+assert.strictEqual(parsePriceToPaise('40 rupees'), 4000);
+assert.strictEqual(parsePriceToPaise('MRP ₹30'), 3000);
 ok('parsePriceToPaise accepts real catalog prices and rejects nonsense');
 
 assert.strictEqual(formatRupees(2700), '₹27');

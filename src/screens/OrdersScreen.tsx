@@ -6,6 +6,7 @@ import Card from '../components/Card.tsx';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
 import { useBusinessLabel } from '../hooks/useBusinessLabel.ts';
 import VirtualDemoOrderCard, { DemoOrderStep } from '../components/Walkthrough/VirtualDemoOrderCard.tsx';
+import { getStoredShopUpiDetails } from '../utils/upi.ts';
 
 const OrdersHeader: React.FC = () => {
     const label = useBusinessLabel('ORDERS');
@@ -19,6 +20,7 @@ const OrdersHeader: React.FC = () => {
 const TimeAgo: React.FC<{ timestamp: string }> = ({ timestamp }) => {
   const formattedTime = useMemo(() => {
     const date = new Date(timestamp);
+    if (!timestamp || Number.isNaN(date.getTime())) return 'Just now';
     const now = new Date();
 
     const diffSeconds = Math.floor((now.getTime() - date.getTime()) / 1000);
@@ -83,7 +85,7 @@ const OrderCard: React.FC<{ order: Order; onClick: () => void }> = ({ order, onC
                 </div>
                 <p className="text-neutral-300 font-semibold">{order.customer?.name ?? 'Walk-in Customer'}</p>
                 <p className="text-neutral-400 text-sm mt-1 truncate">
-                    {order.items.map(i => `${i.quantity}x ${i.name}`).join(', ')}
+                    {(Array.isArray(order.items) ? order.items : []).map(i => `${i.quantity}x ${i.name}`).join(', ')}
                 </p>
                 <div className="flex justify-between items-end mt-3">
                     <div>
@@ -106,6 +108,8 @@ interface OrdersScreenProps {
     isWalkthroughActive?: boolean;
     demoStep: DemoOrderStep;
     onDemoAdvance: (next: DemoOrderStep) => void;
+    focusedOrderId?: string | null;
+    onConsumeFocusedOrder?: () => void;
 }
 
 const OrdersScreen: React.FC<OrdersScreenProps> = ({ 
@@ -115,18 +119,42 @@ const OrdersScreen: React.FC<OrdersScreenProps> = ({
   isWalkthroughActive = false,
   demoStep,
   onDemoAdvance,
+  focusedOrderId,
+  onConsumeFocusedOrder,
 }) => {
   const [activeFilter, setActiveFilter] = useState<OrderStatus>(OrderStatus.NEW);
-  const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
+  // Only the id is stored: the modal is driven by the live row from
+  // `orders`, so a poll/SSE status change (accept, customer cancel, …)
+  // is reflected immediately instead of acting on a stale snapshot.
+  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
+  const selectedOrder = selectedOrderId
+    ? orders.find((o) => o.id === selectedOrderId) ?? null
+    : null;
   const { t } = useLanguage();
+
+  useEffect(() => {
+    if (!focusedOrderId) return;
+    const match = orders.find((o) => o.id === focusedOrderId);
+    if (!match) return;
+    if (isNewOrder(match.status)) setActiveFilter(OrderStatus.NEW);
+    else if (isPreparingGroup(match.status)) setActiveFilter(OrderStatus.PREPARING);
+    else setActiveFilter(OrderStatus.COMPLETED);
+    setSelectedOrderId(match.id);
+    onConsumeFocusedOrder?.();
+  }, [focusedOrderId, orders, onConsumeFocusedOrder]);
 
   useEffect(() => {
     onModalStateChange(!!selectedOrder);
   }, [selectedOrder, onModalStateChange]);
 
+  // The selected row vanished (account switch/reset): close, don't pin a ghost.
+  useEffect(() => {
+    if (selectedOrderId && !selectedOrder) setSelectedOrderId(null);
+  }, [selectedOrderId, selectedOrder]);
+
   const handleUpdateStatus = (orderId: string, status: OrderStatus) => {
     onUpdateStatus(orderId, status);
-    setSelectedOrder(null);
+    setSelectedOrderId(null);
   };
 
   const filteredOrders = useMemo(() => {
@@ -146,6 +174,9 @@ const OrdersScreen: React.FC<OrdersScreenProps> = ({
 
   const filters = [OrderStatus.NEW, OrderStatus.PREPARING, OrderStatus.COMPLETED];
   const demoVisible = isWalkthroughActive;
+  // This shop's own UPI details for the payment QR, as saved this session
+  // (the QR modal re-reads them when it opens, so a just-edited value applies).
+  const { upiId: shopUpiId, upiPayeeName: shopUpiPayeeName } = getStoredShopUpiDetails();
 
   return (
     <div>
@@ -178,7 +209,7 @@ const OrdersScreen: React.FC<OrdersScreenProps> = ({
         {filteredOrders.length > 0 ? (
             <div className="space-y-3">
                 {filteredOrders.map(order => (
-                    <OrderCard key={order.id} order={order} onClick={() => setSelectedOrder(order)} />
+                    <OrderCard key={order.id} order={order} onClick={() => setSelectedOrderId(order.id)} />
                 ))}
             </div>
         ) : (
@@ -214,11 +245,13 @@ const OrdersScreen: React.FC<OrdersScreenProps> = ({
       )}
 
        {selectedOrder && (
-          <OrderDetailsModal 
+          <OrderDetailsModal
             isOpen={!!selectedOrder}
-            onClose={() => setSelectedOrder(null)}
+            onClose={() => setSelectedOrderId(null)}
             order={selectedOrder}
             onUpdateStatus={handleUpdateStatus}
+            shopUpiId={shopUpiId}
+            shopUpiPayeeName={shopUpiPayeeName}
           />
         )}
     </div>

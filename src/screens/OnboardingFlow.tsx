@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
-import { withGeminiFailover } from '../utils/geminiClient.ts';
+import { callOpenRouter } from '../utils/openrouterClient.ts';
 import { saveBusinessProfileToCloud } from '../services/cloudSync.ts';
 import { businessPresets } from '../data/businessPresets.ts';
 import { sanitizeForPrompt } from '../utils/sanitize.ts';
@@ -24,11 +24,10 @@ const NameStep: React.FC<{ onNext: (name: string) => void }> = ({ onNext }) => {
   };
 
   return (
-    <div className="bg-[#1A1A1A] rounded-2xl p-8 max-w-sm w-full text-center shadow-lg">
+    <div className="bg-[#1A1A1A] rounded-2xl p-6 max-w-sm w-full text-center shadow-lg max-h-[calc(100dvh-env(safe-area-inset-top)-var(--kb-height,0px)-24px)] overflow-y-auto overscroll-contain">
       <h2 className="text-white text-2xl font-bold mb-6">What should we call you?</h2>
       <div className="mb-6">
         <input
-          autoFocus
           className="w-full bg-transparent border-t-0 border-x-0 border-b-2 border-neutral-600 text-white text-lg text-center py-2 focus:outline-none focus:ring-0 focus:border-[#E6E6FA] placeholder-neutral-400 transition-colors duration-300"
           placeholder="Enter your name"
           type="text"
@@ -76,13 +75,12 @@ const StoreDetailsStep: React.FC<{ onNext: (details: { storeName: string; storeC
   const canContinue = Boolean(storeName.trim() && storeCategory.trim());
 
   return (
-    <div className="bg-[#1A1A1A] rounded-2xl p-6 max-w-sm w-full text-center shadow-lg">
+    <div className="bg-[#1A1A1A] rounded-2xl p-6 max-w-sm w-full text-center shadow-lg max-h-[calc(100dvh-env(safe-area-inset-top)-var(--kb-height,0px)-24px)] overflow-y-auto overscroll-contain">
       <h2 className="text-white text-2xl font-bold mb-6">Set up your store</h2>
       <div className="space-y-6 text-left">
         <div>
           <label className="text-white font-bold" htmlFor="store-name">{t('label_store_name')}</label>
           <input
-            autoFocus
             className="w-full bg-transparent border-t-0 border-x-0 border-b-2 border-neutral-600 text-white text-lg py-2 focus:outline-none focus:ring-0 focus:border-[#E6E6FA] placeholder-neutral-400 transition-colors duration-300"
             id="store-name"
             placeholder={t('placeholder_store_name_example')}
@@ -144,7 +142,7 @@ const LanguageStep: React.FC<{ onNext: () => void }> = ({ onNext }) => {
   const { language, setLanguage, t } = useLanguage();
 
   return (
-    <div className="bg-[#1A1A1A] rounded-2xl p-6 max-w-sm w-full shadow-lg flex flex-col max-h-[80vh]">
+    <div className="bg-[#1A1A1A] rounded-2xl p-6 max-w-sm w-full shadow-lg flex flex-col max-h-[calc(100dvh-env(safe-area-inset-top)-var(--kb-height,0px)-24px)] overflow-y-auto overscroll-contain">
       <h2 className="text-white text-2xl font-bold mb-1 text-center">{t('onboarding_language_title')}</h2>
       <p className="text-neutral-400 text-xs text-center mb-4">{t('onboarding_language_hint')}</p>
 
@@ -332,14 +330,11 @@ Return ONLY this JSON, with no markdown and no explanation:
 {"questions":[{"type":"select","title":"string","options":["string"],"intent":"english_snake_case","subtext":"string","multiSelect":false}]}`;
 
         const response = await Promise.race([
-          withGeminiFailover((client) =>
-            client.models.generateContent({
-              contents: prompt,
-              config: {
-                responseMimeType: 'application/json',
-              },
-            })
-          ),
+          callOpenRouter({
+            contents: prompt,
+            config: { responseMimeType: 'application/json' },
+            timeoutMs: 10000,
+          }),
           new Promise<never>((_, reject) => {
             timeoutId = setTimeout(() => reject(new Error('questionnaire-timeout')), 10000);
           }),
@@ -482,20 +477,13 @@ Return format:
   ]
 }`;
 
-      const response = await withGeminiFailover((client) =>
-        client.models.generateContent({
-          contents: prompt,
-          config: { responseMimeType: 'application/json' },
-        })
-      );
+      const response = await callOpenRouter({
+        contents: prompt,
+        config: { responseMimeType: 'application/json' },
+      });
 
       if (response.text) {
-        let cleanText = response.text.trim();
-        if (cleanText.startsWith('```json')) cleanText = cleanText.substring(7);
-        if (cleanText.startsWith('```')) cleanText = cleanText.substring(3);
-        if (cleanText.endsWith('```')) cleanText = cleanText.substring(0, cleanText.length - 3);
-
-        const data = JSON.parse(cleanText);
+        const data = JSON.parse(response.text.trim());
 
         if (data && Array.isArray(data.catalog)) {
           // ── Schema validation: reject grocery-contaminated items ──────────
@@ -772,7 +760,7 @@ const OnboardingFlow: React.FC<OnboardingFlowProps> = ({ onComplete }) => {
 
 
   return (
-    <div className="fixed inset-0 bg-black bg-opacity-50 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+    <div className="fixed inset-0 bg-black bg-opacity-50 backdrop-blur-sm flex items-center justify-center p-4 pt-[max(1rem,env(safe-area-inset-top))] z-50 overflow-y-auto overscroll-contain pb-[calc(1rem+var(--kb-height,0px))]">
         {step === 'name' && <NameStep onNext={handleNameNext} />}
         {step === 'language' && <LanguageStep onNext={handleLanguageNext} />}
         {step === 'storeDetails' && <StoreDetailsStep onNext={handleStoreDetailsNext} />}

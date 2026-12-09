@@ -1,0 +1,16 @@
+{$DUKAAN_DOMAIN} {
+	encode gzip
+
+	# Server-Sent Events (/events): disable buffering so POS updates arrive live
+	@sse {
+		path /events
+	}
+	reverse_proxy @sse dukaan:5001 {
+		flush_interval -1
+		transport http {
+			read_timeout 0
+		}
+	}
+
+	reverse_proxy dukaan:5001
+}

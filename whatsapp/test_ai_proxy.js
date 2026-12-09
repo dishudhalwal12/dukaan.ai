@@ -2,10 +2,18 @@ import './test_setup_orders_file.js'; // pin the stores, blank the live credenti
 import assert from 'assert';
 import {
   buildUpstreamRequest,
+  buildOpenCodeRequest,
+  buildAiCandidateRequests,
+  resolveOpenCodeConfig,
+  OPENCODE_GO_BASE_URL,
+  DEFAULT_OPENCODE_MODEL,
   OPENROUTER_ENDPOINT,
   DEFAULT_UPSTREAM_MODEL,
   resolveModelConfig,
+  sanitizeAiProxyBody,
+  MAX_AI_PROXY_TOKENS,
 } from './aiProxy.js';
+import { searchInCatalog } from './dukanCatalog.js';
 
 console.log('--- RUNNING AI PROXY TESTS ---');
 let n = 0;
@@ -129,6 +137,112 @@ const base = {
   assert.doesNotThrow(() => JSON.parse(init.body), 'an empty request still builds a valid body');
   assert.strictEqual(init.headers.Authorization, 'Bearer ', 'an unconfigured key yields an empty bearer, not a crash');
   ok('an empty body and a missing key are handled without throwing');
+}
+
+// ── OpenCode Go & typo catalog matching ─────────────────────────────────────
+{
+  const oc = resolveOpenCodeConfig({ OPENCODE_API_KEY: 'oc_test', OPENCODE_MODEL: 'deepseek-v4.1-flash-free' });
+  assert.strictEqual(oc.baseUrl, OPENCODE_GO_BASE_URL);
+  assert.strictEqual(oc.model, DEFAULT_OPENCODE_MODEL, 'Go endpoint normalizes -free alias to live Go model id');
+
+  const req = buildOpenCodeRequest({
+    body: { model: 'attacker/expensive', api_key: 'bad', messages: [{ role: 'user', content: 'hi' }] },
+    apiKey: 'oc_test',
+    sessionId: 'sess-123',
+  });
+  assert.strictEqual(req.url, `${OPENCODE_GO_BASE_URL}/chat/completions`);
+  assert.strictEqual(req.init.headers['x-opencode-session'], 'sess-123');
+  const sent = JSON.parse(req.init.body);
+  assert.strictEqual(sent.model, DEFAULT_OPENCODE_MODEL);
+  assert.strictEqual(sent.api_key, undefined);
+  assert.strictEqual(sent.reasoning_effort, 'low');
+
+  const imgCandidates = buildAiCandidateRequests({
+    body: {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'bill' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAA' } }] },
+      ],
+    },
+    env: { OPENCODE_API_KEY: 'oc_test', OPENCODE_MODEL: 'deepseek-v4-pro', OPENROUTER_API_KEY: 'sk-or-test' },
+  });
+  assert.strictEqual(imgCandidates[0].provider, 'OpenCode Go');
+  assert.strictEqual(imgCandidates[0].model, 'deepseek-v4.1-flash', 'text-only model swaps to vision-capable Go model for bill images');
+
+  const typoHits = searchInCatalog(
+    [{ id: 'p1', name: 'Maggi 2-Minute Noodles', price: 15, inStock: true, keywords: ['maggi'] }],
+    'Magiie'
+  );
+  assert.strictEqual(typoHits.length, 1, 'typo "Magiie" fuzzy-matches Maggi');
+  ok('OpenCode Go routing, session header, vision routing, and typo matching verified');
+}
+
+// ── AI proxy request body sanitizer ──────────────────────────────────────────
+{
+  const badRole = sanitizeAiProxyBody({ messages: [{ role: 'tool', content: 'x' }] });
+  assert.strictEqual(badRole.ok, false, 'disallowed message role must be rejected');
+
+  const clean = sanitizeAiProxyBody({
+    messages: [{ role: 'user', content: 'hello' }],
+    model: 'attacker/model',
+    api_key: 'sk-attacker',
+    tools: [{ type: 'function' }],
+    max_tokens: 999999,
+    temperature: 7,
+    stream: true,
+  });
+  assert.strictEqual(clean.ok, true);
+  assert.strictEqual(clean.body.model, undefined);
+  assert.strictEqual(clean.body.api_key, undefined);
+  assert.strictEqual(clean.body.tools, undefined);
+  assert.strictEqual(clean.body.max_tokens, MAX_AI_PROXY_TOKENS);
+  assert.strictEqual(clean.body.temperature, 2);
+  assert.strictEqual(clean.body.stream, true);
+  ok('AI proxy sanitizer strips arbitrary fields and bounds tokens/temperature');
+}
+
+// ── vision deny policy (M15): free models never forced to allow ─────────────
+{
+  const imgBody = {
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'bill' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAA' } }] },
+    ],
+  };
+  const orCandidate = (env) =>
+    buildAiCandidateRequests({ body: imgBody, env }).find((c) => c.provider === 'OpenRouter');
+  const dataCollectionOf = (candidate) => JSON.parse(candidate.init.body).provider.data_collection;
+
+  // Default deny + only an OpenRouter key: the free vision default must be
+  // skipped entirely (no OpenCode key, Groq is text-only for images), so the
+  // caller fails closed instead of uploading the bill photo under 'allow'.
+  const deniedFree = buildAiCandidateRequests({ body: imgBody, env: { OPENROUTER_API_KEY: 'sk-or-test' } });
+  assert.strictEqual(orCandidate({ OPENROUTER_API_KEY: 'sk-or-test' }), undefined,
+    'under deny, the default :free vision candidate is skipped, not forced with allow');
+  assert.strictEqual(deniedFree.length, 0, 'no usable candidate remains — the route answers its existing 503 shape');
+
+  // A free-only fallback list under deny is likewise skipped.
+  assert.strictEqual(
+    orCandidate({ OPENROUTER_API_KEY: 'sk-or-test', AI_MODEL_FALLBACKS: 'some/vendor-vl:free' }),
+    undefined,
+    'a configured :free vision fallback is also skipped under deny'
+  );
+
+  // A paid vision model in the fallbacks is used, still under deny.
+  const paid = orCandidate({
+    OPENROUTER_API_KEY: 'sk-or-test',
+    AI_MODEL_FALLBACKS: 'google/gemini-2.0-flash-001,some/vendor-vl:free',
+  });
+  assert.ok(paid, 'a non-free vision fallback gives a deny-compliant candidate');
+  assert.strictEqual(paid.model, 'google/gemini-2.0-flash-001');
+  assert.strictEqual(dataCollectionOf(paid), 'deny', 'paid vision candidate keeps data_collection=deny');
+  assert.ok(!(JSON.parse(paid.init.body).models || []).some((m) => /:free$/.test(m)),
+    'free fallbacks are stripped from the models list under deny');
+
+  // Allow mode is unchanged: the free vision default runs with allow.
+  const allowed = orCandidate({ OPENROUTER_API_KEY: 'sk-or-test', AI_DATA_COLLECTION: 'allow' });
+  assert.ok(allowed, 'AI_DATA_COLLECTION=allow keeps the free vision candidate');
+  assert.match(allowed.model, /:free$/, 'allow mode still defaults to the free vision model');
+  assert.strictEqual(dataCollectionOf(allowed), 'allow', 'allow mode sends data_collection=allow for the free model');
+  ok('vision deny policy: free candidates are skipped under deny, paid vision honoured, allow mode unchanged');
 }
 
 console.log('\n========================================');

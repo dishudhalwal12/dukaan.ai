@@ -1,8 +1,13 @@
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Order, OrderStatus } from '../types.ts';
 import { XIcon, WhatsAppIcon } from './Icons.tsx';
+import { isTauri, openExternalUrl } from '../utils/nativeBridge.ts';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
+import { useSwipeToAccept } from '../hooks/useSwipeToAccept.ts';
+import { useAndroidBackClose } from '../utils/mobileViewport.ts';
+import { isNewOrder } from '../utils/orderStatus.ts';
+import { isPlausibleWhatsAppNumber, toWhatsAppDigits } from '../utils/phone.ts';
 import UpiQrCodeModal from './UpiQrCodeModal.tsx';
 
 interface OrderDetailsModalProps {
@@ -10,24 +15,36 @@ interface OrderDetailsModalProps {
   onClose: () => void;
   order: Order;
   onUpdateStatus: (orderId: string, status: OrderStatus) => void;
+  /** The shop's own UPI ID for the payment QR; falls back to the device-stored value in the QR modal. */
+  shopUpiId?: string | null;
+  shopUpiPayeeName?: string | null;
 }
 
-const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, order, onUpdateStatus }) => {
+const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, order, onUpdateStatus, shopUpiId, shopUpiPayeeName }) => {
   const [timeLeft, setTimeLeft] = useState(600); 
   const [showQrModal, setShowQrModal] = useState(false);
+  useAndroidBackClose(isOpen && !showQrModal, onClose);
   const timerIntervalRef = useRef<number | null>(null);
   const { t } = useLanguage();
 
-  // Swipe refs to avoid re-renders during swipe gesture
-  const isSwipingRef = useRef(false);
-  const swipeStartXRef = useRef(0);
-  const swipeDeltaRef = useRef(0);
-  const sliderRef = useRef<HTMLDivElement>(null);
-  const handleRef = useRef<HTMLDivElement>(null);
   const onUpdateStatusRef = useRef(onUpdateStatus);
   useEffect(() => {
     onUpdateStatusRef.current = onUpdateStatus;
   }, [onUpdateStatus]);
+
+  // The live order as last rendered. The auto-reject timer re-checks this
+  // at fire time: the order may have been accepted (here or remotely)
+  // after the interval was armed, and a stale NEW must never reject it.
+  const orderRef = useRef(order);
+  useEffect(() => {
+    orderRef.current = order;
+  }, [order]);
+
+  const { sliderRef, handleRef, handleSwipeStart } = useSwipeToAccept({
+    enabled: Boolean(isOpen && order.status === OrderStatus.NEW),
+    resetKey: `${order.id}:${order.status}`,
+    onAccept: () => onUpdateStatusRef.current(order.id, OrderStatus.PREPARING),
+  });
 
   useEffect(() => {
     const mainElement = document.querySelector('main');
@@ -54,7 +71,9 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
         setTimeLeft(prev => {
           if (prev <= 1) {
             clearInterval(timerIntervalRef.current!);
-            onUpdateStatusRef.current(order.id, OrderStatus.REJECTED);
+            if (isNewOrder(orderRef.current?.status)) {
+              onUpdateStatusRef.current(orderRef.current.id, OrderStatus.REJECTED);
+            }
             return 0;
           }
           return prev - 1;
@@ -69,101 +88,6 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
     };
   }, [isOpen, order.id, order.status]);
 
-  const getClientX = useCallback((e: MouseEvent | TouchEvent | React.MouseEvent | React.TouchEvent): number =>
-    'touches' in e ? e.touches[0].clientX : e.clientX, []);
-
-  const handleSwipeMove = useCallback((e: MouseEvent | TouchEvent) => {
-    if (!isSwipingRef.current) return;
-    if (e.cancelable) e.preventDefault();
-
-    const currentX = getClientX(e);
-    let delta = currentX - swipeStartXRef.current;
-
-    if (sliderRef.current && handleRef.current) {
-        const sliderWidth = sliderRef.current.offsetWidth;
-        const handleWidth = handleRef.current.offsetWidth;
-        const maxSwipe = sliderWidth - handleWidth;
-        delta = Math.max(0, Math.min(delta, maxSwipe));
-        swipeDeltaRef.current = delta;
-        handleRef.current.style.transform = `translateX(${delta}px)`;
-        const textElement = sliderRef.current.querySelector('p');
-        if (textElement) {
-            const opacity = Math.max(0, 1 - (delta / (sliderWidth * 0.6)));
-            textElement.style.opacity = `${opacity}`;
-        }
-    }
-  }, [getClientX]);
-
-  const handleSwipeEnd = useCallback(() => {
-    window.removeEventListener('mousemove', handleSwipeMove);
-    window.removeEventListener('touchmove', handleSwipeMove);
-    window.removeEventListener('mouseup', handleSwipeEnd);
-    window.removeEventListener('touchend', handleSwipeEnd);
-
-    if (!isSwipingRef.current) return;
-    isSwipingRef.current = false;
-
-    if (sliderRef.current && handleRef.current) {
-        const acceptanceThreshold = sliderRef.current.offsetWidth * 0.5;
-        if (swipeDeltaRef.current > acceptanceThreshold) {
-            // Animate success then update
-            if (handleRef.current && sliderRef.current) {
-                const maxSwipe = sliderRef.current.offsetWidth - handleRef.current.offsetWidth;
-                handleRef.current.style.transition = 'transform 0.2s ease-out';
-                handleRef.current.style.transform = `translateX(${maxSwipe}px)`;
-            }
-            setTimeout(() => {
-                onUpdateStatusRef.current(order.id, OrderStatus.PREPARING);
-            }, 200);
-        } else {
-            // Animate back to start
-            if (handleRef.current) {
-                handleRef.current.style.transition = 'transform 0.3s cubic-bezier(0.25, 0.8, 0.25, 1)';
-                handleRef.current.style.transform = 'translateX(0px)';
-            }
-            const textElement = sliderRef.current.querySelector('p');
-            if (textElement) {
-                textElement.style.transition = 'opacity 0.3s cubic-bezier(0.25, 0.8, 0.25, 1)';
-                textElement.style.opacity = '1';
-            }
-        }
-    }
-  }, [order.id, handleSwipeMove]);
-
-  const handleSwipeStart = useCallback((e: React.MouseEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
-    if (order.status !== OrderStatus.NEW || isSwipingRef.current) return;
-    
-    if (handleRef.current) {
-        handleRef.current.style.transition = 'none';
-    }
-    if (sliderRef.current) {
-        const textElement = sliderRef.current.querySelector('p');
-        if (textElement) {
-            textElement.style.transition = 'none';
-        }
-    }
-
-    swipeStartXRef.current = getClientX(e);
-    isSwipingRef.current = true;
-    swipeDeltaRef.current = 0;
-
-    window.addEventListener('mousemove', handleSwipeMove);
-    window.addEventListener('touchmove', handleSwipeMove, { passive: false });
-    window.addEventListener('mouseup', handleSwipeEnd);
-    window.addEventListener('touchend', handleSwipeEnd);
-  }, [order.status, getClientX, handleSwipeMove, handleSwipeEnd]);
-
-  useEffect(() => {
-    return () => {
-        if (isSwipingRef.current) {
-            window.removeEventListener('mousemove', handleSwipeMove);
-            window.removeEventListener('touchmove', handleSwipeMove);
-            window.removeEventListener('mouseup', handleSwipeEnd);
-            window.removeEventListener('touchend', handleSwipeEnd);
-        }
-    };
-  }, [handleSwipeMove, handleSwipeEnd]);
-
   const handlePaymentDone = () => {
     setShowQrModal(false);
     onUpdateStatus(order.id, OrderStatus.COMPLETED);
@@ -171,11 +95,11 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
 
   if (!isOpen) return null;
 
-  const getWhatsAppUrl = () => {
-      const number = (order.customer?.whatsappNumber ?? '').replace(/[^0-9]/g, '');
-      if (!number) return 'https://wa.me/'; // no number, link won't open
-      return `https://wa.me/${number}`;
-  };
+  // Walk-in/imported orders carry no real number ('') and short junk is not
+  // diallable either: the chat action is hidden rather than linking a stranger.
+  const customerWhatsappDigits = toWhatsAppDigits(order.customer?.whatsappNumber);
+  const hasCustomerWhatsapp = isPlausibleWhatsAppNumber(customerWhatsappDigits);
+  const getWhatsAppUrl = () => `https://wa.me/${customerWhatsappDigits}`;
 
   const getMapsUrl = () => {
     if (order.customer?.mapsUrl) return order.customer.mapsUrl;
@@ -189,20 +113,21 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
     return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}`;
   };
 
-  const ActionButtons: React.FC = () => {
+  const renderActionButtons = () => {
     switch (order.status) {
       case OrderStatus.NEW:
         return (
             <div 
               ref={sliderRef} 
-              className="relative w-full bg-[#2D2D2D] rounded-full h-14 flex items-center justify-center overflow-hidden select-none"
+              className="relative w-full bg-[#2D2D2D] rounded-full h-14 flex items-center justify-center overflow-hidden select-none touch-none"
             >
               <p className={`text-neutral-300 font-semibold z-10 transition-opacity duration-200 pointer-events-none`}>
                 Swipe to Accept
               </p>
               <div
                 ref={handleRef}
-                className={`absolute top-0 left-0 h-full w-14 bg-[#E6E6FA] rounded-full flex items-center justify-center z-20 cursor-grab active:cursor-grabbing`}
+                data-testid="order-details-swipe-handle"
+                className={`absolute top-0 left-0 h-full w-14 bg-[#E6E6FA] rounded-full flex items-center justify-center z-20 cursor-grab active:cursor-grabbing touch-none`}
                 onMouseDown={handleSwipeStart}
                 onTouchStart={handleSwipeStart}
               >
@@ -251,7 +176,7 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
         aria-hidden="true"
       />
       <div
-        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl z-40 transform transition-transform duration-300 ease-in-out ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
+        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl z-40 transform transition-transform duration-300 ease-in-out max-h-[calc(100dvh-env(safe-area-inset-top)-var(--kb-height,0px)-12px)] overflow-y-auto overscroll-contain ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="order-details-title"
@@ -271,7 +196,7 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
               <h3 id="order-details-title" className="text-lg font-bold text-white">
                 Order {order.id}
               </h3>
-              <button onClick={onClose} className="text-neutral-400 hover:text-white" aria-label="Close">
+              <button onClick={onClose} className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center text-neutral-400 hover:text-white" aria-label="Close">
                 <XIcon className="w-6 h-6" />
               </button>
             </div>
@@ -288,6 +213,7 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
                             href={mapsUrl} 
                             target="_blank" 
                             rel="noopener noreferrer" 
+                            onClick={(e) => { if (isTauri()) { e.preventDefault(); void openExternalUrl(mapsUrl); } }}
                             className="mt-2 flex items-center justify-between p-2 rounded-lg bg-[#202020] border border-neutral-700 hover:border-neutral-500 transition-colors group"
                             title="Click to navigate on Google Maps"
                           >
@@ -303,19 +229,21 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
                           <p className="text-sm text-neutral-300 mt-1">{order.customer?.address ?? '—'}</p>
                         )}
 
-                        <div className="mt-3">
-                          <a href={getWhatsAppUrl()} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 bg-[#25D366] text-white text-sm font-bold py-1.5 px-3 rounded-full hover:bg-opacity-90">
-                              <WhatsAppIcon className="w-4 h-4" />
-                              Chat on WhatsApp
-                          </a>
-                        </div>
+                        {hasCustomerWhatsapp && (
+                          <div className="mt-3">
+                            <a href={getWhatsAppUrl()} target="_blank" rel="noopener noreferrer" onClick={(e) => { if (isTauri()) { e.preventDefault(); void openExternalUrl(getWhatsAppUrl()); } }} className="inline-flex items-center gap-2 bg-[#25D366] text-white text-sm font-bold py-1.5 px-3 rounded-full hover:bg-opacity-90">
+                                <WhatsAppIcon className="w-4 h-4" />
+                                Chat on WhatsApp
+                            </a>
+                          </div>
+                        )}
                     </div>
 
                     {/* Items List */}
                     <div>
                         <p className="text-sm font-medium text-neutral-400 px-1 mb-2">Items</p>
                         <div className="space-y-2">
-                            {order.items.map((item, index) => (
+                            {(Array.isArray(order.items) ? order.items : []).map((item, index) => (
                                 <div key={index} className="flex justify-between items-center bg-[#2D2D2D] p-2.5 rounded-lg">
                                     <div>
                                         <p className="font-semibold text-white">{item.name}</p>
@@ -339,8 +267,8 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
             </div>
         </div>
         
-        <div className="absolute bottom-0 left-0 right-0 p-4 bg-gradient-to-t from-[#1A1A1A] via-[#1A1A1A] to-transparent">
-             <ActionButtons />
+        <div className="absolute bottom-0 left-0 right-0 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] bg-gradient-to-t from-[#1A1A1A] via-[#1A1A1A] to-transparent">
+             {renderActionButtons()}
         </div>
 
       </div>
@@ -349,6 +277,8 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
         onClose={() => setShowQrModal(false)}
         onDone={handlePaymentDone}
         order={order}
+        shopUpiId={shopUpiId}
+        shopUpiPayeeName={shopUpiPayeeName}
       />
     </>
   );

@@ -26,6 +26,10 @@ const PUBLIC_EXACT = new Set(['/api/status']);
 // these, because the WhatsApp link and the chat history are shared across every
 // shop on this bot.
 const OPERATOR_EXACT = new Set([
+  '/api/qr',
+  '/api/refresh-qr',
+  '/api/pairing-code',
+  '/api/logout',
   '/api/send',
   '/api/dukan/ai-config',
   '/api/dukan/ai-test',
@@ -54,6 +58,19 @@ function hashToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
+function parseJwtExpMs(token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    return typeof payload?.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
 /**
  * @param {object} options
  * @param {string} options.supabaseUrl  project URL, used to verify the token
@@ -68,58 +85,89 @@ export function createApiAuth({
   supabaseUrl = '',
   supabaseKey = '',
   fetchImpl = globalThis.fetch,
-  ttlMs = 60000,
+  ttlMs = 5000,
   maxEntries = 500,
   now = () => Date.now(),
   operatorIds = new Set(),
+  timeoutMs = 8000,
 } = {}) {
   const base = String(supabaseUrl || '').replace(/\/+$/, '');
   const projectKey = String(supabaseKey || '');
   const operators = operatorIds instanceof Set ? operatorIds : new Set(operatorIds || []);
 
-  // The POS polls orders every 2.5s. Verifying the token against Supabase on
-  // every poll would double the project's request volume for no security gain,
-  // so a verified token is trusted for `ttlMs`.
+  // The POS polls orders every 2.5s. Short-lived read caching (5s) avoids
+  // hammering Supabase on read polls while re-checking mutating calls live.
   const cache = new Map();
 
+  function evict(token) {
+    if (!token) return;
+    cache.delete(hashToken(String(token)));
+  }
+
   function cached(token) {
-    const hit = cache.get(hashToken(token));
+    const key = hashToken(token);
+    const hit = cache.get(key);
     if (!hit) return null;
-    if (hit.expiresAt <= now()) {
-      cache.delete(hashToken(token));
+    const currentMs = now();
+    const jwtExpMs = parseJwtExpMs(token);
+    if (hit.expiresAt <= currentMs || (jwtExpMs !== null && jwtExpMs <= currentMs)) {
+      cache.delete(key);
       return null;
     }
     return hit.userId;
   }
 
   function remember(token, userId) {
+    const currentMs = now();
+    const jwtExpMs = parseJwtExpMs(token);
+    if (jwtExpMs !== null && jwtExpMs <= currentMs) return;
+    const expiresAt = jwtExpMs !== null ? Math.min(currentMs + ttlMs, jwtExpMs) : currentMs + ttlMs;
     const key = hashToken(token);
     cache.delete(key);
-    cache.set(key, { userId, expiresAt: now() + ttlMs });
+    cache.set(key, { userId, expiresAt });
     while (cache.size > maxEntries) {
       const oldest = cache.keys().next().value;
       cache.delete(oldest);
     }
   }
 
-  async function verify(token) {
-    const hit = cached(token);
-    if (hit) return hit;
+  async function verify(token, { bypassCache = false } = {}) {
+    const currentMs = now();
+    const jwtExpMs = parseJwtExpMs(token);
+    if (jwtExpMs !== null && jwtExpMs <= currentMs) {
+      evict(token);
+      return null;
+    }
+    if (!bypassCache) {
+      const hit = cached(token);
+      if (hit) return hit;
+    }
     if (!base || !projectKey || typeof fetchImpl !== 'function') return null;
+    // Bounded verify fetch (same AbortController+timer pattern as
+    // dukanCloud.restRequest): a hung Supabase auth endpoint must fail
+    // closed within timeoutMs instead of stalling every request behind it.
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     let res;
+    let user;
     try {
       res = await fetchImpl(`${base}/auth/v1/user`, {
         headers: { apikey: projectKey, Authorization: `Bearer ${token}` },
+        signal: ctrl.signal,
       });
+      if (!res || res.status !== 200) {
+        evict(token);
+        return null;
+      }
+      try {
+        user = await res.json();
+      } catch {
+        return null;
+      }
     } catch {
       return null; // a verification that cannot complete must not open the API
-    }
-    if (!res || res.status !== 200) return null;
-    let user;
-    try {
-      user = await res.json();
-    } catch {
-      return null;
+    } finally {
+      clearTimeout(timer);
     }
     const userId = user && user.id ? String(user.id) : '';
     if (!userId) return null;
@@ -128,9 +176,17 @@ export function createApiAuth({
   }
 
   function bearer(headerValue) {
+    // Linear scan instead of /^Bearer\s+(.+)$/i: the regex form is flagged
+    // as polynomial on inputs like "Bearer   ...   " (whitespace runs are
+    // claimed by both \s+ and .). Behavior is identical: scheme match is
+    // case-insensitive, separator is any run of space/tab, token is the
+    // rest trimmed.
     const raw = String(headerValue == null ? '' : headerValue).trim();
-    const match = /^Bearer\s+(.+)$/i.exec(raw);
-    return match ? match[1].trim() : '';
+    if (raw.length < 7 || raw.slice(0, 6).toLowerCase() !== 'bearer') return '';
+    let i = 6;
+    while (i < raw.length && (raw[i] === ' ' || raw[i] === '\t')) i += 1;
+    if (i === 6) return ''; // scheme with no separator is not a credentials header
+    return raw.slice(i).trim();
   }
 
   /**
@@ -145,10 +201,11 @@ export function createApiAuth({
     const token = bearer(req.headers && (req.headers.authorization || req.headers.Authorization));
     if (!token) return res.status(401).json({ error: 'unauthorized' });
 
-    return verify(token).then(
+    const bypassCache = MUTATING_METHODS.has(String(req.method || 'GET').toUpperCase());
+    return verify(token, { bypassCache }).then(
       (userId) => {
         if (!userId) return res.status(401).json({ error: 'unauthorized' });
-        req.auth = { userId, isOperator: operators.has(userId) };
+        req.auth = { userId, isOperator: operators.has(userId), token };
         if (policy === 'operator' && !req.auth.isOperator) {
           return res.status(403).json({ error: 'forbidden' });
         }
@@ -158,5 +215,5 @@ export function createApiAuth({
     );
   }
 
-  return { policyFor: resolvePolicy, run, verify };
+  return { policyFor: resolvePolicy, run, verify, evict };
 }

@@ -18,6 +18,7 @@
  */
 
 import { getStoredStoreLocation } from './location.ts';
+import { getMobileDeviceInfo, isTauri } from './nativeBridge.ts';
 
 export interface DeviceSessionPayload {
   session_id: string;
@@ -69,6 +70,7 @@ export interface DeviceSessionPayload {
 
   // deep signals — cheap scalar reads, null when the browser cannot report them
   ua_ch_platform: string | null;
+  ua_ch_model?: string | null;
   gpu_renderer: string | null;
   storage_quota_bytes: number | null;
   storage_usage_bytes: number | null;
@@ -134,6 +136,7 @@ const VERSION_CHARS = /[._]/g;
 
 /** A fresh id per app load. Two calls within one load describe one session. */
 const SESSION_ID = randomUuid();
+let fallbackUuidCounter = 0;
 
 function randomUuid(): string {
   try {
@@ -150,13 +153,20 @@ function randomUuid(): string {
   } catch {
     /* fall through to the non-cryptographic path */
   }
-  // Only reached where WebCrypto is unavailable. Uniqueness still matters more
-  // than unpredictability here: this id identifies a browser, not a person.
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === 'x' ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
+  // Only reached where WebCrypto is unavailable (not any supported browser
+  // or Node). Uniqueness still matters more than unpredictability here: this
+  // id identifies a browser install, not a person — derive it from the
+  // clock plus a process counter instead of a weak PRNG.
+  fallbackUuidCounter += 1;
+  const seed = `${Date.now().toString(16)}-${fallbackUuidCounter.toString(16)}-dukaan`;
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = ((hash << 5) - hash + seed.charCodeAt(i)) | 0;
+  }
+  const hex = (n: number) => (n >>> 0).toString(16).padStart(8, '0');
+  const a = hex(hash);
+  const b = hex(hash ^ 0x9e3779b9);
+  return `${a}-${b.slice(0, 4)}-4${b.slice(5, 8)}-8${a.slice(1, 4)}-${b}${a}`.slice(0, 36);
 }
 
 function readStoredInstallId(): string | null {
@@ -723,7 +733,7 @@ export async function collectDeviceSession(): Promise<DeviceSessionPayload> {
   const battery = await batteryMetrics();
   const timings = navigationTimings();
 
-  return {
+  const base: DeviceSessionPayload = {
     session_id: SESSION_ID,
     install_id: getInstallId(),
     app_version: asText(import.meta.env?.VITE_APP_VERSION) ?? 'dev',
@@ -772,4 +782,52 @@ export async function collectDeviceSession(): Promise<DeviceSessionPayload> {
 
     extra: {},
   };
+
+  if (isTauri()) {
+    const nativeInfo = await getMobileDeviceInfo();
+    if (nativeInfo) {
+      const fullModel = [nativeInfo.manufacturer, nativeInfo.model]
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .join(' ')
+        .trim();
+      const storageUsed =
+        typeof nativeInfo.storage_total_bytes === 'number' &&
+        typeof nativeInfo.storage_free_bytes === 'number'
+          ? Math.max(0, nativeInfo.storage_total_bytes - nativeInfo.storage_free_bytes)
+          : base.storage_usage_bytes;
+
+      return {
+        ...base,
+        app_version: nativeInfo.app_version || base.app_version,
+        device_category: 'mobile',
+        operating_system: nativeInfo.os_name || base.operating_system,
+        os_version: nativeInfo.os_version || base.os_version,
+        browser_name: 'Dukaan Native WebView',
+        display_mode: 'tauri-mobile',
+        ua_ch_platform: nativeInfo.os_name || base.ua_ch_platform,
+        ua_ch_model: fullModel || null,
+        device_memory_gb: nativeInfo.total_ram_gb ?? base.device_memory_gb,
+        battery_level_percentage:
+          nativeInfo.battery_level_percentage ?? base.battery_level_percentage,
+        is_device_charging: nativeInfo.is_device_charging ?? base.is_device_charging,
+        storage_quota_bytes: nativeInfo.storage_total_bytes ?? base.storage_quota_bytes,
+        storage_usage_bytes: storageUsed,
+        network_effective_type: nativeInfo.network_type ?? base.network_effective_type,
+        current_timezone: nativeInfo.timezone || base.current_timezone,
+        browser_language: nativeInfo.locale || base.browser_language,
+        extra: {
+          ...base.extra,
+          native_device: nativeInfo,
+        },
+      };
+    }
+    return {
+      ...base,
+      browser_name: 'Dukaan Native WebView',
+      display_mode: 'tauri-mobile',
+      device_category: 'mobile',
+    };
+  }
+
+  return base;
 }

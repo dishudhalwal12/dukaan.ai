@@ -1,0 +1,1 @@
+-keep class ai.dukaan.pos.bridge.** { *; }

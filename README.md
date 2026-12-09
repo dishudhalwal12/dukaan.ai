@@ -155,10 +155,16 @@ Every key lives in the root `.env`. The complete list with the reasoning for eac
 | `VITE_SUPABASE_URL` | empty | Supabase project URL. Turns on sign in and cloud sync. Empty means guest mode and local storage only. |
 | `VITE_SUPABASE_ANON_KEY` | empty | The anon (publishable) key. Safe to ship only because Row Level Security is on for every table. |
 | `VITE_API_BASE` | empty | Origin the browser calls for `/api` and `/events`. Leave it empty when the bot serves the site itself. On Vercel, point it at the public backend URL. |
+| `VITE_MCP_URL` | `https://dukaan-ai-hypnexis.vercel.app/mcp` (pinned) | The MCP endpoint shown on `/connect`. Must match `MCP_PUBLIC_URL` and the `vercel.json` build pin. |
 | `VITE_SUPPORT_WHATSAPP` | empty | Support number with country code, for example `919876543210`. Empty hides the Call Us button. |
+| `VITE_SUPPORT_EMAIL` | empty | Support email shown on the public support page and in Help. Empty shows no email action. |
 | `SUPABASE_URL` | empty | The same project URL, read by the bot. |
 | `SUPABASE_SERVICE_KEY` | empty | Service role key. The bot uses it to read the shop list, mirror orders, and check a shopkeeper's access token. |
 | `SUPABASE_SERVICE_ROLE_KEY` | empty | The same key under the name some dashboards use. Read only when the line above is empty. |
+| `SUPABASE_SECRET_KEY` | empty | The same key under the new-format name. Accepted by the bot, admin server and MCP runtime when the lines above are empty. |
+| `SUPABASE_ANON_KEY`, `SUPABASE_PUBLISHABLE_KEY` | empty | MCP-runtime anon/publishable key (legacy JWT or `sb_publishable_` form). Required by the MCP function; the bot does not use it. |
+| `MCP_PUBLIC_URL` | `https://dukaan-ai-hypnexis.vercel.app/mcp` | Canonical MCP endpoint for the deployed function. Must match `VITE_MCP_URL`. |
+| `OPENAI_API_KEY` | empty | Fallback Whisper key for voice-note transcription when `GROQ_API_KEY` is empty. Not a chat-model key. |
 | `OPENROUTER_API_KEY` | empty | Key the bot calls models with. The browser never sees it. |
 | `OPENROUTER_MODEL` | `meta-llama/llama-3.1-8b-instruct` | The model to ask for. A server decision, so nobody can request a model the shop cannot afford. |
 | `AI_MODEL_FALLBACKS` | empty | Tried in order when the model above fails. At most three, and at least one must accept images or the bill photo button fails every time. |
@@ -168,11 +174,14 @@ Every key lives in the root `.env`. The complete list with the reasoning for eac
 | `LLM_BASE_URL`, `LLM_MODEL_NAME` | empty | Optional local OpenAI compatible model, server side only. Uncomment only if one is actually running. |
 | `OPERATOR_USER_IDS` | empty | Comma separated Supabase user ids allowed to reach operator routes. Empty means nobody, and those routes answer 403. |
 | `CORS_ORIGINS` | empty | Browser origins allowed to call the API. The Vercel app and the tunnel domain belong here. |
-| `ENABLE_OPS_CONSOLE` | off | The older console at `/ops`. It can re-pair the WhatsApp session, so it is on only when the value is exactly `1`. |
+| `ENABLE_OPS_CONSOLE` | off | The older console at `/ops`. It can re-pair the WhatsApp session, so it is on only when the value is exactly `1`. The Docker supervisor passes your value through and does not force it on. |
+| `DUKAAN_DISABLE_RATE_LIMIT` | unset | ⚠️ Test/local only: `1` disables every bot rate limiter. Never set it in production. |
+| `TRUST_PROXY_HOPS` | `1` | Proxy hops Express trusts for the client IP. Raise only for a known proxy chain. |
+| `FIREBASE_SERVICE_ACCOUNT_PATH` | `./.secrets/firebase-admin.json` | Firebase Admin service-account JSON for FCM push, resolved against the repo root. |
 | `PORT` | `5001` | Port the bot listens on. |
 | `AUTH_DIR` | `./auth_info` | Where the WhatsApp session is kept, resolved against `whatsapp/`. Do not prefix it with `whatsapp/` or the bot starts with no session and every shop has to scan again. |
 | `DUKAN_MAX_DELIVERY_KM` | `5` | A shop farther than this from the customer's pin does not serve them. |
-| `DUKAN_ORDERS_FILE`, `DUKAN_CATALOG_FILE` | `./whatsapp/...` | Where the order and catalog files live. |
+| `DUKAN_ORDERS_FILE`, `DUKAN_CATALOG_FILE` | `whatsapp/store/orders.json`, `whatsapp/store/catalog.json` | Where the order and catalog files live. Defaults resolve from the bot's own directory; override values resolve against the bot's working directory, so prefer absolute paths. |
 | `DUKAN_DEFAULT_OWNER_ID` | empty | Used only when Supabase is not configured. Without it, and without a service key, the bot refuses every order rather than writing one with no owner. |
 | `N8N_WEBHOOK_URL` | empty | Webhook the bot posts order events to. The ops console writes it back into `.env`. |
 

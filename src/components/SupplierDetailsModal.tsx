@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { XIcon } from './Icons.tsx';
 import { saveBusinessProfileToCloud, saveSupplierToCloud } from '../services/cloudSync.ts';
+import { useAndroidBackClose } from '../utils/mobileViewport.ts';
+import { isPlausibleWhatsAppNumber, toWhatsAppDigits } from '../utils/phone.ts';
 
 interface SupplierDetailsModalProps {
   isOpen: boolean;
@@ -12,6 +14,7 @@ const SupplierDetailsModal: React.FC<SupplierDetailsModalProps> = ({ isOpen, onC
   const [name, setName] = useState('');
   const [whatsapp, setWhatsapp] = useState('');
   const [error, setError] = useState('');
+  useAndroidBackClose(isOpen, onClose);
 
   useEffect(() => {
     // Reset form when opening
@@ -27,9 +30,11 @@ const SupplierDetailsModal: React.FC<SupplierDetailsModalProps> = ({ isOpen, onC
       setError('Supplier name is required.');
       return;
     }
-    const whatsappDigits = whatsapp.replace(/[^0-9]/g, '');
-    if (whatsappDigits.length < 10) { // Basic validation for length
-      setError('Please enter a valid WhatsApp number with country code.');
+    // One normalization everywhere: a bare 10-digit Indian number gains its
+    // 91, +91/spaces/a trunk 0 are cleaned — no country code needs typing.
+    const whatsappDigits = toWhatsAppDigits(whatsapp);
+    if (!isPlausibleWhatsAppNumber(whatsappDigits)) {
+      setError('Please enter a valid WhatsApp number (a 10-digit mobile works).');
       return;
     }
     
@@ -71,7 +76,7 @@ const SupplierDetailsModal: React.FC<SupplierDetailsModalProps> = ({ isOpen, onC
         aria-hidden="true"
       />
       <div
-        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-50 transform transition-transform duration-300 ease-in-out ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
+        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-50 transform transition-transform duration-300 ease-in-out max-h-[calc(100dvh-env(safe-area-inset-top)-var(--kb-height,0px)-12px)] overflow-y-auto overscroll-contain pb-[calc(1.25rem+env(safe-area-inset-bottom)+var(--kb-height,0px))] ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="supplier-modal-title"
@@ -80,7 +85,7 @@ const SupplierDetailsModal: React.FC<SupplierDetailsModalProps> = ({ isOpen, onC
           <h3 id="supplier-modal-title" className="text-lg font-bold text-white">
             Add Supplier Details
           </h3>
-          <button onClick={onClose} className="text-neutral-400 hover:text-white" aria-label="Close">
+          <button onClick={onClose} className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center text-neutral-400 hover:text-white" aria-label="Close">
             <XIcon className="w-6 h-6" />
           </button>
         </div>
@@ -92,12 +97,12 @@ const SupplierDetailsModal: React.FC<SupplierDetailsModalProps> = ({ isOpen, onC
         <form onSubmit={(e) => { e.preventDefault(); handleSave(); }} className="space-y-4">
           <div>
             <label htmlFor="supplier-name" className="text-sm font-medium text-neutral-400">Supplier / Distributor Name</label>
-            <input id="supplier-name" type="text" value={name} onChange={e => setName(e.target.value)} placeholder="e.g. Rajesh Kumar" className="w-full bg-[#2D2D2D] mt-1 text-white rounded-md p-2 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
+            <input id="supplier-name" type="text" value={name} onChange={e => setName(e.target.value)} placeholder="e.g. Rajesh Kumar" className="w-full bg-[#2D2D2D] mt-1 text-white text-base rounded-md p-2.5 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
           </div>
           <div>
             <label htmlFor="supplier-whatsapp" className="text-sm font-medium text-neutral-400">Supplier WhatsApp Number</label>
-            <input id="supplier-whatsapp" type="tel" value={whatsapp} onChange={e => setWhatsapp(e.target.value)} placeholder="+91 98765 43210" className="w-full bg-[#2D2D2D] mt-1 text-white rounded-md p-2 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
-            <p className="text-xs text-neutral-500 mt-1.5 px-1">Use country code (e.g., +91).</p>
+            <input id="supplier-whatsapp" type="tel" inputMode="tel" value={whatsapp} onChange={e => setWhatsapp(e.target.value)} placeholder="+91 98765 43210" className="w-full bg-[#2D2D2D] mt-1 text-white text-base rounded-md p-2.5 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
+            <p className="text-xs text-neutral-500 mt-1.5 px-1">A 10-digit Indian number is fine; +91 is added automatically.</p>
           </div>
 
           {error && <p className="text-sm text-red-400">{error}</p>}

@@ -85,7 +85,7 @@ function pickAnonKey(env, supabaseUrl) {
 
 export function readConfig(env = process.env) {
   const supabaseUrl = trimUrl(env.SUPABASE_URL || env.VITE_SUPABASE_URL);
-  const serviceKey = String(env.SUPABASE_SERVICE_KEY || env.SUPABASE_SERVICE_ROLE_KEY || '');
+  const serviceKey = String(env.SUPABASE_SERVICE_KEY || env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SECRET_KEY || '');
   // Every copy of the public key, most-likely-correct first. `anonKey` stays the
   // single value the clients read; `anonKeys` is the fallback ladder that
   // mcp/keys.js walks when the preferred copy is refused by the project.
@@ -112,7 +112,7 @@ export function readConfig(env = process.env) {
     // https://dukaan.ai/connect did not resolve at all, so AI clients showed a
     // dead "documentation" link on the consent screen.
     documentationUrl: trimUrl(env.MCP_DOCS_URL || connectUrlFor(publicUrl)),
-    expectedResource: trimUrl(env.MCP_EXPECTED_RESOURCE || ''),
+    expectedResource: trimUrl(env.MCP_EXPECTED_RESOURCE || (!allowInsecure ? publicUrl : '')),
     allowedOrigins: String(env.MCP_ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
   };
 }

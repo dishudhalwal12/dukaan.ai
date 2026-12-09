@@ -2,8 +2,16 @@
 import Papa from 'papaparse';
 import { Order, OrderItem, OrderStatus } from '../types.ts';
 import { ruleBasedWhatsAppParser } from '../utils/parsers.ts';
-import { generateRandomPhoneNumber } from '../utils/phone.ts';
-import { withGeminiFailover } from '../utils/geminiClient.ts';
+import {
+  importOrderTotal,
+  makeImportOrderId,
+  normalizeImportItems,
+  normalizeImportOrderId,
+  parseImportDate,
+  parseImportPrice,
+  validateAiNormalizedOrders,
+} from '../utils/importOrders.ts';
+import { callOpenRouter } from '../utils/openrouterClient.ts';
 import { sanitizeCsvField } from '../utils/sanitize.ts';
 import { normalizeQuantity } from '../utils/stock.ts';
 
@@ -25,26 +33,28 @@ const fileToBase64 = (file: File): Promise<string> => {
   });
 };
 
-// Shared helper to build order from items
-const createOrderFromItems = (items: OrderItem[], orderIdSuffix?: string): Order => {
-  const total = items.reduce((sum, item) => {
-    const p = parseFloat(String(item.price).replace(/[^0-9.]/g, '')) || 0;
-    const q = Number(item.quantity) || 1;
-    return sum + (Number(p) * Number(q));
-  }, 0);
-
+// Shared helper to build order from items. Quantities go through
+// normalizeQuantity (a "-5" line counts as 1, never a negative), the id is
+// collision-resistant unless the source sheet supplied one, and a preserved
+// CSV date wins over "now" (photo/paste imports pass neither and keep now).
+const createOrderFromItems = (
+  items: OrderItem[],
+  options: { orderId?: string; timestamp?: string | null } = {},
+): Order => {
+  const safeItems = normalizeImportItems(Array.isArray(items) ? items : []);
   return {
-    id: `B2C-${orderIdSuffix || Math.floor(1000 + Math.random() * 9000)}`,
+    id: options.orderId?.trim() ? options.orderId.trim() : makeImportOrderId(),
     customer: {
         name: "Walk-in Customer",
-        whatsappNumber: generateRandomPhoneNumber(),
+        // No fabricated walk-in number: '' hides the WhatsApp chat action.
+        whatsappNumber: '',
         address: "Local Store",
     },
-    items,
-    total,
+    items: safeItems,
+    total: importOrderTotal(safeItems),
     paymentMethod: 'COD',
     status: OrderStatus.COMPLETED,
-    timestamp: new Date().toISOString(),
+    timestamp: parseImportDate(options.timestamp) ?? new Date().toISOString(),
   };
 };
 
@@ -52,22 +62,12 @@ const callGeminiWithTimeout = async (prompt: string, timeoutMs: number = 15000):
   const systemInstruction = `You are a data extraction assistant. Extract shopping receipt items from the provided text.
 Return ONLY a valid JSON array of objects. No markdown. Each object must have "name" (string), "quantity" (number), and "price" (string).`;
 
-  const timeoutPromise = new Promise<never>((_, reject) =>
-    setTimeout(() => reject(new Error('AI API timeout')), timeoutMs)
-  );
-
-  const fetchPromise = withGeminiFailover((client) =>
-    client.models.generateContent({
-      contents: prompt,
-      config: {
-        systemInstruction,
-        responseMimeType: "application/json"
-      }
-    })
-  );
-
-  const response = await Promise.race([fetchPromise, timeoutPromise]);
-  const text = (response as any).text.trim();
+  const response = await callOpenRouter({
+    contents: prompt,
+    config: { systemInstruction, responseMimeType: 'application/json' },
+    timeoutMs,
+  });
+  const text = response.text.trim();
   
   const parsed = JSON.parse(text);
   if (!Array.isArray(parsed)) throw new Error('Not an array');
@@ -92,30 +92,20 @@ Return ONLY a valid JSON array of objects. Do not include markdown or \`\`\`json
 Each object in the array must have ONLY these three keys:
 "name" (string name of product), "quantity" (numeric quantity), and "price" (string price).`;
 
-    const fetchPromise = withGeminiFailover((client) =>
-      client.models.generateContent({
-        contents: [
-          {
-            inlineData: {
-              data: base64Data,
-              mimeType: mimeType
-            }
+    const response = await callOpenRouter({
+      contents: [
+        {
+          inlineData: {
+            data: base64Data,
+            mimeType,
           },
-          "Extract structured JSON items from this receipt."
-        ],
-        config: {
-          systemInstruction,
-          responseMimeType: "application/json"
-        }
-      })
-    );
-  
-    const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('AI Vision API timeout')), timeoutMs)
-    );
-  
-    const response = await Promise.race([fetchPromise, timeoutPromise]);
-    const text = (response as any).text.trim();
+        },
+        'Extract structured JSON items from this receipt.',
+      ],
+      config: { systemInstruction, responseMimeType: 'application/json' },
+      timeoutMs,
+    });
+    const text = response.text.trim();
     
     // Parse the JSON strictly
     const parsed = JSON.parse(text);
@@ -172,43 +162,60 @@ export const processCsvFile = async (file: File): Promise<Order[]> => {
       header: true,
       skipEmptyLines: true,
       complete: async (results) => {
-        // We will group the raw CSV data by order_id
-        const orderGroups: { [orderId: string]: OrderItem[] } = {};
+        // Group rows by the sheet's order id when it has one. The grouping
+        // key is internal only: rows without an id become distinct
+        // single-item orders with fresh collision-resistant ids (never a
+        // per-file generated-1..N sequence that collides on re-import).
+        const orderGroups: {
+          [groupKey: string]: { items: OrderItem[]; orderId?: string; timestamp?: string };
+        } = {};
         let generatedOrderCount = 0;
 
         results.data.forEach((row: any) => {
+            const safeRow = row && typeof row === 'object' ? row : {};
             // Flexible key matching for robust CSV extraction
             const getVal = (keys: string[]) => {
-                const foundKey = Object.keys(row).find(k => keys.includes(k.toLowerCase().trim().replace(/_/g, ' ')));
-                return foundKey ? row[foundKey] : undefined;
+                const foundKey = Object.keys(safeRow).find(k => keys.includes(k.toLowerCase().trim().replace(/_/g, ' ')));
+                return foundKey ? safeRow[foundKey] : undefined;
             };
 
             const name = sanitizeCsvField(getVal(['product', 'name', 'item', 'product name']) || 'Uploaded Item');
-            const quantityRaw = getVal(['quantity', 'qty']) || 1;
-            const quantity = normalizeQuantity(quantityRaw);
-            
-            const priceRaw = getVal(['price', 'unit price', 'amount', 'rate']) || '0';
-            const price = String(priceRaw).replace(/[^0-9.]/g, '');
-            
-            const orderIdRaw = getVal(['order id', 'orderid', 'id']);
-            
-            // If no order ID, we generate a random distinct one so we don't accidentally merge unrelated CSV rows
-            // unless the user truly provided no IDs, in which case we make them distinct single-item orders by default.
-            const orderId = orderIdRaw ? String(orderIdRaw) : `generated-${++generatedOrderCount}`;
+            const quantity = normalizeQuantity(getVal(['quantity', 'qty']) || 1);
 
-            if (!orderGroups[orderId]) {
-                orderGroups[orderId] = [];
+            const price = String(parseImportPrice(getVal(['price', 'unit price', 'amount', 'rate']) || '0'));
+
+            const orderIdRaw = getVal(['order id', 'orderid', 'id']);
+            const groupKey = orderIdRaw ? `raw:${String(orderIdRaw).trim()}` : `generated-${++generatedOrderCount}`;
+
+            // Preserve the sheet's date column when present (day-first
+            // dates parsed Indian-style); absent/unusable keeps "now".
+            const dateRaw = getVal([
+              'date', 'day', 'time', 'datetime', 'date time', 'order date', 'created at', 'timestamp',
+            ]);
+            const parsedDate = dateRaw !== undefined ? parseImportDate(dateRaw) : null;
+
+            if (!orderGroups[groupKey]) {
+                orderGroups[groupKey] = {
+                  items: [],
+                  orderId: orderIdRaw ? normalizeImportOrderId(orderIdRaw) : undefined,
+                  timestamp: parsedDate ?? undefined,
+                };
+            }
+            if (!orderGroups[groupKey].timestamp && parsedDate) {
+                orderGroups[groupKey].timestamp = parsedDate;
             }
 
-            orderGroups[orderId].push({
+            orderGroups[groupKey].items.push({
                 productId: `csv-raw-${Math.random().toString(36).substr(2, 9)}`,
                 name,
                 quantity,
-                price: String(price).replace(/[^0-9.]/g, '')
+                price,
             });
         });
 
-        const distinctOrders = Object.keys(orderGroups).map(id => createOrderFromItems(orderGroups[id], id));
+        const distinctOrders = Object.values(orderGroups).map(group =>
+          createOrderFromItems(group.items, { orderId: group.orderId, timestamp: group.timestamp }),
+        );
 
         if (distinctOrders.length === 0) {
             resolve([]);
@@ -224,30 +231,26 @@ Return EXACTLY a JSON array of order objects.
 Each order object MUST have "id", "customer" (object), "items" (array), "total" (number), "paymentMethod" (string), "status" (string), "timestamp" (string).
 Each item within "items" MUST have "productId", "name" (string), "quantity" (number), "price" (string). Ensure order IDs and structures are perfectly preserved.`;
 
-            const timeoutPromise = new Promise<never>((_, rej) =>
-              setTimeout(() => rej(new Error('AI API timeout')), 15000)
-            );
-
-            const fetchPromise = withGeminiFailover((client) =>
-              client.models.generateContent({
-                contents: `Normalize these orders: ${rawJsonString}`,
-                config: {
-                  systemInstruction,
-                  responseMimeType: "application/json"
-                }
-              })
-            );
-
-            const response = await Promise.race([fetchPromise, timeoutPromise]);
-            const text = (response as any).text.trim();
+            const response = await callOpenRouter({
+              contents: `Normalize these orders: ${rawJsonString}`,
+              config: { systemInstruction, responseMimeType: 'application/json' },
+              timeoutMs: 15000,
+            });
+            const text = response.text.trim();
             const normalizedOrders = JSON.parse(text);
 
-            if (Array.isArray(normalizedOrders) && normalizedOrders.length > 0) {
-                 // Double check total calculation on return just to be safe
-                 const verifiedOrders = normalizedOrders.map(o => createOrderFromItems(o.items, o.id.replace('B2C-', '')));
+            // Validate-or-drop: the model's output must keep every parsed
+            // id exactly once, keep each order's item count, and recompute
+            // to the parsed total (quantities via normalizeQuantity).
+            // Anything else — including a missing/non-string id, which used
+            // to throw on `.replace` — falls back to the parsed originals
+            // below instead of discarding the import.
+            const verifiedOrders = validateAiNormalizedOrders(distinctOrders, normalizedOrders);
+            if (verifiedOrders) {
                  resolve(verifiedOrders);
                  return;
             }
+            console.warn('CSV AI normalization did not validate against the parsed orders; keeping the parsed originals.');
         } catch (geminiError) {
              console.warn("CSV Normalization via OpenRouter failed/timed out, falling back to raw PapaParse parsed grouped orders", geminiError);
         }

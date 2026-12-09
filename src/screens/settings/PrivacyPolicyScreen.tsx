@@ -1,5 +1,6 @@
 import React from 'react';
 import SettingsSubHeader from '../../components/SettingsSubHeader.tsx';
+import { isTauri, openExternalUrl } from '../../utils/nativeBridge.ts';
 
 const Section: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
   <section className="space-y-3">
@@ -111,6 +112,7 @@ const PrivacyPolicyScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           <div className="mt-2 space-y-2">
             <a
               href="mailto:support@dukan.ai"
+              onClick={(e) => { if (isTauri()) { e.preventDefault(); void openExternalUrl('mailto:support@dukan.ai'); } }}
               className="flex items-center gap-3 text-[#E6E6FA] font-semibold"
             >
               <span className="material-symbols-outlined text-lg">mail</span>

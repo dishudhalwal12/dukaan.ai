@@ -1,19 +1,38 @@
 /**
  * Pure helpers for the `email-confirmation-status` Edge Function.
  *
- * Deliberately free of Deno and Supabase APIs so the same code can be imported
- * and tested under plain node — the same split `capture-session` uses.
- *
- * The question this function answers is unauthenticated by necessity: the whole
- * point is that a device waiting on a confirmation has no session yet. What
- * keeps it from being an email oracle is that the answer carries one bit and
- * nothing else — never the user id, never a timestamp — and that a malformed
- * address is rejected before any lookup happens.
+ * Batch 4 decision (audit H-M4): the endpoint answers UNAUTHENTICATED. The
+ * device it exists for has no session by definition (that is the whole
+ * problem), so requiring a bearer token made the intended caller always get
+ * 401. The tradeoff is stated in index.ts: the answer is one bit, the caller
+ * is throttled per IP and per email, and the limiter map is capped.
+ * `extractBearerToken` / `doesAuthenticatedUserMatchEmail` are retained as
+ * pure helpers (and unit-tested) but no longer gate the endpoint.
  */
 
-/** One casing and one trim, so the lookup matches `auth.users.email`. */
 export const normalizeEmail = (value: unknown): string =>
   typeof value === 'string' ? value.trim().toLowerCase() : '';
+
+export const extractBearerToken = (headerValue: unknown): string => {
+  if (typeof headerValue !== 'string') return '';
+  const match = /^Bearer\s+(.+)$/i.exec(headerValue.trim());
+  return match ? match[1].trim() : '';
+};
+
+export const doesAuthenticatedUserMatchEmail = (
+  user: { email?: unknown; email_confirmed_at?: unknown; confirmed_at?: unknown } | null | undefined,
+  requestedEmail: unknown
+): { authorized: boolean; confirmed: boolean } => {
+  const authedEmail = normalizeEmail(user?.email);
+  const targetEmail = normalizeEmail(requestedEmail);
+  if (!authedEmail || !targetEmail || authedEmail !== targetEmail) {
+    return { authorized: false, confirmed: false };
+  }
+  return {
+    authorized: true,
+    confirmed: Boolean(user?.email_confirmed_at || user?.confirmed_at),
+  };
+};
 
 /**
  * A shape check, not a deliverability check. Its job is to keep junk out of the
@@ -52,3 +71,25 @@ export const callerKey = (forwardedFor: unknown): string => {
   const hops = forwardedFor.split(',').map((hop) => hop.trim()).filter(Boolean);
   return hops.length > 0 ? hops[hops.length - 1]! : 'unknown';
 };
+
+/**
+ * A sliding-window limiter over an in-memory map, CAPPED at `maxKeys` entries
+ * with oldest-first eviction (the mcp/limits.js pattern). The previous inline
+ * version grew without bound: every distinct IP — and every distinct email a
+ * caller cared to ask about — pinned an entry in a warm instance forever.
+ * Returns true when the caller is over the limit for this window.
+ */
+export function createWindowLimiter(
+  { maxPerWindow = 30, windowMs = 60_000, maxKeys = 5000 }: { maxPerWindow?: number; windowMs?: number; maxKeys?: number } = {},
+  nowFn: () => number = () => Date.now(),
+): (key: string) => boolean {
+  const hits = new Map<string, number[]>();
+  return (key: string): boolean => {
+    const now = nowFn();
+    const recent = (hits.get(key) ?? []).filter((at) => now - at < windowMs);
+    recent.push(now);
+    hits.set(key, recent);
+    while (hits.size > maxKeys) hits.delete(hits.keys().next().value!);
+    return recent.length > maxPerWindow;
+  };
+}

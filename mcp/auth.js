@@ -11,7 +11,7 @@ import { parseJwtPayload } from './authConfig.js';
  * loop must not double the project's auth traffic.
  */
 
-const DEFAULT_TTL_MS = 60_000;
+const DEFAULT_TTL_MS = 5_000;
 const FALLBACK_EXPIRY_SECONDS = 300;
 
 function hash(token) {
@@ -32,16 +32,18 @@ export function createVerifier(config, { fetchImpl = globalThis.fetch, ttlMs = D
 
   const cache = new Map();
   const issuer = String(config.issuer || '').replace(/\/+$/, '');
-  const expectedResource = String(config.expectedResource || '').replace(/\/+$/, '');
+  const expectedResource = String(
+    config.expectedResource || (!config.allowInsecure ? config.publicUrl || '' : '')
+  ).replace(/\/+$/, '');
 
-  async function verifyAccessToken(token) {
+  function evictToken(token) {
+    if (!token) return;
+    cache.delete(hash(String(token).trim()));
+  }
+
+  async function verifyAccessToken(token, { bypassCache = false } = {}) {
     const raw = String(token || '').trim();
     if (!raw) throw new OAuthError('invalid_token', 'A bearer token is required.');
-
-    const key = hash(raw);
-    const hit = cache.get(key);
-    if (hit && hit.expiresAt > now()) return hit.info;
-    if (hit) cache.delete(key);
 
     const payload = parseJwtPayload(raw);
     if (issuer && payload?.iss && String(payload.iss).replace(/\/+$/, '') !== issuer) {
@@ -50,7 +52,19 @@ export function createVerifier(config, { fetchImpl = globalThis.fetch, ttlMs = D
     const expiresAt = Number.isFinite(payload?.exp)
       ? payload.exp
       : Math.floor(now() / 1000) + FALLBACK_EXPIRY_SECONDS;
-    if (expiresAt <= Math.floor(now() / 1000)) throw new OAuthError('invalid_token', 'The token has expired.');
+    if (expiresAt <= Math.floor(now() / 1000)) {
+      evictToken(raw);
+      throw new OAuthError('invalid_token', 'The token has expired.');
+    }
+
+    const key = hash(raw);
+    if (!bypassCache) {
+      const hit = cache.get(key);
+      if (hit && hit.expiresAt > now() && hit.info.expiresAt > Math.floor(now() / 1000)) {
+        return hit.info;
+      }
+      if (hit) cache.delete(key);
+    }
 
     let response;
     try {
@@ -65,7 +79,10 @@ export function createVerifier(config, { fetchImpl = globalThis.fetch, ttlMs = D
       throw new OAuthError('server_error', 'The token verifier is unavailable.');
     }
 
-    if (!response || response.status !== 200) throw new OAuthError('invalid_token', 'The token is not valid.');
+    if (!response || response.status !== 200) {
+      cache.delete(key);
+      throw new OAuthError('invalid_token', 'The token is not valid.');
+    }
 
     let user;
     try {
@@ -77,14 +94,22 @@ export function createVerifier(config, { fetchImpl = globalThis.fetch, ttlMs = D
     if (!userId) throw new OAuthError('invalid_token', 'The token has no user.');
 
     const audience = Array.isArray(payload?.aud) ? payload.aud.map(String) : payload?.aud ? [String(payload.aud)] : [];
-    const resource = expectedResource && audience.some((value) => value.replace(/\/+$/, '') === expectedResource)
+    const normalizedAud = audience.map((value) => value.replace(/\/+$/, ''));
+    const resource = expectedResource && normalizedAud.includes(expectedResource)
       ? new URL(expectedResource)
       : undefined;
+
+    const rawScopes = Array.isArray(payload?.scopes)
+      ? payload.scopes
+      : Array.isArray(payload?.scp)
+        ? payload.scp
+        : String(payload?.scope || payload?.scp || '').split(/\s+/);
+    const scopes = rawScopes.map((s) => String(s || '').trim()).filter(Boolean);
 
     const info = {
       token: raw,
       clientId: String(payload?.client_id || 'supabase-oauth'),
-      scopes: String(payload?.scope || '').split(/\s+/).filter(Boolean),
+      scopes,
       expiresAt,
       ...(resource ? { resource } : {}),
       extra: { userId, email: user.email || null },
@@ -94,7 +119,7 @@ export function createVerifier(config, { fetchImpl = globalThis.fetch, ttlMs = D
     return info;
   }
 
-  return { verifyAccessToken };
+  return { verifyAccessToken, evictToken };
 }
 
 /** The authenticated user id carried by a verified AuthInfo. */

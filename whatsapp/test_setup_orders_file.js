@@ -19,12 +19,22 @@ import path from 'path';
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dukan-test-store-'));
 process.env.DUKAN_ORDERS_FILE = path.join(dir, 'orders.json');
 process.env.DUKAN_CATALOG_FILE = path.join(dir, 'catalog.json');
+// The other on-disk stores get the same treatment: a test must never read or
+// write the developer's real chats/messages or status-bridge dedupe state.
+// (store.js and statusBridge.js read these at import, like the two above.)
+process.env.DUKAN_CHATS_FILE = path.join(dir, 'chats.json');
+process.env.DUKAN_MESSAGES_FILE = path.join(dir, 'messages.json');
+process.env.DUKAN_STATUS_BRIDGE_FILE = path.join(dir, 'notified_statuses.json');
 
 // No live registry, no live model — ever, in a test.
 process.env.SUPABASE_URL = '';
 process.env.SUPABASE_SERVICE_KEY = '';
 process.env.GROQ_API_KEY = '';
 process.env.OPENROUTER_API_KEY = '';
+// OpenCode Go is dukanBot's FIRST provider and the live root .env defines it;
+// without this line a suite that reaches the model path spends real tokens
+// (Batch 7: trigger_gate Test 34 did exactly that before this blank existed).
+process.env.OPENCODE_API_KEY = '';
 process.env.LLM_BASE_URL = '';
 
 // The delivery radius is a policy knob a live .env may widen (ours sets 15 km).

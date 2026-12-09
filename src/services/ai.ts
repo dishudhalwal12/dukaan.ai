@@ -1,6 +1,6 @@
 
 import { Product, Insight } from '../types.ts';
-import { withGeminiStreamFailover } from '../utils/geminiClient.ts';
+import { streamOpenRouter } from '../utils/openrouterClient.ts';
 import { languageInstruction, languageName } from '../utils/languageName.ts';
 
 // Callers that do not supply a translator still need human text, not raw keys.
@@ -94,7 +94,10 @@ export async function* generateDynamicInsights(
       ? template.replace(/\{(\w+)\}/g, (match, name) => (name in options ? String(options[name]) : match))
       : template;
   },
+  options: { signal?: AbortSignal } = {},
 ): AsyncGenerator<Insight> {
+  const signal = options.signal;
+  if (signal?.aborted) return;
   if (!products || products.length === 0) {
     yield {
       icon: 'add_shopping_cart',
@@ -151,14 +154,11 @@ INSIGHT RULES:
   let yieldedCount = 0;
 
   try {
-    const responseStream = await withGeminiStreamFailover((client) =>
-      client.models.generateContentStream({
-        contents: `INVENTORY\n${inventoryLines}\n\nWrite the five JSON objects now, starting with "{".`,
-        config: {
-          systemInstruction
-        },
-      })
-    );
+    const responseStream = streamOpenRouter({
+      contents: `INVENTORY\n${inventoryLines}\n\nWrite the five JSON objects now, starting with "{".`,
+      config: { systemInstruction },
+      signal,
+    });
 
     let buffer = '';
 
@@ -194,6 +194,9 @@ INSIGHT RULES:
     }
 
   } catch (error) {
+    // A superseded generation aborting is not an outage: end quietly rather
+    // than yielding an error card the caller has already moved past.
+    if (signal?.aborted) return;
     console.error("Error generating AI insights:", error);
     const detail = String((error as { message?: string })?.message || error || 'unknown error')
       .replace(/\s+/g, ' ')
@@ -202,8 +205,11 @@ INSIGHT RULES:
     // Only show the error card if no insights at all were successfully yielded
     if (yieldedCount === 0) {
       const errorString = JSON.stringify(error);
+      const isNetworkOffline = /failed to fetch|networkerror|load failed|aborted|offline|err_ngrok|404|502|503/i.test(detail);
       let title = translate('insights_error_title');
-      let description = `${translate('insights_error_description')} (${detail})`;
+      let description = isNetworkOffline
+        ? 'Store server is offline right now. Reconnect your bot tunnel and tap Retry.'
+        : `${translate('insights_error_description')} (${detail})`;
 
       if (errorString.includes('429') || errorString.includes('RESOURCE_EXHAUSTED')) {
         title = translate('insights_quota_title');

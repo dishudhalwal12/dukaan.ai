@@ -19,8 +19,8 @@ const REST_TIMEOUT_MS = 8000;
 
 /** Supabase connection details, read from the environment on every call. */
 export function cloudConfig(env = process.env) {
-  const url = String(env.SUPABASE_URL || '').replace(/\/+$/, '');
-  const key = String(env.SUPABASE_SERVICE_KEY || env.SUPABASE_SERVICE_ROLE_KEY || '');
+  const url = String(env.SUPABASE_URL || env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const key = String(env.SUPABASE_SERVICE_KEY || env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SECRET_KEY || '').trim();
   return { url, key, configured: Boolean(url && key) };
 }
 
@@ -29,25 +29,34 @@ export function registryStatus(env = process.env) {
   return cloudConfig(env).configured ? 'configured' : 'unconfigured';
 }
 
+export function isNewSupabaseApiKey(key) {
+  return typeof key === 'string' && (key.startsWith('sb_secret_') || key.startsWith('sb_publishable_'));
+}
+
 async function restRequest(pathAndQuery, { method = 'GET', body, prefer, fetchImpl = globalThis.fetch, timeoutMs = REST_TIMEOUT_MS } = {}) {
   const { url, key } = cloudConfig();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
+    const headers = {
+      apikey: key,
+      // New Supabase secret/publishable keys (sb_secret_...) are not JWTs; Supabase rejects them as Bearer tokens.
+      ...(isNewSupabaseApiKey(key) ? {} : { Authorization: `Bearer ${key}` }),
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      ...(prefer ? { Prefer: prefer } : {}),
+    };
     const res = await fetchImpl(`${url}/rest/v1/${pathAndQuery}`, {
       method,
-      headers: {
-        apikey: key,
-        Authorization: `Bearer ${key}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        ...(prefer ? { Prefer: prefer } : {}),
-      },
+      headers,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       signal: ctrl.signal,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     if (method === 'GET') return await res.json();
+    // HEAD (exact-count probes): the count is in the Content-Range header,
+    // there is no body to parse.
+    if (method === 'HEAD') return res.headers || null;
     return null;
   } finally {
     clearTimeout(timer);
@@ -69,17 +78,31 @@ export async function fetchShopRows(opts = {}) {
   );
 
   // Catalog size is a tie-break only: a failure here must not hide the shops.
+  // Per-owner exact counts (L8) instead of scanning the whole products table:
+  // the old `products?select=user_id` pulled every row (and silently capped
+  // at PostgREST's 1,000-row limit, undercounting big catalogs). The owner
+  // list is small, so one HEAD count query per distinct owner is both exact
+  // and cheaper than transferring the table.
+  const shopRows = Array.isArray(rows) ? rows : [];
+  const ownerIds = [...new Set(shopRows.map((r) => r?.user_id).filter(Boolean))];
   const counts = {};
-  try {
-    const products = await restRequest('products?select=user_id', opts);
-    for (const p of Array.isArray(products) ? products : []) {
-      counts[p.user_id] = (counts[p.user_id] || 0) + 1;
+  await Promise.all(ownerIds.map(async (ownerId) => {
+    try {
+      const headers = await restRequest(
+        `products?select=user_id&user_id=eq.${encodeURIComponent(ownerId)}`,
+        { ...opts, method: 'HEAD', prefer: 'count=exact' }
+      );
+      const contentRange = typeof headers?.get === 'function' ? headers.get('content-range') : null;
+      // PostgREST reports "0-0/<count>" (or "*/<count>" for an empty range).
+      const total = /\/(\d+)$/.exec(String(contentRange || '').trim())?.[1];
+      counts[ownerId] = total === undefined ? 0 : Number(total) || 0;
+    } catch (e) {
+      console.warn(`[Cloud] Could not count products for owner ${ownerId}:`, e.message);
+      counts[ownerId] = 0;
     }
-  } catch (e) {
-    console.warn('[Cloud] Could not tally catalog sizes:', e.message);
-  }
+  }));
 
-  return (Array.isArray(rows) ? rows : []).map((r) => ({ ...r, product_count: counts[r.user_id] || 0 }));
+  return shopRows.map((r) => ({ ...r, product_count: counts[r.user_id] || 0 }));
 }
 
 /** Maps a Supabase `products` row to the bot's product shape. */
@@ -208,5 +231,70 @@ export async function mirrorOrder(order, { fetchImpl = globalThis.fetch, timeout
     }
   } catch (e) {
     return { ok: false, error: e.message };
+  }
+}
+
+export async function fetchRecentOrdersForBridge(limit = 100, opts = {}) {
+  try {
+    if (!cloudConfig().configured) return null;
+    return await restRequest(
+      `orders?select=external_id,user_id,status,total,payment_method,customer,customer_phone,customer_name,items,notes,created_at,updated_at&order=updated_at.desc&limit=${limit}`,
+      opts
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyOwnerHasBusinessProfile(userId, opts = {}) {
+  try {
+    if (!cloudConfig().configured || !userId) return null;
+    const rows = await restRequest(
+      `business_profiles?select=user_id&user_id=eq.${encodeURIComponent(userId)}&limit=1`,
+      opts
+    );
+    return Array.isArray(rows) && rows.length > 0;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchCloudOrderByExternalId(externalId, opts = {}) {
+  try {
+    const { userId = null, isOperator = false, ...restOpts } = opts;
+    if (!cloudConfig().configured || !externalId) return null;
+    if (!isOperator && !userId) return null;
+    const ownerFilter = isOperator ? '' : `&user_id=eq.${encodeURIComponent(userId)}`;
+    const rows = await restRequest(
+      `orders?select=id,external_id,user_id,status,total,payment_method,customer,customer_phone,customer_name,items,notes,created_at,updated_at&external_id=eq.${encodeURIComponent(externalId)}${ownerFilter}&order=created_at.desc&limit=1`,
+      restOpts
+    );
+    return Array.isArray(rows) && rows[0] ? rows[0] : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function updateCloudOrderStatusService(externalId, status, notesPatch, opts = {}) {
+  try {
+    const { userId = null, isOperator = false, rowId = null, ...restOpts } = opts;
+    if (!cloudConfig().configured || !externalId || !status) return false;
+    if (!isOperator && !userId) return false;
+    const ownerFilter = userId ? `&user_id=eq.${encodeURIComponent(userId)}` : '';
+    const rowFilter = rowId ? `&id=eq.${encodeURIComponent(rowId)}` : '';
+    const body = {
+      status,
+      updated_at: new Date().toISOString(),
+      ...(notesPatch !== undefined ? { notes: notesPatch } : {}),
+    };
+    await restRequest(`orders?external_id=eq.${encodeURIComponent(externalId)}${ownerFilter}${rowFilter}`, {
+      method: 'PATCH',
+      body,
+      prefer: 'return=minimal',
+      ...restOpts,
+    });
+    return true;
+  } catch {
+    return false;
   }
 }

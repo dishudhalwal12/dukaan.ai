@@ -14,7 +14,7 @@ process.env.OPENROUTER_API_KEY = '';
 process.env.LLM_BASE_URL = '';
 delete process.env.VITE_LLM_BASE_URL;
 
-const { callOpenRouter, AI_CHAT_ENDPOINT } = await import('../src/utils/openrouterClient.ts');
+const { callOpenRouter, streamOpenRouter, AI_CHAT_ENDPOINT } = await import('../src/utils/openrouterClient.ts');
 
 const calls = [];
 const realFetch = globalThis.fetch;
@@ -61,6 +61,64 @@ try {
     [AI_CHAT_ENDPOINT, 'http://127.0.0.1:9/v1/chat/completions'],
     'an explicitly configured local server must still be used as the fallback'
   );
+
+  // ── Test 3: the timeout stays armed while the JSON body is consumed ────────
+  // Headers arrive instantly but the body never does: with the timer disarmed
+  // at header time (the old bug) this hung forever; now it aborts at timeoutMs.
+  console.log('\nTest 3: a hung JSON body is aborted by the timeout');
+  process.env.LLM_BASE_URL = '';
+  delete process.env.VITE_LLM_BASE_URL;
+  globalThis.fetch = async (url, init) => ({
+    ok: true,
+    status: 200,
+    json: () => new Promise((_, reject) => {
+      init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+    }),
+  });
+  const startedAt = Date.now();
+  let bodyThrew = null;
+  try {
+    await callOpenRouter({ prompt: 'hello', timeoutMs: 50 });
+  } catch (err) {
+    bodyThrew = err;
+  }
+  assert.ok(bodyThrew, 'callOpenRouter must reject when the body hangs past the timeout');
+  assert.ok(Date.now() - startedAt < 3000, 'the timeout fires instead of spinning on the body forever');
+
+  // ── Test 4: a caller signal aborts a live stream mid-read ──────────────────
+  console.log('\nTest 4: an external AbortSignal stops streamOpenRouter');
+  let notifyFetchStarted;
+  const fetchStartedPromise = new Promise((resolve) => { notifyFetchStarted = resolve; });
+  globalThis.fetch = async (url, init) => {
+    notifyFetchStarted();
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'text/event-stream' },
+      body: {
+        getReader: () => ({
+          read: () => new Promise((_, reject) => {
+            const fail = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+            if (init.signal.aborted) fail();
+            else init.signal.addEventListener('abort', fail);
+          }),
+          releaseLock: () => {},
+        }),
+      },
+    };
+  };
+  const controller = new AbortController();
+  const stream = streamOpenRouter({ prompt: 'hi', timeoutMs: 30000, signal: controller.signal });
+  const firstRead = stream.next();
+  await fetchStartedPromise;
+  controller.abort();
+  let streamThrew = null;
+  try {
+    await firstRead;
+  } catch (err) {
+    streamThrew = err;
+  }
+  assert.ok(streamThrew, 'the pending read rejects once the caller aborts');
 
   console.log('\n========================================');
   console.log('🎉 ALL AI FALLBACK GATE TESTS PASSED 🎉');

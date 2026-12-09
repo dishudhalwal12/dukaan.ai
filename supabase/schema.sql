@@ -32,6 +32,20 @@ DROP VIEW  IF EXISTS public.merchant_engagement_metrics CASCADE;
 DROP VIEW  IF EXISTS public.merchant_order_metrics CASCADE;
 DROP VIEW  IF EXISTS public.merchant_signin_stats CASCADE;
 DROP VIEW  IF EXISTS public.shops_missing_location CASCADE;
+-- MCP-era objects (section 11 below; dropped first so a re-run is clean).
+DROP TABLE IF EXISTS public.admin_push_logs CASCADE;
+DROP TABLE IF EXISTS public.user_push_tokens CASCADE;
+DROP TABLE IF EXISTS public.customer_addresses CASCADE;
+DROP TABLE IF EXISTS public.customer_profiles CASCADE;
+DROP TABLE IF EXISTS public.order_quotes CASCADE;
+DROP FUNCTION IF EXISTS public.mcp_place_order(uuid, uuid, text) CASCADE;
+DROP FUNCTION IF EXISTS public.mcp_expire_quotes() CASCADE;
+DROP FUNCTION IF EXISTS public.mcp_find_shops(double precision, double precision, double precision, text, integer, boolean) CASCADE;
+DROP FUNCTION IF EXISTS public.mcp_search_nearby_products(double precision, double precision, double precision, text[], integer) CASCADE;
+DROP FUNCTION IF EXISTS public.is_email_confirmed(text) CASCADE;
+DROP FUNCTION IF EXISTS public.guard_mcp_order_channel() CASCADE;
+DROP FUNCTION IF EXISTS public.guard_device_sessions_server_fields() CASCADE;
+DROP FUNCTION IF EXISTS public.guard_customer_addresses_provenance() CASCADE;
 DROP TABLE IF EXISTS public.user_identities CASCADE;
 DROP TABLE IF EXISTS public.device_sessions CASCADE;
 DROP TABLE IF EXISTS public.merchant_preferences CASCADE;
@@ -52,7 +66,9 @@ CREATE TABLE public.business_profiles (
     id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id      UUID NOT NULL UNIQUE REFERENCES auth.users(id) ON DELETE CASCADE,
     store_name   TEXT NOT NULL,
-    category     TEXT,
+    -- NOT NULL + default per 2026-10-19_null_integrity.sql (the language writer
+    -- could otherwise create a profile with a NULL category).
+    category     TEXT NOT NULL DEFAULT 'Kirana / General Store',
     profile_data JSONB NOT NULL DEFAULT '{}'::jsonb,  -- storeDetails + raw answers
     onboarding   JSONB NOT NULL DEFAULT '{}'::jsonb,  -- dynamic Q&A: [{question,intent,type,answer}]
 
@@ -63,7 +79,19 @@ CREATE TABLE public.business_profiles (
     owner_email        TEXT,
     google_picture_url TEXT,
     auth_provider      TEXT,          -- google | email | ...
-    preferred_language TEXT,          -- en-IN, hi-IN, ...
+    -- NOT NULL + default per 2026-10-19_null_integrity.sql.
+    preferred_language TEXT NOT NULL DEFAULT 'en',          -- en-IN, hi-IN, ...
+
+    -- MCP / AI-ordering controls (2026-10-26_mcp.sql, default flipped by
+    -- 2026-10-27_mcp_default_on.sql, public id widened 2026-12-10 Batch 4).
+    -- public_shop_id is the ONLY shop identifier MCP tools may hand a customer;
+    -- the merchant's auth UUID never leaves the server.
+    mcp_enabled       BOOLEAN NOT NULL DEFAULT true,
+    delivery_radius_km NUMERIC NOT NULL DEFAULT 5
+        CHECK (delivery_radius_km >= 1 AND delivery_radius_km <= 10),
+    orders_paused     BOOLEAN NOT NULL DEFAULT false,
+    public_shop_id    TEXT NOT NULL DEFAULT ('shop_' || substr(md5(gen_random_uuid()::text), 1, 16))
+        CONSTRAINT business_profiles_public_shop_id_key UNIQUE,
 
     -- Store location. Captured during onboarding (or at first product add) and
     -- required before the catalog can be filled. source records HOW it was
@@ -76,6 +104,28 @@ CREATE TABLE public.business_profiles (
         OR store_location_source IN ('gps', 'manual', 'ip_approximate')
     ),
     store_location_captured_at TIMESTAMPTZ,
+
+    -- The shop's OWN UPI account, paid by the QR shown on its orders. NULL
+    -- means "not set up yet" and the app shows no QR then — a payee must
+    -- never be invented or shared between shops. upi_payee_name is the name
+    -- the customer's payment app displays for this account (optional; the
+    -- app falls back to the store name). Checks mirror the client validation
+    -- in src/utils/upi.ts; see migrations/2026-12-10_shop_upi_id.sql.
+    upi_id         TEXT CHECK (
+        upi_id IS NULL
+        OR (
+            upi_id = trim(upi_id)
+            AND char_length(upi_id) BETWEEN 3 AND 64
+            AND upi_id ~ '^[^@\s]+@[^@\s]+$'
+        )
+    ),
+    upi_payee_name TEXT CHECK (
+        upi_payee_name IS NULL
+        OR (
+            upi_payee_name = trim(upi_payee_name)
+            AND char_length(upi_payee_name) BETWEEN 1 AND 64
+        )
+    ),
 
     created_at   TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
@@ -124,6 +174,16 @@ CREATE TABLE public.orders (
     notes            TEXT,
 
     status         TEXT NOT NULL CHECK (status IN ('NEW', 'PREPARING', 'READY_FOR_PICKUP', 'COMPLETED', 'REJECTED', 'CANCELLED')),
+
+    -- MCP provenance (2026-10-26_mcp.sql): who ordered through the AI channel
+    -- and from which price-locked quote. channel='mcp' rows are service-role
+    -- only — see the INSERT policy in section 8 and the placement trigger in
+    -- section 11 (Batch 4, H-M1).
+    customer_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+    channel        TEXT NOT NULL DEFAULT 'whatsapp'
+        CHECK (channel IN ('whatsapp', 'mcp', 'pos')),
+    quote_id       UUID,
+
     created_at     TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
     CONSTRAINT orders_owner_external_id_key UNIQUE (user_id, external_id)
@@ -271,7 +331,9 @@ CREATE TABLE public.device_sessions (
 CREATE TABLE public.merchant_preferences (
     id                   UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id              UUID NOT NULL UNIQUE REFERENCES auth.users(id) ON DELETE CASCADE,
-    preferred_language   TEXT,
+    -- NOT NULL + default per 2026-10-19_null_integrity.sql (localStorage could
+    -- otherwise write NULL before a language was chosen).
+    preferred_language   TEXT NOT NULL DEFAULT 'en',
     ui_theme_preference  TEXT,
     push_token_web       TEXT,
     is_push_subscribed   BOOLEAN NOT NULL DEFAULT false,
@@ -334,15 +396,17 @@ CREATE TRIGGER on_auth_user_created_seed_role
 CREATE TABLE public.user_identities (
     user_id            UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
     email              TEXT,
-    email_verified     BOOLEAN,
-    owner_first_name   TEXT,
-    owner_last_name    TEXT,
-    display_name       TEXT,
+    -- NOT NULL defaults per 2026-10-19_null_integrity.sql: the signup trigger
+    -- below guarantees a real value for each of these on every account.
+    email_verified     BOOLEAN NOT NULL DEFAULT false,
+    owner_first_name   TEXT NOT NULL DEFAULT 'Store',
+    owner_last_name    TEXT NOT NULL DEFAULT 'Owner',
+    display_name       TEXT NOT NULL DEFAULT 'Store Owner',
     avatar_url         TEXT,
-    auth_provider      TEXT,          -- google | email | ...
-    preferred_language TEXT,
+    auth_provider      TEXT NOT NULL DEFAULT 'email',          -- google | email | ...
+    preferred_language TEXT NOT NULL DEFAULT 'en',
     phone              TEXT,
-    signup_at          TIMESTAMPTZ,
+    signup_at          TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
     last_sign_in_at    TIMESTAMPTZ,
     -- Wealth/engagement profiling is opt-in; nothing is offered on it until this
     -- is true. consent_at records when it was given.
@@ -355,6 +419,11 @@ CREATE TABLE public.user_identities (
 
 -- Every new auth user gets an identity row, at the database, for every provider.
 -- SECURITY DEFINER so the insert succeeds regardless of the caller's rights.
+-- Body mirrors 2026-10-19_null_integrity.sql section 5 (Batch 4, H-M5): the
+-- previous version copied `user_metadata.locale` through nullif() alone, so an
+-- email signup with no locale seeded preferred_language = NULL against the
+-- NOT NULL column above; whitespace-only names could likewise seed a NULL
+-- display_name. lang/display_name now coalesce to real defaults.
 CREATE OR REPLACE FUNCTION public.seed_user_identity()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -378,6 +447,7 @@ DECLARE
     last_raw   text  := nullif(substr(full_name, length(first) + 2), '');
     last       text  := coalesce(last_raw, 'Owner');
     prov       text  := coalesce(nullif(app->>'provider', ''), 'email');
+    lang       text  := coalesce(nullif(meta->>'locale', ''), 'en');
 BEGIN
     INSERT INTO public.user_identities (
         user_id, email, email_verified, owner_first_name, owner_last_name,
@@ -389,10 +459,10 @@ BEGIN
         (NEW.email_confirmed_at IS NOT NULL),
         first,
         last,
-        full_name,
+        coalesce(full_name, 'Store Owner'),
         coalesce(nullif(meta->>'picture', ''), nullif(meta->>'avatar_url', '')),
         prov,
-        nullif(meta->>'locale', ''),
+        lang,
         NEW.phone,
         NEW.created_at,
         NEW.last_sign_in_at
@@ -403,6 +473,10 @@ BEGIN
         display_name     = EXCLUDED.display_name,
         email_verified   = EXCLUDED.email_verified,
         auth_provider    = EXCLUDED.auth_provider,
+        preferred_language = coalesce(
+            public.user_identities.preferred_language,
+            EXCLUDED.preferred_language
+        ),
         last_sign_in_at  = coalesce(EXCLUDED.last_sign_in_at, public.user_identities.last_sign_in_at);
     RETURN NEW;
 END;
@@ -421,10 +495,10 @@ SELECT
     u.id,
     u.email,
     (u.email_confirmed_at IS NOT NULL),
-    nullif(regexp_replace(trim(coalesce(
-        u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name', '')), '\s+', ' ', 'g'), ''),
+    coalesce(nullif(regexp_replace(trim(coalesce(
+        u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name', '')), '\s+', ' ', 'g'), ''), 'Store Owner'),
     nullif(coalesce(u.raw_user_meta_data->>'picture', u.raw_user_meta_data->>'avatar_url'), ''),
-    nullif(u.raw_app_meta_data->>'provider', ''),
+    coalesce(nullif(u.raw_app_meta_data->>'provider', ''), 'email'),
     u.created_at
 FROM auth.users u
 ON CONFLICT (user_id) DO NOTHING;
@@ -483,8 +557,11 @@ CREATE POLICY "owner deletes own products" ON public.products
 -- Orders:
 CREATE POLICY "owner selects own orders" ON public.orders
     FOR SELECT USING (auth.uid() = user_id);
+-- channel <> 'mcp' (Batch 4, H-M1): MCP orders are written only by the
+-- SECURITY DEFINER placement RPC under the service role. Without this, any
+-- authenticated shop owner could forge MCP orders attributed to any customer.
 CREATE POLICY "owner inserts own orders" ON public.orders
-    FOR INSERT WITH CHECK (auth.uid() = user_id);
+    FOR INSERT WITH CHECK (auth.uid() = user_id AND channel <> 'mcp');
 CREATE POLICY "owner updates own orders" ON public.orders
     FOR UPDATE USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
 CREATE POLICY "owner deletes own orders" ON public.orders
@@ -680,6 +757,10 @@ AS $$
 $$;
 
 REVOKE ALL ON FUNCTION public.get_user_overview(uuid) FROM PUBLIC, anon, authenticated;
+-- Explicit service-role grant (2026-12-10 Batch 4, L9): the REVOKE above also
+-- strips the implicit PUBLIC grant, so without this line nobody but the owner
+-- can execute the function on no-auto-grant projects.
+GRANT EXECUTE ON FUNCTION public.get_user_overview(uuid) TO service_role;
 
 -- ==============================================================================
 -- 10. STORE LOCATION GUARD
@@ -692,3 +773,712 @@ WITH (security_invoker = true) AS
 SELECT user_id, store_name, category, created_at
 FROM public.business_profiles
 WHERE store_lat IS NULL OR store_lng IS NULL;
+
+-- ==============================================================================
+-- 11. MCP / AI-ORDERING OBJECTS (Batch 4, H-M5 — schema-drift repair)
+-- ==============================================================================
+-- Until Batch 4 this bootstrap built a database with NO customer_profiles,
+-- customer_addresses, order_quotes, push-token tables, or MCP RPCs, so a fresh
+-- install following the header broke every MCP tool. The objects below are the
+-- FINAL state of the migration chain, in dependency order. A fresh bootstrap
+-- applies this section INSTEAD OF replaying migrations/; a live database
+-- applies migrations/ (and never this file). Keep the two in step.
+--
+-- Migration chain this section folds in, in order:
+--   2026-10-17_identity_and_signals.sql        (device_sessions.geo_source CHECK — inline in section 4)
+--   2026-10-19_null_integrity.sql              (seed_user_identity + NOT NULLs — sections 1/5/6b above)
+--   2026-10-19_stock_non_negative.sql          (products_stock_non_negative — section 2 above)
+--   2026-10-26_mcp.sql                         (customer tables, quotes, orders columns, mcp_place_order, mcp_expire_quotes)
+--   2026-10-27_mcp_default_on.sql              (mcp_enabled DEFAULT true — section 1 above)
+--   2026-10-28_mcp_customer_location.sql       (customer_profiles.location_* + CHECKs)
+--   2026-10-29_address_source.sql              (customer_addresses precision_source/geocode_verified)
+--   2026-10-30_quote_request_hash.sql          (order_quotes.request_hash + unique partial index)
+--   2026-10-31_order_customer_mapsurl.sql      (customer.mapsUrl in mcp_place_order)
+--   2026-11-01_mcp_nearby_search.sql            (mcp_find_shops, mcp_search_nearby_products)
+--   2026-12-05_mobile_push_tokens.sql          (user_push_tokens, admin_push_logs)
+--   email_confirmation.sql (repo root file)    (is_email_confirmed)
+--   2026-12-10_quote_expiry_sweep.sql          (mcp_expire_quotes deletes at expires_at)
+--   2026-12-10_shop_upi_id.sql                 (business_profiles.upi_id — section 1 above)
+--   2026-12-10_mcp_* (Batch 4)                 (forgery guard + stock decrement, server-only
+--                                               column guards, 64-bit public_shop_id — section 1,
+--                                               email RPC in chain, get_user_overview grant §9,
+--                                               geo_source backfill — inline CHECK §4)
+-- ==============================================================================
+
+-- ---------------------------------------------------------------------------
+-- 11a. Customer identity + the position captured at MCP sign-in
+--      (2026-10-26_mcp.sql §2 + 2026-10-28_mcp_customer_location.sql)
+-- ---------------------------------------------------------------------------
+CREATE TABLE public.customer_profiles (
+    user_id     UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+    full_name   TEXT,
+    phone       TEXT,
+    -- The customer's last known position, captured with consent in the app.
+    -- Discovery only: delivery still needs a customer_addresses row.
+    location_lat          DOUBLE PRECISION,
+    location_lng          DOUBLE PRECISION,
+    location_accuracy_m   DOUBLE PRECISION,
+    location_source       TEXT
+        CHECK (
+            location_source IS NULL
+            OR location_source IN ('gps', 'ip_approximate', 'manual', 'chat_shared')
+        ),
+    location_label        TEXT,
+    location_captured_at  TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    -- Either both coordinates present and in range, or neither. Written with
+    -- IS NULL on purpose: a CHECK evaluating to NULL counts as satisfied.
+    CONSTRAINT customer_profiles_location_coords_check
+        CHECK (
+            (location_lat IS NULL AND location_lng IS NULL)
+            OR (
+                location_lat IS NOT NULL
+                AND location_lng IS NOT NULL
+                AND location_lat BETWEEN -90 AND 90
+                AND location_lng BETWEEN -180 AND 180
+            )
+        )
+);
+
+ALTER TABLE public.customer_profiles ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "customer selects own profile" ON public.customer_profiles
+    FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "customer inserts own profile" ON public.customer_profiles
+    FOR INSERT WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "customer updates own profile" ON public.customer_profiles
+    FOR UPDATE USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "customer deletes own profile" ON public.customer_profiles
+    FOR DELETE USING (auth.uid() = user_id);
+
+-- ---------------------------------------------------------------------------
+-- 11b. Saved delivery addresses
+--      (2026-10-26_mcp.sql §3 + 2026-10-29_address_source.sql)
+-- ---------------------------------------------------------------------------
+CREATE TABLE public.customer_addresses (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id     UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    label       TEXT,
+    line1       TEXT NOT NULL,
+    line2       TEXT,
+    landmark    TEXT,
+    city        TEXT,
+    state       TEXT,
+    pincode     TEXT,
+    lat         DOUBLE PRECISION NOT NULL,
+    lng         DOUBLE PRECISION NOT NULL,
+    accuracy_m  DOUBLE PRECISION,
+    match_type  TEXT NOT NULL DEFAULT 'area'
+                CHECK (match_type IN ('house', 'street', 'area', 'city')),
+    source      TEXT NOT NULL DEFAULT 'geocoded'
+                CHECK (source IN ('map_pin', 'geocoded', 'manual')),
+    -- HOW the coordinate was obtained (2026-10-29). `geocode_verified` is the
+    -- only flag allowed to unlock house-level delivery language, and the
+    -- provenance trigger in §11h stops client roles from setting it.
+    precision_source  TEXT
+                CHECK (precision_source IS NULL
+                    OR precision_source IN ('app_location', 'chat_shared', 'geocoded', 'typed')),
+    geocode_verified  BOOLEAN NOT NULL DEFAULT false,
+    coords_captured_at TIMESTAMPTZ,
+    is_default  BOOLEAN NOT NULL DEFAULT false,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    CONSTRAINT customer_addresses_coords_check
+        CHECK (lat BETWEEN -90 AND 90 AND lng BETWEEN -180 AND 180)
+);
+
+CREATE INDEX customer_addresses_user_idx
+    ON public.customer_addresses(user_id, created_at DESC);
+
+CREATE UNIQUE INDEX customer_addresses_one_default_idx
+    ON public.customer_addresses(user_id)
+    WHERE is_default = true;
+
+ALTER TABLE public.customer_addresses ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "customer selects own addresses" ON public.customer_addresses
+    FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "customer inserts own addresses" ON public.customer_addresses
+    FOR INSERT WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "customer updates own addresses" ON public.customer_addresses
+    FOR UPDATE USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "customer deletes own addresses" ON public.customer_addresses
+    FOR DELETE USING (auth.uid() = user_id);
+
+-- ---------------------------------------------------------------------------
+-- 11c. Price-locked quotes (the MCP "cart")
+--      (2026-10-26_mcp.sql §4 + 2026-10-30_quote_request_hash.sql)
+-- ---------------------------------------------------------------------------
+CREATE TABLE public.order_quotes (
+    id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id          UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    shop_user_id     UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    address_snapshot JSONB NOT NULL,
+    items            JSONB NOT NULL,
+    total            NUMERIC(12,2) NOT NULL CHECK (total > 0),
+    payment_method   TEXT NOT NULL DEFAULT 'COD' CHECK (payment_method IN ('COD', 'UPI')),
+    notes            TEXT,
+    expires_at       TIMESTAMPTZ NOT NULL,
+    consumed_at      TIMESTAMPTZ,
+    -- sha256 of shop + address + normalised basket (2026-10-30). The unique
+    -- partial index below is what makes a retried quote_order safe.
+    request_hash     TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
+);
+
+CREATE INDEX order_quotes_user_created_idx
+    ON public.order_quotes(user_id, created_at DESC);
+
+CREATE INDEX order_quotes_expiry_idx
+    ON public.order_quotes(expires_at);
+
+CREATE UNIQUE INDEX order_quotes_request_hash_idx
+    ON public.order_quotes(user_id, request_hash)
+    WHERE request_hash IS NOT NULL AND consumed_at IS NULL;
+
+ALTER TABLE public.order_quotes ENABLE ROW LEVEL SECURITY;
+
+-- Writes are service_role only: the server owns price computation and expiry.
+CREATE POLICY "customer selects own quotes" ON public.order_quotes
+    FOR SELECT USING (auth.uid() = user_id);
+
+-- Orders: MCP indexes + the customer's read policy (2026-10-26_mcp.sql §5).
+CREATE INDEX orders_customer_user_created_idx
+    ON public.orders(customer_user_id, created_at DESC)
+    WHERE customer_user_id IS NOT NULL;
+
+CREATE UNIQUE INDEX orders_quote_id_key
+    ON public.orders(quote_id)
+    WHERE quote_id IS NOT NULL;
+
+CREATE POLICY "customer selects own mcp orders" ON public.orders
+    FOR SELECT USING (auth.uid() = customer_user_id);
+
+-- Nearby-search support indexes (2026-11-01_mcp_nearby_search.sql).
+CREATE INDEX business_profiles_mcp_enabled_idx
+    ON public.business_profiles(mcp_enabled)
+    WHERE mcp_enabled = true;
+
+CREATE INDEX business_profiles_store_bbox_idx
+    ON public.business_profiles (store_lat, store_lng)
+    WHERE mcp_enabled = true;
+
+CREATE INDEX products_user_name_idx
+    ON public.products (user_id, lower(name));
+
+-- ---------------------------------------------------------------------------
+-- 11d. Mobile push tokens + admin push log (2026-12-05_mobile_push_tokens.sql)
+-- ---------------------------------------------------------------------------
+CREATE TABLE public.user_push_tokens (
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id      UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    fcm_token    TEXT NOT NULL UNIQUE,
+    platform     TEXT NOT NULL DEFAULT 'android',
+    device_model TEXT,
+    os_version   TEXT,
+    app_version  TEXT,
+    install_id   TEXT,
+    is_active    BOOLEAN NOT NULL DEFAULT true,
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
+);
+
+CREATE INDEX idx_user_push_tokens_user_id
+    ON public.user_push_tokens(user_id);
+
+CREATE INDEX idx_user_push_tokens_active
+    ON public.user_push_tokens(is_active)
+    WHERE is_active = true;
+
+ALTER TABLE public.user_push_tokens ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "owner selects own push tokens" ON public.user_push_tokens
+    FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "owner inserts own push tokens" ON public.user_push_tokens
+    FOR INSERT WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "owner updates own push tokens" ON public.user_push_tokens
+    FOR UPDATE USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "owner deletes own push tokens" ON public.user_push_tokens
+    FOR DELETE USING (auth.uid() = user_id);
+
+-- Service-role only log of admin broadcasts / pushes: RLS on, no policies.
+CREATE TABLE public.admin_push_logs (
+    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    title         TEXT NOT NULL,
+    body          TEXT NOT NULL,
+    target_scope  TEXT NOT NULL,
+    target_count  INTEGER NOT NULL DEFAULT 0,
+    success_count INTEGER NOT NULL DEFAULT 0,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    sent_at       TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
+);
+
+ALTER TABLE public.admin_push_logs ENABLE ROW LEVEL SECURITY;
+
+-- ---------------------------------------------------------------------------
+-- 11e. Email-confirmation RPC (email_confirmation.sql; in-chain copy at
+--      2026-12-10_mcp_email_confirmation_rpc.sql). Service role only.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.is_email_confirmed(p_email text)
+RETURNS boolean
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM auth.users u
+    WHERE lower(u.email) = lower(p_email)
+      AND u.email_confirmed_at IS NOT NULL
+  );
+$$;
+
+REVOKE ALL ON FUNCTION public.is_email_confirmed(text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.is_email_confirmed(text) TO service_role;
+
+-- ---------------------------------------------------------------------------
+-- 11f. Quote expiry sweep — FINAL form (2026-12-10_quote_expiry_sweep.sql
+--      supersedes the 24-hour grace in 2026-10-26_mcp.sql §7).
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.mcp_expire_quotes()
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    removed INTEGER;
+BEGIN
+    DELETE FROM public.order_quotes
+    WHERE consumed_at IS NULL
+      AND expires_at <= now();
+    GET DIAGNOSTICS removed = ROW_COUNT;
+    RETURN removed;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.mcp_expire_quotes() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.mcp_expire_quotes() TO service_role;
+
+-- ---------------------------------------------------------------------------
+-- 11g. Nearby search RPCs (2026-11-01_mcp_nearby_search.sql, verbatim) and
+--      the placement RPC (2026-10-31 shape + Batch 4 stock decrement).
+--      Both groups are service-role only: they return merchant identifiers
+--      and coordinates no customer token may call for directly.
+-- ---------------------------------------------------------------------------
+
+
+CREATE OR REPLACE FUNCTION public.mcp_find_shops(
+    p_lat double precision,
+    p_lng double precision,
+    p_radius_km double precision DEFAULT 5,
+    p_query text DEFAULT NULL,
+    p_limit integer DEFAULT 10,
+    -- The out-of-range message needs "how far is the nearest shop", which is a
+    -- different question from "which shops deliver here". Without this flag the
+    -- radius filter also applies to the probe and the answer is always empty.
+    p_ignore_radius boolean DEFAULT false
+)
+RETURNS TABLE (
+    shop_id text,
+    user_id uuid,
+    name text,
+    latitude double precision,
+    longitude double precision,
+    distance_km double precision,
+    delivery_radius_km double precision,
+    item_count bigint,
+    orders_paused boolean
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+    WITH bbox AS (
+        SELECT
+            p_lat AS lat,
+            p_lng AS lng,
+            -- 1 degree of latitude is ~111 km; the longitude degree shrinks with
+            -- the cosine of the latitude. Both are widened by 1 % so a point on
+            -- the edge of the circle is never dropped by rounding.
+            (p_radius_km / 111.045) * 1.01 AS dlat,
+            (p_radius_km / (111.045 * GREATEST(cos(radians(p_lat)), 0.01))) * 1.01 AS dlng
+    ),
+    candidates AS (
+        SELECT
+            b.public_shop_id,
+            b.user_id,
+            b.store_name,
+            b.store_lat,
+            b.store_lng,
+            b.delivery_radius_km,
+            b.orders_paused,
+            2 * 6371 * asin(sqrt(
+                power(sin(radians((b.store_lat - bbox.lat) / 2)), 2) +
+                cos(radians(bbox.lat)) * cos(radians(b.store_lat)) *
+                power(sin(radians((b.store_lng - bbox.lng) / 2)), 2)
+            )) AS distance_km
+        FROM public.business_profiles b
+        CROSS JOIN bbox
+        WHERE b.mcp_enabled = true
+          -- A paused shop cannot accept an order, and discovery that offers one
+          -- is worse than discovery that omits it: the customer would build a
+          -- basket the shop will refuse. (mcp_search_nearby_products filters the
+          -- same way; a "closed" hint belongs to get_shop, not to a list.)
+          AND b.orders_paused = false
+          AND b.store_lat IS NOT NULL
+          AND b.store_lng IS NOT NULL
+          -- An IP-approximate position cannot be trusted to rank a delivery.
+          AND COALESCE(b.store_location_source, '') <> 'ip_approximate'
+          AND b.store_lat BETWEEN bbox.lat - bbox.dlat AND bbox.lat + bbox.dlat
+          AND b.store_lng BETWEEN bbox.lng - bbox.dlng AND bbox.lng + bbox.dlng
+    )
+    SELECT
+        c.public_shop_id,
+        c.user_id,
+        c.store_name,
+        c.store_lat,
+        c.store_lng,
+        c.distance_km,
+        c.delivery_radius_km,
+        counts.item_count,
+        c.orders_paused
+    FROM candidates c
+    LEFT JOIN LATERAL (
+        SELECT count(*) AS item_count FROM public.products p WHERE p.user_id = c.user_id
+    ) counts ON true
+    WHERE (p_ignore_radius OR c.distance_km <= LEAST(c.delivery_radius_km, p_radius_km))
+      AND counts.item_count > 0
+      AND (p_query IS NULL OR c.store_name ILIKE '%' || p_query || '%')
+    ORDER BY c.distance_km ASC, counts.item_count DESC, c.public_shop_id ASC
+    LIMIT GREATEST(1, LEAST(p_limit, 50));
+$$;
+
+CREATE OR REPLACE FUNCTION public.mcp_search_nearby_products(
+    p_lat double precision,
+    p_lng double precision,
+    p_radius_km double precision DEFAULT 5,
+    p_tokens text[] DEFAULT NULL,
+    p_limit integer DEFAULT 40
+)
+RETURNS TABLE (
+    shop_id text,
+    user_id uuid,
+    name text,
+    latitude double precision,
+    longitude double precision,
+    distance_km double precision,
+    product_id text,
+    product_name text,
+    price text,
+    unit text,
+    stock integer
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+    WITH bbox AS (
+        SELECT
+            p_lat AS lat,
+            p_lng AS lng,
+            (p_radius_km / 111.045) * 1.01 AS dlat,
+            (p_radius_km / (111.045 * GREATEST(cos(radians(p_lat)), 0.01))) * 1.01 AS dlng
+    ),
+    shops AS (
+        SELECT
+            b.public_shop_id,
+            b.user_id,
+            b.store_name,
+            b.store_lat,
+            b.store_lng,
+            b.delivery_radius_km,
+            2 * 6371 * asin(sqrt(
+                power(sin(radians((b.store_lat - bbox.lat) / 2)), 2) +
+                cos(radians(bbox.lat)) * cos(radians(b.store_lat)) *
+                power(sin(radians((b.store_lng - bbox.lng) / 2)), 2)
+            )) AS distance_km
+        FROM public.business_profiles b
+        CROSS JOIN bbox
+        WHERE b.mcp_enabled = true
+          AND b.orders_paused = false
+          AND b.store_lat IS NOT NULL
+          AND b.store_lng IS NOT NULL
+          AND COALESCE(b.store_location_source, '') <> 'ip_approximate'
+          AND b.store_lat BETWEEN bbox.lat - bbox.dlat AND bbox.lat + bbox.dlat
+          AND b.store_lng BETWEEN bbox.lng - bbox.dlng AND bbox.lng + bbox.dlng
+    )
+    SELECT
+        s.public_shop_id,
+        s.user_id,
+        s.store_name,
+        s.store_lat,
+        s.store_lng,
+        s.distance_km,
+        p.external_id,
+        p.name,
+        p.price,
+        p.stock_unit,
+        p.stock
+    FROM shops s
+    JOIN public.products p ON p.user_id = s.user_id
+    WHERE s.distance_km <= LEAST(s.delivery_radius_km, p_radius_km)
+      AND p.stock > 0
+      AND (
+          p_tokens IS NULL
+          OR cardinality(p_tokens) = 0
+          -- ANY token (OR). The tokens are alias alternatives — "soap" and
+          -- "sabun" describe the same shelf item — so requiring all of them would
+          -- match nothing. Ranking inside one shop stays in mcp/catalog.js, where
+          -- a multi-word query can be scored properly.
+          OR EXISTS (
+              SELECT 1 FROM unnest(p_tokens) AS token
+              WHERE trim(token) <> '' AND p.name ILIKE '%' || trim(token) || '%'
+          )
+      )
+    ORDER BY s.distance_km ASC, p.name ASC
+    LIMIT GREATEST(1, LEAST(p_limit, 100));
+$$;
+
+REVOKE ALL ON FUNCTION public.mcp_find_shops(double precision, double precision, double precision, text, integer, boolean) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.mcp_search_nearby_products(double precision, double precision, double precision, text[], integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.mcp_find_shops(double precision, double precision, double precision, text, integer, boolean) TO service_role;
+GRANT EXECUTE ON FUNCTION public.mcp_search_nearby_products(double precision, double precision, double precision, text[], integer) TO service_role;
+
+-- ---------------------------------------------------------------------------
+-- 11h. Server-only column + MCP-channel guards (Batch 4 migrations
+--      2026-12-10_mcp_server_only_columns_guard.sql and
+--      2026-12-10_mcp_order_forgery_and_stock.sql §2, verbatim).
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.guard_device_sessions_server_fields()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+BEGIN
+    IF auth.role() = 'service_role' OR current_user = 'service_role' THEN
+        RETURN NEW;
+    END IF;
+
+    IF TG_OP = 'INSERT' THEN
+        NEW.client_ip_hash := NULL;
+        NEW.ip_derived_country := NULL;
+        NEW.ip_derived_region_state := NULL;
+        NEW.ip_derived_city := NULL;
+        NEW.ip_derived_postal_code := NULL;
+        NEW.captured_by := 'client';
+    ELSE
+        NEW.client_ip_hash := OLD.client_ip_hash;
+        NEW.ip_derived_country := OLD.ip_derived_country;
+        NEW.ip_derived_region_state := OLD.ip_derived_region_state;
+        NEW.ip_derived_city := OLD.ip_derived_city;
+        NEW.ip_derived_postal_code := OLD.ip_derived_postal_code;
+        NEW.captured_by := OLD.captured_by;
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.guard_device_sessions_server_fields() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.guard_device_sessions_server_fields() TO anon, authenticated, service_role;
+
+DROP TRIGGER IF EXISTS device_sessions_server_fields_guard ON public.device_sessions;
+CREATE TRIGGER device_sessions_server_fields_guard
+    BEFORE INSERT OR UPDATE ON public.device_sessions
+    FOR EACH ROW EXECUTE FUNCTION public.guard_device_sessions_server_fields();
+
+CREATE OR REPLACE FUNCTION public.guard_customer_addresses_provenance()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+BEGIN
+    IF auth.role() = 'service_role' OR current_user = 'service_role' THEN
+        RETURN NEW;
+    END IF;
+
+    -- A client write can never claim another party verified its coordinate.
+    NEW.geocode_verified := false;
+    IF NEW.precision_source = 'geocoded' THEN
+        NEW.precision_source := 'typed';
+    END IF;
+    IF NEW.match_type = 'house' THEN
+        NEW.match_type := 'street';
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.guard_customer_addresses_provenance() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.guard_customer_addresses_provenance() TO anon, authenticated, service_role;
+
+DROP TRIGGER IF EXISTS customer_addresses_provenance_guard ON public.customer_addresses;
+CREATE TRIGGER customer_addresses_provenance_guard
+    BEFORE INSERT OR UPDATE ON public.customer_addresses
+    FOR EACH ROW EXECUTE FUNCTION public.guard_customer_addresses_provenance();
+
+CREATE OR REPLACE FUNCTION public.guard_mcp_order_channel()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+DECLARE
+    v_role text := auth.role();
+BEGIN
+    IF NEW.channel = 'mcp' THEN
+        IF v_role = 'service_role'
+           OR current_user = 'service_role'
+           OR (v_role IS NULL AND current_user NOT IN ('anon', 'authenticated'))
+        THEN
+            RETURN NEW;
+        END IF;
+        RAISE EXCEPTION 'mcp_channel_service_only' USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.guard_mcp_order_channel() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.guard_mcp_order_channel() TO anon, authenticated, service_role;
+
+DROP TRIGGER IF EXISTS orders_mcp_channel_guard ON public.orders;
+CREATE TRIGGER orders_mcp_channel_guard
+    BEFORE INSERT ON public.orders
+    FOR EACH ROW EXECUTE FUNCTION public.guard_mcp_order_channel();
+
+CREATE OR REPLACE FUNCTION public.mcp_place_order(
+    p_quote_id UUID,
+    p_user_id UUID,
+    p_external_id TEXT
+)
+RETURNS public.orders
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+    q public.order_quotes;
+    existing public.orders;
+    created public.orders;
+    addr JSONB;
+    customer JSONB;
+    prod RECORD;
+    requested INTEGER;
+    line_count INTEGER;
+    found_count INTEGER;
+BEGIN
+    SELECT * INTO q
+    FROM public.order_quotes
+    WHERE id = p_quote_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'quote_not_found' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF q.user_id <> p_user_id THEN
+        RAISE EXCEPTION 'quote_not_owned' USING ERRCODE = 'P0001';
+    END IF;
+
+    -- Idempotent retry: the quote was consumed, return the order it produced.
+    -- This returns BEFORE the stock block, so a replay never decrements twice.
+    IF q.consumed_at IS NOT NULL THEN
+        SELECT * INTO existing FROM public.orders WHERE quote_id = p_quote_id;
+        IF FOUND THEN
+            RETURN existing;
+        END IF;
+        RAISE EXCEPTION 'quote_already_used' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF q.expires_at <= now() THEN
+        RAISE EXCEPTION 'quote_expired' USING ERRCODE = 'P0001';
+    END IF;
+
+    -- Stock: lock the quoted products in id order (one global lock order for
+    -- every placement, so concurrent orders cannot deadlock), verify, decrement.
+    -- Quantities are aggregated per productId defensively: buildQuote already
+    -- merges duplicates, but a hand-written quote row must not double-sell.
+    SELECT COUNT(DISTINCT COALESCE(item->>'productId', item->>'product_id'))
+    INTO line_count
+    FROM jsonb_array_elements(q.items) AS item;
+
+    SELECT COUNT(*)
+    INTO found_count
+    FROM public.products p
+    WHERE p.user_id = q.shop_user_id
+      AND p.external_id IN (
+          SELECT DISTINCT COALESCE(item->>'productId', item->>'product_id')
+          FROM jsonb_array_elements(q.items) AS item
+      );
+
+    IF found_count <> line_count THEN
+        RAISE EXCEPTION 'product_not_found' USING ERRCODE = 'P0001';
+    END IF;
+
+    FOR prod IN
+        SELECT p.id, p.external_id, p.stock
+        FROM public.products p
+        WHERE p.user_id = q.shop_user_id
+          AND p.external_id IN (
+              SELECT DISTINCT COALESCE(item->>'productId', item->>'product_id')
+              FROM jsonb_array_elements(q.items) AS item
+          )
+        ORDER BY p.id
+        FOR UPDATE
+    LOOP
+        SELECT COALESCE(SUM(CASE WHEN COALESCE(item->>'productId', item->>'product_id') = prod.external_id THEN (item->>'quantity')::integer ELSE 0 END), 0)::integer
+        INTO requested
+        FROM jsonb_array_elements(q.items) AS item;
+
+        IF requested > prod.stock THEN
+            RAISE EXCEPTION 'insufficient_stock' USING ERRCODE = 'P0001';
+        END IF;
+
+        IF requested > 0 THEN
+            UPDATE public.products
+            SET stock = stock - requested,
+                updated_at = now()
+            WHERE id = prod.id;
+        END IF;
+    END LOOP;
+
+    addr := q.address_snapshot;
+    customer := jsonb_build_object(
+        'name', COALESCE(addr->>'name', 'Customer'),
+        'whatsappNumber', COALESCE(addr->>'phone', ''),
+        'address', COALESCE(addr->>'address', ''),
+        'mapsUrl', addr->>'mapsUrl',
+        'location', jsonb_build_object(
+            'latitude', (addr->>'lat')::DOUBLE PRECISION,
+            'longitude', (addr->>'lng')::DOUBLE PRECISION,
+            'mapsUrl', addr->>'mapsUrl'
+        ),
+        'latitude', (addr->>'lat')::DOUBLE PRECISION,
+        'longitude', (addr->>'lng')::DOUBLE PRECISION
+    );
+
+    INSERT INTO public.orders (
+        user_id, external_id, customer, items, total, payment_method,
+        customer_phone, customer_name, delivery_address, notes, status,
+        customer_user_id, channel, quote_id, created_at, updated_at
+    ) VALUES (
+        q.shop_user_id, p_external_id, customer, q.items, q.total, q.payment_method,
+        addr->>'phone', COALESCE(addr->>'name', 'Customer'), addr->>'address',
+        q.notes, 'NEW', p_user_id, 'mcp', q.id, now(), now()
+    )
+    RETURNING * INTO created;
+
+    UPDATE public.order_quotes SET consumed_at = now() WHERE id = q.id;
+
+    RETURN created;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.mcp_place_order(UUID, UUID, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.mcp_place_order(UUID, UUID, TEXT) TO service_role;

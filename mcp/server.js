@@ -2,9 +2,9 @@ import crypto from 'node:crypto';
 import { McpServer, createMcpHandler, requireBearerAuth, getOAuthProtectedResourceMetadataUrl } from '@modelcontextprotocol/server';
 import { authUserId, createVerifier } from './auth.js';
 import { createAnonKeyResolver } from './keys.js';
-import { takeRetryCount } from './net.js';
+import { peekRetryCount, takeRetryCount } from './net.js';
 import { toolLogLine } from './logging.js';
-import { protectedResourceMetadata } from './authConfig.js';
+import { protectedResourceMetadata, requiresWriteScope, hasRequiredScopes } from './authConfig.js';
 import { serviceClient, userClient } from './supabase.js';
 import { createRepo } from './repo.js';
 import { registerTools } from './tools.js';
@@ -118,10 +118,12 @@ export function createFetchHandler(config, overrides = {}) {
   const mcp = createMcpHandler(createServerFactory(config, overrides));
   const verifier = overrides.verifier || createVerifier(config);
   const metadataUrl = getOAuthProtectedResourceMetadataUrl(new URL(config.publicUrl));
+  const effectiveExpectedResource =
+    config.expectedResource || (!config.allowInsecure ? config.publicUrl : '');
   const gate = requireBearerAuth({
     verifier,
     resourceMetadataUrl: metadataUrl,
-    ...(config.expectedResource ? { expectedResource: new URL(config.expectedResource) } : {}),
+    ...(effectiveExpectedResource ? { expectedResource: new URL(effectiveExpectedResource) } : {}),
   });
 
   // Only verify the anon key when this handler will really build Supabase
@@ -158,20 +160,17 @@ export function createFetchHandler(config, overrides = {}) {
     }
 
     if (path === '/health') {
-      // QA needs to see this without a client: a refused anon key is invisible
-      // until a customer opens a chat and every owned-row tool fails. The probe
-      // result is cached per instance, so repeated health checks stay cheap.
-      const supabaseKey = keyResolver ? await keyResolver.ensure().catch(() => 'unknown') : 'skipped';
+      // Deliberately minimal (Batch 4, L3): liveness and the kill-switch state
+      // only. The anon-key verdict used to ride along here so QA could see a
+      // broken deployment without a client; an unauthenticated endpoint naming
+      // which server credential is broken is worth less than the recon it
+      // hands out. The probe still runs on the MCP path, where a refused key
+      // fails the call as server_misconfigured (see below).
       return json(
         {
           ok: true,
           service: 'dukaan-mcp',
           enabled: Boolean(config.enabled),
-          auth: 'supabase',
-          supabaseKey,
-          ...(supabaseKey === 'invalid'
-            ? { warning: 'SUPABASE_ANON_KEY is not valid for this project: customer-owned tools will fail until it is updated.' }
-            : {}),
         },
         200,
         request,
@@ -188,6 +187,28 @@ export function createFetchHandler(config, overrides = {}) {
     if (auth instanceof Response) {
       console.log(toolLogLine({ tool: request.headers.get('mcp-method') || 'auth', userId: null, durationMs: Date.now() - started, ok: false, status: auth.status }));
       return withCors(auth, request, config);
+    }
+
+    const rpcPayload = request.method === 'POST' ? await request.clone().json().catch(() => null) : null;
+    const writeRequired = requiresWriteScope(rpcPayload);
+
+    // Mutating MCP tools bypass cached verification so revoked sessions fail immediately.
+    if (writeRequired && auth.token) {
+      try {
+        await verifier.verifyAccessToken(auth.token, { bypassCache: true });
+      } catch {
+        return json({ error: 'invalid_token' }, 401, request, config, {
+          'WWW-Authenticate': `Bearer error="invalid_token", resource_metadata="${metadataUrl}"`,
+        });
+      }
+    }
+
+    if (!hasRequiredScopes(auth.scopes, writeRequired)) {
+      const neededScope = writeRequired ? 'dukan:write' : 'dukan:read';
+      console.log(toolLogLine({ tool: request.headers.get('mcp-method') || 'mcp', userId: authUserId(auth), durationMs: Date.now() - started, ok: false, code: 'insufficient_scope', status: 403 }));
+      return json({ error: 'insufficient_scope', required_scope: neededScope }, 403, request, config, {
+        'WWW-Authenticate': `Bearer error="insufficient_scope", scope="${neededScope}"`,
+      });
     }
 
     // Before any tool runs, make sure the per-request user client will be built
@@ -215,16 +236,25 @@ export function createFetchHandler(config, overrides = {}) {
 
     try {
       const diagnostics = {};
+      // The retry tally lives in mcp/net.js because the resilient fetch is a
+      // module singleton shared by both Supabase clients. Record this
+      // request's delta into its own diagnostics bag (Batch 4, L5) instead of
+      // attributing the drained global to whichever request logs next; under
+      // concurrency the delta can still include a neighbour's retry, which is
+      // why the field stays a diagnostic, not a metric.
+      const retriesBefore = peekRetryCount();
       // Hand the bag to the tools through the auth object the SDK forwards.
       auth.extra = { ...(auth.extra || {}), diagnostics };
       const response = await mcp.fetch(request, { authInfo: auth });
+      diagnostics.retryCount = Math.max(0, peekRetryCount() - retriesBefore);
+      takeRetryCount();
       console.log(toolLogLine({
         tool: request.headers.get('mcp-method') || 'mcp',
         userId: authUserId(auth),
         durationMs: Date.now() - started,
         ok: response.status < 500,
         status: response.status,
-        retryCount: takeRetryCount(),
+        retryCount: diagnostics.retryCount,
         shopCount: diagnostics.shopCount,
         precision: diagnostics.precision,
       }));

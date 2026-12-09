@@ -1,19 +1,28 @@
 /**
- * The four messages a shopkeeper action sends to the customer.
- *
- * These strings used to be inline inside the Express routes in server.js, which
- * made them impossible to test without booting WhatsApp. They live here now:
- * notifyCustomer() takes the socket, so a test can hand it a fake one and assert
- * exactly what the customer would receive.
+ * The messages a shopkeeper action sends to the customer.
  */
 import {
   acceptedMessage,
   atPickupMessage,
+  cancelledMessage,
   deliveredMessage,
   rejectedMessage,
 } from './messages.js';
 
-export const NOTIFICATION_KINDS = ['accepted', 'atPickup', 'delivered', 'rejected'];
+export const NOTIFICATION_KINDS = ['accepted', 'atPickup', 'delivered', 'rejected', 'cancelled'];
+
+export function resolveCustomerWhatsappJid(order) {
+  if (!order) return null;
+  const direct = String(order.customerJid || '').trim();
+  if (direct && direct.includes('@')) return direct;
+
+  const rawPhone = String(order.customerPhone || order.customer?.whatsappNumber || '').trim();
+  const digits = rawPhone.replace(/\D/g, '');
+  if (digits.length >= 8) {
+    return `${digits}@s.whatsapp.net`;
+  }
+  return null;
+}
 
 /**
  * The text for one order event. `extra.reason` is used by 'rejected'.
@@ -30,6 +39,8 @@ export function orderNotificationText(kind, order, extra = {}) {
       return deliveredMessage(order);
     case 'rejected':
       return rejectedMessage(order, extra.reason);
+    case 'cancelled':
+      return cancelledMessage(order);
     default:
       return '';
   }
@@ -38,14 +49,15 @@ export function orderNotificationText(kind, order, extra = {}) {
 /**
  * Sends the customer their notification for this order event.
  *
- * Returns the text that was sent, so the caller (or a test) can see it. Returns
- * null when there is nothing to send or no one to send it to. Throws only if the
- * underlying send fails, so the route keeps its own error logging.
+ * Resolves `order.customerJid`, falling back to `customerPhone` / `customer.whatsappNumber`
+ * so cloud-synced or restarted orders notify reliably.
  */
 export async function notifyCustomer(sock, order, kind, extra = {}) {
-  if (!sock || !order || !order.customerJid) return null;
+  if (!sock || !order) return null;
+  const targetJid = resolveCustomerWhatsappJid(order);
+  if (!targetJid) return null;
   const text = orderNotificationText(kind, order, extra);
   if (!text) return null;
-  await sock.sendMessage(order.customerJid, { text });
+  await sock.sendMessage(targetJid, { text });
   return text;
 }

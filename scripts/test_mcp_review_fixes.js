@@ -64,6 +64,7 @@ const appLocation = {
         eq() { return api; },
         is() { return api; },
         gte() { return api; },
+        gt() { return api; },
         order() { return api; },
         limit() { return api; },
         single() {

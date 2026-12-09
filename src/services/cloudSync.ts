@@ -1,87 +1,50 @@
 import { supabase, isSupabaseConfigured } from '../supabase.ts';
-import { isMcpOrderId } from '../utils/orderOwnership.ts';
-import { Product, Order } from '../types.ts';
-import type { User } from './auth.ts';
-import { isSignupAfterCutoff } from '../utils/walkthroughGate.js';
+import { Order, Product } from '../types.ts';
 import { staleExternalIds } from '../utils/catalogSync.js';
-import { collectDeviceSession, noteSyncError } from '../utils/telemetry.ts';
-import { getStoredStoreLocation, StoreLocation } from '../utils/location.ts';
 import {
-  ownerColumnsFromAuthUser,
-  identityRowFromAuthUser,
-  orderRowFromOrder,
   isMissingOptionalColumnError,
+  mergeCloudAndLocalOrders,
+  mergeCloudAndLocalProducts,
+  orderRowFromOrder,
+  ownerColumnsFromAuthUser,
   stripOptionalOrderColumns,
 } from '../utils/cloudRows.ts';
+import { getStoredStoreLocation, StoreLocation } from '../utils/location.ts';
+import {
+  getStoredShopUpiDetails,
+  isValidUpiId,
+  normalizeUpiId,
+  normalizeUpiPayeeName,
+} from '../utils/upi.ts';
+import { isMcpOrderId } from '../utils/orderOwnership.ts';
+import { noteSyncError } from '../utils/telemetry.ts';
+import { isSignupAfterCutoff } from '../utils/walkthroughGate.js';
+import type { User } from './auth.ts';
+import { currentAuthUser, nonNullColumns, requireCloudUserId, resolveActiveUserId } from './cloudSession.ts';
+import {
+  fetchMerchantPreferencesFromCloud,
+  saveMerchantPreferencesToCloud,
+} from './cloudTelemetry.ts';
 
-/**
- * Helper to resolve the active user ID from explicit argument, Supabase session,
- * or localStorage cached auth state (dukan-auth-user).
- */
-export const resolveActiveUserId = async (explicitUserId?: string): Promise<string | null> => {
-  if (explicitUserId) return explicitUserId;
+export { resolveActiveUserId } from './cloudSession.ts';
+export {
+  deactivatePushTokenInCloud,
+  fetchMerchantPreferencesFromCloud,
+  registerPushTokenForUser,
+  saveDeviceSessionToCloud,
+  saveMerchantPreferencesToCloud,
+  saveUserIdentityToCloud,
+  syncDeviceSessionOnceForAppLoad,
+  syncMerchantPreferencesOnceForAppLoad,
+  syncPushTokenToCloud,
+  syncUserIdentityOnceForAppLoad,
+} from './cloudTelemetry.ts';
 
-  try {
-    const { data: { session } } = await supabase.auth.getSession();
-    if (session?.user?.id) return session.user.id;
-  } catch (e) {
-    // Ignore error
-  }
-
-  try {
-    const cached = localStorage.getItem('dukan-auth-user');
-    if (cached) {
-      const parsed = JSON.parse(cached);
-      if (parsed?.id) return parsed.id;
-    }
-  } catch (e) {
-    // Ignore error
-  }
-
-  return null;
-};
-
-// NOTE: `claimUnassignedRecords` was removed deliberately. It ran an unscoped
-// `UPDATE ... WHERE user_id IS NULL` on products and orders, so the first
-// account to sign in absorbed every unowned row in the whole database. Guest
-// sessions no longer write to Supabase at all, so there is nothing to claim.
-
-/** The signed-in auth user, metadata included. Null for a cached/guest session. */
-const currentAuthUser = async (): Promise<User | null> => {
-  try {
-    const { data: { session } } = await supabase.auth.getSession();
-    return session?.user ?? null;
-  } catch (e) {
-    return null;
-  }
-};
-
-/**
- * Drop null/undefined values so an upsert can never blank a column that already
- * holds a real value (an older session with empty metadata, say).
- */
-const nonNullColumns = (columns: Record<string, unknown>): Record<string, unknown> => {
-  const kept: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(columns)) {
-    if (value !== null && value !== undefined) kept[key] = value;
-  }
-  return kept;
-};
-
-/**
- * Decides whether this session belongs to a signup that happened after the
- * walkthrough rollout. Reads `user_identities.signup_at`, which the signup
- * trigger seeds for email and Google accounts alike. Guests, missing sessions,
- * and failed lookups all fail closed: better to skip the tour than show it to
- * an existing store.
- */
+/** Decides whether this session belongs to a post-walkthrough signup. */
 export const isNewSignupForWalkthrough = async (): Promise<boolean> => {
   if (!isSupabaseConfigured()) return false;
-
   const user = await currentAuthUser();
   if (!user) return false;
-
-  let signupAt: string | null | undefined = user.created_at;
 
   try {
     const { data, error } = await supabase
@@ -90,18 +53,13 @@ export const isNewSignupForWalkthrough = async (): Promise<boolean> => {
       .eq('user_id', user.id)
       .maybeSingle();
     if (error) return false;
-    signupAt = data?.signup_at ?? user.created_at;
+    return isSignupAfterCutoff(data?.signup_at ?? user.created_at);
   } catch {
     return false;
   }
-
-  return isSignupAfterCutoff(signupAt);
 };
 
-/**
- * Safely saves the business profile to Supabase database without blocking the UI.
- * Associates record with user_id if user is logged in or cached.
- */
+/** Saves the business profile to Supabase (guests write locally only). */
 export const saveBusinessProfileToCloud = async (
   storeName: string,
   profileData?: any,
@@ -110,14 +68,7 @@ export const saveBusinessProfileToCloud = async (
 ): Promise<void> => {
   try {
     if (!storeName) return;
-    if (!isSupabaseConfigured()) {
-      console.log('Supabase not configured. Business profile stored locally.');
-      return;
-    }
-
-    const userId = await resolveActiveUserId(explicitUserId);
-    // Guests never write to the shared cloud tables — an ownerless profile row
-    // would be adopted by whichever account signs in next.
+    const userId = await requireCloudUserId(explicitUserId);
     if (!userId) return;
 
     const effectiveProfile = profileData || {
@@ -129,11 +80,7 @@ export const saveBusinessProfileToCloud = async (
       preferredLanguage: localStorage.getItem('dukan-language') || 'en',
     };
 
-    // The store's position is its own fact, not part of the profile blob: it is
-    // what a new device restores to answer "where is this shop?" without asking
-    // the shopkeeper to stand in it again.
     const storeLocation = getStoredStoreLocation();
-
     const localName = typeof localStorage !== 'undefined' ? localStorage.getItem('dukan-profile-name') : null;
     const authOwnerCols = ownerColumnsFromAuthUser(await currentAuthUser());
     if (!authOwnerCols.owner_first_name && localName) {
@@ -142,33 +89,83 @@ export const saveBusinessProfileToCloud = async (
       authOwnerCols.owner_last_name = parts.length > 1 ? parts.slice(1).join(' ') : 'Owner';
     }
 
-    const { error } = await supabase
-      .from('business_profiles')
-      .upsert({
-        user_id: userId,
-        store_name: storeName,
-        category: effectiveProfile?.storeDetails?.category ?? localStorage.getItem('dukan-store-category') ?? 'Kirana / General Store',
-        profile_data: effectiveProfile,
-        onboarding: onboarding ?? {},
-        // Owner identity, mirrored from the auth session: first/last name, picture,
-        // provider and language. Without this the dashboard has only the raw
-        // profile_data blob and these columns stay NULL.
-        ...nonNullColumns(authOwnerCols),
-        preferred_language: localStorage.getItem('dukan-language') || effectiveProfile?.preferredLanguage || 'en',
-        ...(storeLocation ? {
-          store_lat: storeLocation.lat,
-          store_lng: storeLocation.lng,
-          store_location_accuracy_m: storeLocation.accuracy_m,
-          store_location_source: storeLocation.source,
-          store_location_captured_at: storeLocation.captured_at,
-        } : {}),
-        updated_at: new Date().toISOString()
-      }, { onConflict: 'user_id' });
+    // The shop's own UPI details (`upi_id` / `upi_payee_name` columns, mirrored
+    // into `profile_data`). An explicit value from the caller wins — including
+    // '' from Manage Store, which means the shop cleared it. When the caller
+    // does not mention UPI at all (Edit Profile, supplier saves, …) the
+    // device-stored value is carried forward, so those saves never clear a
+    // UPI ID they know nothing about. An invalid handle is left out of the
+    // payload rather than failing the whole profile save.
+    const explicitUpiId =
+      effectiveProfile?.upiId !== undefined ? effectiveProfile.upiId : effectiveProfile?.storeDetails?.upiId;
+    const explicitUpiPayeeName =
+      effectiveProfile?.upiPayeeName !== undefined
+        ? effectiveProfile.upiPayeeName
+        : effectiveProfile?.storeDetails?.upiPayeeName;
+    const storedUpi = getStoredShopUpiDetails();
+    const resolvedUpiId = normalizeUpiId(explicitUpiId !== undefined ? explicitUpiId : storedUpi.upiId);
+    const upiIdUsable = !resolvedUpiId || isValidUpiId(resolvedUpiId);
+    if (resolvedUpiId && !upiIdUsable) {
+      console.warn('Not saving an invalid shop UPI ID:', resolvedUpiId);
+    }
+    const payeeNameSource = explicitUpiPayeeName !== undefined ? explicitUpiPayeeName : storedUpi.upiPayeeName;
+    const payeeNameTrimmed = typeof payeeNameSource === 'string' ? payeeNameSource.trim() : '';
+    const resolvedUpiPayeeName = normalizeUpiPayeeName(payeeNameSource);
+    const payeeNameUsable = !(payeeNameTrimmed && !resolvedUpiPayeeName);
+    if (payeeNameTrimmed && !payeeNameUsable) {
+      console.warn('Not saving an over-long shop UPI payee name.');
+    }
+    // Ride along in `profile_data` too, so the value survives even against a
+    // database that has not run the upi_id migration yet (see the retry below).
+    const profileDataForSave =
+      (resolvedUpiId && upiIdUsable) || resolvedUpiPayeeName
+        ? {
+            ...effectiveProfile,
+            ...(resolvedUpiId && upiIdUsable ? { upiId: resolvedUpiId } : {}),
+            ...(resolvedUpiPayeeName ? { upiPayeeName: resolvedUpiPayeeName } : {}),
+          }
+        : effectiveProfile;
+
+    const payload: Record<string, any> = {
+      user_id: userId,
+      store_name: storeName,
+      category:
+        effectiveProfile?.storeDetails?.category ??
+        localStorage.getItem('dukan-store-category') ??
+        'Kirana / General Store',
+      profile_data: profileDataForSave,
+      onboarding: onboarding ?? {},
+      ...nonNullColumns(authOwnerCols),
+      preferred_language: localStorage.getItem('dukan-language') || effectiveProfile?.preferredLanguage || 'en',
+      ...(storeLocation
+        ? {
+            store_lat: storeLocation.lat,
+            store_lng: storeLocation.lng,
+            store_location_accuracy_m: storeLocation.accuracy_m,
+            store_location_source: storeLocation.source,
+            store_location_captured_at: storeLocation.captured_at,
+          }
+        : {}),
+      updated_at: new Date().toISOString(),
+    };
+    if ((explicitUpiId !== undefined || storedUpi.upiId) && upiIdUsable) {
+      payload.upi_id = resolvedUpiId || null;
+    }
+    if ((explicitUpiPayeeName !== undefined || storedUpi.upiPayeeName) && payeeNameUsable) {
+      payload.upi_payee_name = resolvedUpiPayeeName || null;
+    }
+
+    let { error } = await supabase.from('business_profiles').upsert(payload, { onConflict: 'user_id' });
+    if (error && isMissingOptionalColumnError(error) && ('upi_id' in payload || 'upi_payee_name' in payload)) {
+      // Pre-migration database: retry without the new columns. The rest of
+      // the profile still saves, and the UPI details ride in `profile_data`.
+      const { upi_id, upi_payee_name, ...payloadWithoutUpi } = payload;
+      ({ error } = await supabase.from('business_profiles').upsert(payloadWithoutUpi, { onConflict: 'user_id' }));
+    }
 
     if (error) {
       console.warn('Supabase DB Error (saveBusinessProfileToCloud):', error.message);
     } else {
-      console.log(`Business profile saved in Supabase for user: ${userId}`);
       void saveMerchantPreferencesToCloud();
     }
   } catch (error) {
@@ -176,138 +173,63 @@ export const saveBusinessProfileToCloud = async (
   }
 };
 
-/**
- * Direct cloud writer for language preference changes.
- *
- * Synchronizes the chosen language to business_profiles, merchant_preferences,
- * and user_identities so it survives across sessions, devices, and reloads.
- */
-export const saveLanguagePreferenceToCloud = async (
-  lang: string,
-  explicitUserId?: string,
-): Promise<void> => {
+/** Synchronizes language preference across profile, preferences, and identity tables. */
+export const saveLanguagePreferenceToCloud = async (lang: string, explicitUserId?: string): Promise<void> => {
   try {
-    if (!isSupabaseConfigured() || !lang) return;
+    if (!lang) return;
+    const userId = await requireCloudUserId(explicitUserId);
+    if (!userId) return;
 
-    const userId = await resolveActiveUserId(explicitUserId);
-    if (!userId) {
-      console.warn('Cannot sync language to cloud: no authenticated user.');
-      return;
-    }
-
-    // 1. Update or upsert business_profiles. Language is chosen before the
-    // store name in onboarding, so at that point there is no profile row yet —
-    // an upsert would create a placeholder store that marks onboarding done.
+    const now = new Date().toISOString();
     const storeName = localStorage.getItem('dukan-store-name');
-    const profilePatch = {
-      preferred_language: lang,
-      updated_at: new Date().toISOString(),
-    };
-    const { error: bpError } = storeName
-      ? await supabase
-          .from('business_profiles')
-          .upsert(
-            { user_id: userId, store_name: storeName, ...profilePatch },
-            { onConflict: 'user_id' }
-          )
-      : await supabase
-          .from('business_profiles')
-          .update(profilePatch)
-          .eq('user_id', userId);
+    const profilePatch = { preferred_language: lang, updated_at: now };
 
-    if (bpError) {
-      console.warn('Supabase DB Error (saveLanguagePreferenceToCloud - business_profiles):', bpError.message);
-    } else {
-      console.log(`Updated business_profiles preferred_language to '${lang}' for user: ${userId}`);
-    }
-
-    // 2. Upsert merchant_preferences
-    const { error: prefError } = await supabase
-      .from('merchant_preferences')
-      .upsert(
-        {
-          user_id: userId,
-          preferred_language: lang,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'user_id' }
-      );
-
-    if (prefError) {
-      console.warn('Supabase DB Error (saveLanguagePreferenceToCloud - merchant_preferences):', prefError.message);
-    }
-
-    // 3. Update user_identities
-    const { error: idError } = await supabase
-      .from('user_identities')
-      .update({
-        preferred_language: lang,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('user_id', userId);
-
-    if (idError) {
-      console.warn('Supabase DB Error (saveLanguagePreferenceToCloud - user_identities):', idError.message);
-    }
+    await Promise.all([
+      storeName
+        ? supabase
+            .from('business_profiles')
+            .upsert({ user_id: userId, store_name: storeName, ...profilePatch }, { onConflict: 'user_id' })
+        : supabase.from('business_profiles').update(profilePatch).eq('user_id', userId),
+      supabase
+        .from('merchant_preferences')
+        .upsert({ user_id: userId, preferred_language: lang, updated_at: now }, { onConflict: 'user_id' }),
+      supabase.from('user_identities').update({ preferred_language: lang, updated_at: now }).eq('user_id', userId),
+    ]);
   } catch (error) {
     noteSyncError();
     console.warn('Failed to save preferred language to Supabase.', error);
   }
 };
 
-/**
- * Direct cloud writer for supplier details.
- *
- * Synchronizes supplier details into `public.suppliers`.
- */
+/** Synchronizes supplier details into `public.suppliers`. */
 export const saveSupplierToCloud = async (
   name: string,
   whatsapp: string,
   notes?: string,
-  explicitUserId?: string,
+  explicitUserId?: string
 ): Promise<void> => {
   try {
-    if (!isSupabaseConfigured() || !name) return;
-
-    const userId = await resolveActiveUserId(explicitUserId);
+    if (!name) return;
+    const userId = await requireCloudUserId(explicitUserId);
     if (!userId) return;
 
-    // Check if supplier row exists for this user
-    const { data: existing } = await supabase
-      .from('suppliers')
-      .select('id')
-      .eq('user_id', userId)
-      .limit(1);
+    const now = new Date().toISOString();
+    const { data: existing } = await supabase.from('suppliers').select('id').eq('user_id', userId).limit(1);
 
     if (existing && existing.length > 0) {
-      const { error } = await supabase
+      await supabase
         .from('suppliers')
-        .update({
-          supplier_name: name,
-          supplier_whatsapp: whatsapp,
-          notes: notes ?? null,
-          updated_at: new Date().toISOString(),
-        })
+        .update({ supplier_name: name, supplier_whatsapp: whatsapp, notes: notes ?? null, updated_at: now })
         .eq('id', existing[0].id);
-
-      if (error) {
-        console.warn('Supabase DB Error (saveSupplierToCloud - update):', error.message);
-      }
     } else {
-      const { error } = await supabase
-        .from('suppliers')
-        .insert({
-          user_id: userId,
-          supplier_name: name,
-          supplier_whatsapp: whatsapp,
-          notes: notes ?? null,
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        });
-
-      if (error) {
-        console.warn('Supabase DB Error (saveSupplierToCloud - insert):', error.message);
-      }
+      await supabase.from('suppliers').insert({
+        user_id: userId,
+        supplier_name: name,
+        supplier_whatsapp: whatsapp,
+        notes: notes ?? null,
+        created_at: now,
+        updated_at: now,
+      });
     }
   } catch (error) {
     noteSyncError();
@@ -315,78 +237,136 @@ export const saveSupplierToCloud = async (
   }
 };
 
-/**
- * Safely fetches a business profile from Supabase database for the active user.
- */
-export const fetchBusinessProfileFromCloud = async (storeName?: string): Promise<any | null> => {
+/** Fetches the business profile and reports whether the read itself failed. */
+export const fetchBusinessProfileStateFromCloud = async (
+  _storeName?: string
+): Promise<{ profile: any | null; failed: boolean }> => {
   try {
-    if (!isSupabaseConfigured()) return null;
+    const userId = await requireCloudUserId();
+    if (!userId) return { profile: null, failed: false };
 
-    const userId = await resolveActiveUserId();
+    const profileColumns =
+      'profile_data, store_name, category, onboarding, owner_first_name, owner_last_name, preferred_language, store_lat, store_lng, store_location_accuracy_m, store_location_source, store_location_captured_at, upi_id, upi_payee_name';
+    let { data, error } = await supabase
+      .from('business_profiles')
+      .select(profileColumns)
+      .eq('user_id', userId)
+      .maybeSingle();
 
-    if (userId) {
-      const { data, error } = await supabase
+    // A missing column surfaces differently on a read (SQLSTATE 42703 /
+    // "column … does not exist") than on a write (PGRST204), so accept both.
+    const missingUpiColumnError =
+      error &&
+      (isMissingOptionalColumnError(error) ||
+        error.code === '42703' ||
+        /upi_id|upi_payee_name/.test(error.message || ''));
+    if (missingUpiColumnError) {
+      // Pre-migration database without the UPI columns: read the profile as
+      // before; any UPI details already saved ride in `profile_data` below.
+      ({ data, error } = await supabase
         .from('business_profiles')
-        .select('profile_data, store_name, category, onboarding, preferred_language, store_lat, store_lng, store_location_accuracy_m, store_location_source, store_location_captured_at')
+        .select(
+          'profile_data, store_name, category, onboarding, owner_first_name, owner_last_name, preferred_language, store_lat, store_lng, store_location_accuracy_m, store_location_source, store_location_captured_at'
+        )
         .eq('user_id', userId)
-        .maybeSingle();
-
-      if (!error && data?.profile_data) {
-        if (data.preferred_language) {
-          localStorage.setItem('dukan-language', data.preferred_language);
-        }
-        // Merge the dynamic onboarding payload alongside the profile body so
-        // callers can restore the AI Q&A, not just the raw answers.
-        return {
-          ...data.profile_data,
-          category: data.category,
-          onboarding: data.onboarding,
-          // Exposed on the profile so callers that already have this round trip
-          // can adopt the account's language without a second query — and so a
-          // missing merchant_preferences row falls back to the profile column.
-          preferredLanguage: data.preferred_language ?? data.profile_data.preferredLanguage ?? null,
-          // Absent when the shop has not set a position yet; the catalog gate
-          // then asks for one on this device.
-          storeLocation: typeof data.store_lat === 'number' && typeof data.store_lng === 'number'
-            ? {
-                lat: data.store_lat,
-                lng: data.store_lng,
-                accuracy_m: data.store_location_accuracy_m ?? null,
-                source: data.store_location_source ?? 'gps',
-                captured_at: data.store_location_captured_at ?? new Date().toISOString(),
-              }
-            : null,
-        };
-      }
+        .maybeSingle());
     }
 
-    // No storeName/id fallback: `business_profiles.id` is no longer the
-    // slugified store name (that made two shops with the same name share one
-    // row), so a profile is only ever resolved by its owner.
-    return null;
+    if (error) {
+      console.warn('Supabase error fetching business profile:', error.message);
+      return { profile: null, failed: true };
+    }
+
+    if (
+      data &&
+      (data.profile_data ||
+        data.store_name ||
+        data.category ||
+        data.owner_first_name ||
+        data.onboarding ||
+        data.upi_id ||
+        data.upi_payee_name)
+    ) {
+      const pd = data.profile_data && typeof data.profile_data === 'object' ? data.profile_data : {};
+      const preferredLanguage = data.preferred_language ?? pd.preferredLanguage ?? null;
+      if (preferredLanguage) localStorage.setItem('dukan-language', preferredLanguage);
+      const fallbackOwner = [data.owner_first_name, data.owner_last_name].filter(Boolean).join(' ').trim() || undefined;
+      // Shop UPI details: the dedicated columns win, then the `profile_data`
+      // copies older saves wrote. `upi_id` <-> `upiId`, `upi_payee_name` <-> `upiPayeeName`.
+      const firstUpiValue = (...values: unknown[]): string | null =>
+        values.map((value) => (typeof value === 'string' ? value.trim() : '')).find(Boolean) ?? null;
+      const upiId = firstUpiValue(data.upi_id, pd.upiId, pd.storeDetails?.upiId);
+      const upiPayeeName = firstUpiValue(data.upi_payee_name, pd.upiPayeeName, pd.storeDetails?.upiPayeeName);
+      return {
+        failed: false,
+        profile: {
+          ...pd,
+          storeDetails: {
+            ...(pd.storeDetails || {}),
+            ...(data.store_name ? { storeName: data.store_name } : {}),
+            ...(data.category ? { category: data.category } : {}),
+            ...(upiId ? { upiId } : {}),
+            ...(upiPayeeName ? { upiPayeeName } : {}),
+          },
+          category: data.category ?? pd.category,
+          onboarding: data.onboarding ?? pd.onboarding,
+          ownerName: pd.ownerName || fallbackOwner,
+          preferredLanguage,
+          upiId,
+          upiPayeeName,
+          storeLocation:
+            typeof data.store_lat === 'number' && typeof data.store_lng === 'number'
+              ? {
+                  lat: data.store_lat,
+                  lng: data.store_lng,
+                  accuracy_m: data.store_location_accuracy_m ?? null,
+                  source: data.store_location_source ?? 'gps',
+                  captured_at: data.store_location_captured_at ?? new Date().toISOString(),
+                }
+              : null,
+        },
+      };
+    }
+
+    return { profile: null, failed: false };
   } catch (error) {
     console.warn('Failed to fetch profile from Supabase cloud.', error);
-    return null;
+    return { profile: null, failed: true };
   }
 };
 
+export const fetchBusinessProfileFromCloud = async (storeName?: string): Promise<any | null> => {
+  const { profile } = await fetchBusinessProfileStateFromCloud(storeName);
+  return profile;
+};
+
 /**
- * Syncs the product catalog to Supabase database for the logged-in user or store.
+ * Catalog syncs are serialized on this chain and tagged with a generation.
+ *
+ * The product effect fires a sync on every catalog change, and the stale
+ * phase compares the cloud rows against the snapshot that sync started
+ * with. Run concurrently, an older sync could delete a product a newer sync
+ * had just upserted (it is "stale" only against the older snapshot). The
+ * chain makes runs execute one at a time in call order, each computing its
+ * stale ids against the snapshot captured when it was *called*; the
+ * generation check additionally makes every superseded run skip its delete
+ * phase entirely, leaving it to the latest run.
  */
-export const syncProductsToCloud = async (
-  products: Product[],
-  explicitUserId?: string
+let catalogSyncChain: Promise<void> = Promise.resolve();
+let catalogSyncGeneration = 0;
+
+const runSyncProductsToCloud = async (
+  snapshot: Product[],
+  explicitUserId: string | undefined,
+  generation: number,
 ): Promise<void> => {
   try {
-    if (!products || products.length === 0) return;
-    if (!isSupabaseConfigured()) return;
-
-    const userId = await resolveActiveUserId(explicitUserId);
-    // Guests never write to the shared cloud tables — rows without an owner
-    // would be adopted by whichever account signs in next.
+    if (!snapshot.length) return;
+    const userId = await requireCloudUserId(explicitUserId);
     if (!userId) return;
 
-    const rows = products.map(product => ({
+    const now = new Date().toISOString();
+    const rows = snapshot.map((product) => ({
       external_id: product.id,
       user_id: userId,
       name: product.name,
@@ -394,93 +374,65 @@ export const syncProductsToCloud = async (
       stock: product.stock,
       stock_unit: product.stockUnit,
       image_url: product.imageUrl,
-      updated_at: new Date().toISOString()
+      updated_at: now,
     }));
 
-    const { error } = await supabase
-      .from('products')
-      .upsert(rows, { onConflict: 'user_id,external_id' });
-
+    const { error } = await supabase.from('products').upsert(rows, { onConflict: 'user_id,external_id' });
     if (error) {
       console.warn('Supabase DB Error (syncProductsToCloud):', error.message);
-    } else {
-      console.log(`Synced ${products.length} products to Supabase for user: ${userId || 'guest'}`);
+      return;
+    }
 
-      // The bot reads this table directly, so a product removed in the app has
-      // to be removed here too — an upsert alone would leave it orderable.
-      const { data: existingRows, error: readError } = await supabase
-        .from('products')
-        .select('external_id')
-        .eq('user_id', userId);
+    // A newer sync was queued while this one ran: its own stale phase,
+    // computed against its newer snapshot, owns the deletes now.
+    if (generation !== catalogSyncGeneration) return;
 
-      if (readError) {
-        console.warn('Supabase DB Error (catalog mirror read):', readError.message);
-      } else {
-        const stale = staleExternalIds(existingRows, products);
-        if (stale.length > 0) {
-          const { error: deleteError } = await supabase
-            .from('products')
-            .delete()
-            .eq('user_id', userId)
-            .in('external_id', stale);
-          if (deleteError) {
-            console.warn('Supabase DB Error (catalog mirror delete):', deleteError.message);
-          }
-        }
-      }
+    const { data: existingRows, error: readError } = await supabase
+      .from('products')
+      .select('external_id')
+      .eq('user_id', userId);
+    if (readError) return;
+
+    const stale = staleExternalIds(existingRows, snapshot);
+    if (stale.length > 0) {
+      await supabase.from('products').delete().eq('user_id', userId).in('external_id', stale);
     }
   } catch (error) {
     console.warn('Failed to sync products to Supabase database.', error);
   }
 };
 
-/**
- * Deletes a product from the Supabase database.
- */
+/** Syncs the product catalog to Supabase and removes deleted products. */
+export const syncProductsToCloud = async (products: Product[], explicitUserId?: string): Promise<void> => {
+  if (!products?.length) return;
+  const snapshot = [...products];
+  const generation = ++catalogSyncGeneration;
+  const run = catalogSyncChain.then(() => runSyncProductsToCloud(snapshot, explicitUserId, generation));
+  // Keep the chain alive for the next caller even if this run fails.
+  catalogSyncChain = run.catch(() => {});
+  return run;
+};
+
+/** Deletes a single product from Supabase. */
 export const deleteProductFromCloud = async (productId: string): Promise<void> => {
   try {
-    if (!productId || !isSupabaseConfigured()) return;
-
-    const userId = await resolveActiveUserId();
+    if (!productId) return;
+    const userId = await requireCloudUserId();
     if (!userId) return;
-
-    const { error } = await supabase
-      .from('products')
-      .delete()
-      .eq('user_id', userId)
-      .eq('external_id', productId);
-
-    if (error) {
-      console.warn('Supabase DB Error (deleteProductFromCloud):', error.message);
-    } else {
-      console.log('Successfully deleted product from Supabase cloud:', productId);
-    }
+    await supabase.from('products').delete().eq('user_id', userId).eq('external_id', productId);
   } catch (error) {
     console.warn('Failed to delete product from Supabase database.', error);
   }
 };
 
-/**
- * Fetches products from Supabase database for the active user.
- */
+/** Fetches products from Supabase for the active user. */
 export const fetchProductsFromCloud = async (): Promise<Product[] | null> => {
   try {
-    if (!isSupabaseConfigured()) return null;
-
-    const userId = await resolveActiveUserId();
+    const userId = await requireCloudUserId();
     if (!userId) return null;
 
-    const { data, error } = await supabase
-      .from('products')
-      .select('*')
-      .eq('user_id', userId);
-
-    if (error) {
-      console.warn('Supabase DB Error (fetchProductsFromCloud):', error.message);
-      return null;
-    }
-
-    if (!data || data.length === 0) return null;
+    const { data, error } = await supabase.from('products').select('*').eq('user_id', userId);
+    if (error || !data?.length) return null;
 
     return data.map((item: any) => ({
       id: item.external_id,
@@ -488,7 +440,8 @@ export const fetchProductsFromCloud = async (): Promise<Product[] | null> => {
       price: item.price,
       stock: item.stock,
       stockUnit: item.stock_unit,
-      imageUrl: item.image_url
+      imageUrl: item.image_url,
+      updatedAt: item.updated_at,
     }));
   } catch (error) {
     console.warn('Failed to fetch products from Supabase database.', error);
@@ -496,91 +449,61 @@ export const fetchProductsFromCloud = async (): Promise<Product[] | null> => {
   }
 };
 
-/**
- * Syncs orders to Supabase database for the logged-in user.
- */
-export const syncOrdersToCloud = async (
-  orders: Order[],
-  explicitUserId?: string
-): Promise<void> => {
+/** Syncs non-MCP orders to Supabase for the active user. */
+export const syncOrdersToCloud = async (orders: Order[], explicitUserId?: string): Promise<void> => {
   try {
-    // MCP orders are owned by the server. Writing a local, normalised copy back
-    // would overwrite authoritative status/items/notes with stale display data.
     const writable = (Array.isArray(orders) ? orders : []).filter((order) => !isMcpOrderId(order?.id));
-    if (writable.length === 0) return;
-    if (!isSupabaseConfigured()) return;
-
-    const userId = await resolveActiveUserId(explicitUserId);
-    // Guests never write to the shared cloud tables — rows without an owner
-    // would be adopted by whichever account signs in next.
+    if (!writable.length) return;
+    const userId = await requireCloudUserId(explicitUserId);
     if (!userId) return;
 
-    // `orderRowFromOrder` adds the flat customer columns beside the JSONB, so a
-    // dashboard reads a column instead of digging into JSON.
     const now = new Date().toISOString();
-    const rows = writable.map(order => orderRowFromOrder(order, userId, now));
-
-    let { error } = await supabase
-      .from('orders')
-      .upsert(rows, { onConflict: 'user_id,external_id' });
-
-    // An older deployed table may carry only the JSONB and the base columns; the
-    // optional flat columns then fail the whole upsert. Retry without them so the
-    // order is still saved rather than dropped.
+    const rows = writable.map((order) => orderRowFromOrder(order, userId, now));
+    let { error } = await supabase.from('orders').upsert(rows, { onConflict: 'user_id,external_id' });
     if (isMissingOptionalColumnError(error)) {
       ({ error } = await supabase
         .from('orders')
         .upsert(stripOptionalOrderColumns(rows), { onConflict: 'user_id,external_id' }));
     }
-
-    if (error) {
-      console.warn('Supabase DB Error (syncOrdersToCloud):', error.message);
-    } else {
-      console.log(`Synced ${writable.length} orders to Supabase for user: ${userId || 'guest'}`);
-    }
+    if (error) console.warn('Supabase DB Error (syncOrdersToCloud):', error.message);
   } catch (error) {
     console.warn('Failed to sync orders to Supabase database.', error);
   }
 };
 
-/**
- * Fetches orders from Supabase database for the logged-in user.
- */
+const orderFromCloudRow = (item: any): Order => ({
+  id: item.external_id,
+  customer: item.customer,
+  // Cloud JSON can hold a non-array here (legacy/corrupt rows); every
+  // downstream `.items.map` assumes an array, so normalize at the boundary.
+  items: Array.isArray(item.items) ? item.items : [],
+  total: Number(item.total),
+  paymentMethod: item.payment_method,
+  status: item.status,
+  timestamp: item.created_at,
+  userId: item.user_id,
+  customerUserId: item.customer_user_id,
+  channel: item.channel || 'whatsapp',
+  updatedAt: item.updated_at,
+});
+
+/** Fetches orders from Supabase for the active user (newest `limit` rows). */
 export const fetchOrdersFromCloud = async (limit = 200): Promise<Order[] | null> => {
   try {
-    if (!isSupabaseConfigured()) return null;
-
-    const userId = await resolveActiveUserId();
+    const userId = await requireCloudUserId();
     if (!userId) return null;
 
+    const capped = Math.max(1, Math.min(Number(limit) || 200, 500));
     const { data, error } = await supabase
       .from('orders')
       .select('*')
       .eq('user_id', userId)
       .order('created_at', { ascending: false })
-      .limit(Math.max(1, Math.min(Number(limit) || 200, 500)));
+      .range(0, capped - 1);
 
-    if (error) {
-      console.warn('Supabase DB Error (fetchOrdersFromCloud):', error.message);
-      return null;
-    }
+    if (error || !data?.length) return null;
 
-    if (!data || data.length === 0) return null;
-
-    return data.map((item: any) => ({
-      id: item.external_id,
-      customer: item.customer,
-      items: item.items,
-      total: Number(item.total),
-      paymentMethod: item.payment_method,
-      status: item.status,
-      timestamp: item.created_at,
-      // The dashboard's ownership filter drops rows without an explicit owner.
-      // The cloud read is already scoped by RLS, but the client still verifies.
-      userId: item.user_id,
-      customerUserId: item.customer_user_id,
-      channel: item.channel || 'whatsapp',
-    }));
+    return data.map(orderFromCloudRow);
   } catch (error) {
     console.warn('Failed to fetch orders from Supabase database.', error);
     return null;
@@ -588,17 +511,77 @@ export const fetchOrdersFromCloud = async (limit = 200): Promise<Order[] | null>
 };
 
 /**
- * Updates the status of an order whose source of truth is Supabase.
+ * Pages through the active user's whole order history, newest first.
  *
- * WhatsApp-era orders live in the bot's local engine; MCP orders go straight to
- * Supabase. The dashboard calls this only for `MCP-` ids (or as a fallback when
- * the backend says the order is unknown). It is scoped to the signed-in owner
- * and reports whether a row actually changed.
+ * The login restore used the default-limited fetch, so a shop with more
+ * than 200 orders lost everything older on this device. Pages of 200 are
+ * fetched until a short page arrives, bounded at 20 pages (4,000 orders)
+ * so a pathological table cannot loop forever; duplicates a shifting
+ * window might produce are dropped by id. A failed later page returns what
+ * was gathered — callers union-merge, so a partial page can never shrink
+ * the local list.
  */
-export const updateOrderStatusInCloud = async (externalId: string, status: string, expectedStatus?: string): Promise<boolean> => {
+export const fetchAllOrdersFromCloud = async (pageSize = 200): Promise<Order[] | null> => {
   try {
-    if (!isSupabaseConfigured() || !externalId || !status) return false;
-    const userId = await resolveActiveUserId();
+    const userId = await requireCloudUserId();
+    if (!userId) return null;
+
+    const size = Math.max(1, Math.min(Number(pageSize) || 200, 500));
+    const maxPages = 20;
+    const rows: Order[] = [];
+    const seen = new Set<string>();
+
+    for (let page = 0; page < maxPages; page += 1) {
+      const from = page * size;
+      const { data, error } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false })
+        // Stable tie-break so equal timestamps cannot skip rows at a page edge.
+        .order('external_id', { ascending: false })
+        .range(from, from + size - 1);
+
+      if (error) {
+        if (page === 0) return null;
+        console.warn('Supabase DB Error (fetchAllOrdersFromCloud page):', error.message);
+        break;
+      }
+      if (!data?.length) break;
+
+      for (const item of data) {
+        const order = orderFromCloudRow(item);
+        if (order.id && !seen.has(order.id)) {
+          seen.add(order.id);
+          rows.push(order);
+        }
+      }
+      if (data.length < size) break;
+    }
+
+    return rows.length ? rows : null;
+  } catch (error) {
+    console.warn('Failed to fetch orders from Supabase database.', error);
+    return null;
+  }
+};
+
+/**
+ * Compare-and-set update for MCP/cloud order status scoped to owner.
+ *
+ * `options.signal` lets the caller abort a hung update (the POS passes a
+ * timeout signal so a status tap can never deadlock its per-order lock);
+ * postgrest-js forwards it to the underlying fetch.
+ */
+export const updateOrderStatusInCloud = async (
+  externalId: string,
+  status: string,
+  expectedStatus?: string,
+  options?: { signal?: AbortSignal }
+): Promise<boolean> => {
+  try {
+    if (!externalId || !status) return false;
+    const userId = await requireCloudUserId();
     if (!userId) return false;
 
     let query = supabase
@@ -606,9 +589,8 @@ export const updateOrderStatusInCloud = async (externalId: string, status: strin
       .update({ status, updated_at: new Date().toISOString() })
       .eq('user_id', userId)
       .eq('external_id', externalId);
-    // Compare-and-set: a stale dashboard must not overwrite a customer's
-    // cancellation or a status another tab already moved.
     if (expectedStatus) query = query.eq('status', expectedStatus);
+    if (options?.signal) query = query.abortSignal(options.signal);
     const { data, error } = await query.select('external_id').maybeSingle();
 
     if (error) {
@@ -624,7 +606,6 @@ export const updateOrderStatusInCloud = async (externalId: string, status: strin
   }
 };
 
-/** The shop's AI-ordering switch, radius, and pause state. */
 export interface McpSettings {
   mcpEnabled: boolean;
   deliveryRadiusKm: number;
@@ -633,8 +614,7 @@ export interface McpSettings {
 
 export const fetchMcpSettingsFromCloud = async (): Promise<McpSettings | null> => {
   try {
-    if (!isSupabaseConfigured()) return null;
-    const userId = await resolveActiveUserId();
+    const userId = await requireCloudUserId();
     if (!userId) return null;
 
     const { data, error } = await supabase
@@ -656,8 +636,7 @@ export const fetchMcpSettingsFromCloud = async (): Promise<McpSettings | null> =
 
 export const saveMcpSettingsToCloud = async (settings: McpSettings): Promise<boolean> => {
   try {
-    if (!isSupabaseConfigured()) return false;
-    const userId = await resolveActiveUserId();
+    const userId = await requireCloudUserId();
     if (!userId) return false;
 
     const radius = Math.min(10, Math.max(1, Number(settings.deliveryRadiusKm) || 5));
@@ -678,8 +657,6 @@ export const saveMcpSettingsToCloud = async (settings: McpSettings): Promise<boo
       console.warn('Supabase DB Error (saveMcpSettingsToCloud):', error.message);
       return false;
     }
-    // An update that matched no profile row reports no error; it also saved
-    // nothing. Do not tell the merchant it worked.
     return Boolean(data);
   } catch (error) {
     noteSyncError();
@@ -688,196 +665,13 @@ export const saveMcpSettingsToCloud = async (settings: McpSettings): Promise<boo
   }
 };
 
-/**
- * Writes this app load's device session row.
- *
- * Guests write nothing: there is no account to attribute the row to.
- */
-export const saveDeviceSessionToCloud = async (explicitUserId?: string): Promise<void> => {
-  try {
-    if (!isSupabaseConfigured()) return;
-
-    const userId = await resolveActiveUserId(explicitUserId);
-    if (!userId) return;
-
-    const payload = await collectDeviceSession();
-
-    // The Edge Function is the only writer that can see the caller's public IP,
-    // and it performs the insert itself using the caller's token. If it is not
-    // deployed yet that is not an error: the session is still worth recording,
-    // just without the IP block.
-    const { error: functionError } = await supabase.functions.invoke('capture-session', {
-      body: { session: payload },
-    });
-    if (!functionError) return;
-
-    const { error } = await supabase
-      .from('device_sessions')
-      .upsert(
-        { ...payload, user_id: userId, captured_by: 'client' },
-        { onConflict: 'user_id,session_id' }
-      );
-
-    if (error) {
-      noteSyncError();
-      console.warn('Supabase DB Error (saveDeviceSessionToCloud):', error.message);
-    }
-  } catch (error) {
-    noteSyncError();
-    console.warn('Failed to save device session to Supabase. Continuing locally.', error);
-  }
-};
-
-/**
- * Reads the owner's saved preferences.
- *
- * The language has to come back from here or it is not really saved: the browser
- * copy disappears with a reinstall, a cleared cache or a new phone, and until
- * now that was the only copy. Row-level security already lets an owner select
- * their own row (supabase/schema.sql, "owner selects own preferences").
- */
-export const fetchMerchantPreferencesFromCloud = async (
-  explicitUserId?: string,
-): Promise<{ preferred_language: string | null } | null> => {
-  try {
-    if (!isSupabaseConfigured()) return null;
-
-    const userId = await resolveActiveUserId(explicitUserId);
-    if (!userId) return null;
-
-    const { data, error } = await supabase
-      .from('merchant_preferences')
-      .select('preferred_language')
-      .eq('user_id', userId)
-      .maybeSingle();
-
-    if (error) {
-      console.warn('Supabase DB Error (fetchMerchantPreferencesFromCloud):', error.message);
-      return null;
-    }
-    if (!data) return null;
-
-    return {
-      preferred_language:
-        typeof data.preferred_language === 'string' ? data.preferred_language : null,
-    };
-  } catch (error) {
-    console.warn('Failed to read merchant preferences from Supabase.', error);
-    return null;
-  }
-};
-
-/**
- * One small row of merchant preferences, keyed by owner.
- */
-export const saveMerchantPreferencesToCloud = async (explicitUserId?: string): Promise<void> => {
-  try {
-    if (!isSupabaseConfigured()) return;
-
-    const userId = await resolveActiveUserId(explicitUserId);
-    // Guests never write to the shared cloud tables — an ownerless row would be
-    // adopted by whichever account signs in next.
-    if (!userId) return;
-
-    const { error } = await supabase
-      .from('merchant_preferences')
-      .upsert(
-        {
-          user_id: userId,
-          preferred_language: localStorage.getItem('dukan-language') || 'en',
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'user_id' }
-      );
-
-    if (error) {
-      noteSyncError();
-      console.warn('Supabase DB Error (saveMerchantPreferencesToCloud):', error.message);
-    }
-  } catch (error) {
-    noteSyncError();
-    console.warn('Failed to save merchant preferences to Supabase.', error);
-  }
-};
-
-/**
- * Writes the account's identity row: email, name, picture and provider.
- *
- * The database seeds this row from auth.users at signup, so this is a refresh
- * that stamps the sign-in time rather than the first write. Only non-null fields
- * are sent, so a session that lacks a value cannot blank one the trigger already
- * filled; guests write nothing.
- */
-export const saveUserIdentityToCloud = async (explicitUserId?: string): Promise<void> => {
-  try {
-    if (!isSupabaseConfigured()) return;
-
-    const user = await currentAuthUser();
-    const userId = explicitUserId || user?.id || (await resolveActiveUserId());
-    // Guests never write to the shared cloud tables — an ownerless identity row
-    // would be adopted by whichever account signs in next.
-    if (!userId) return;
-
-    // Without the session there is no created_at to satisfy the NOT NULL
-    // signup_at, and a cached id is not an identity to refresh. The signup
-    // trigger owns the row in that case.
-    if (!user) return;
-
-    const identity = identityRowFromAuthUser(user);
-    const localName = typeof localStorage !== 'undefined' ? localStorage.getItem('dukan-profile-name') : null;
-    const emailName = user?.email && user.email.includes('@') ? user.email.split('@')[0].replace(/[._+]/g, ' ') : null;
-    const fallbackName = (localName || emailName || '').trim();
-
-    if (!identity.owner_first_name && fallbackName) {
-      const parts = fallbackName.split(/\s+/).filter(Boolean);
-      identity.owner_first_name = parts[0] || 'Store';
-      identity.owner_last_name = parts.length > 1 ? parts.slice(1).join(' ') : 'Owner';
-      identity.display_name = `${identity.owner_first_name} ${identity.owner_last_name}`.trim();
-    }
-
-    const row = {
-      user_id: userId,
-      last_sign_in_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-      ...nonNullColumns(identity),
-    };
-
-    const { error } = await supabase
-      .from('user_identities')
-      .upsert(row, { onConflict: 'user_id' });
-
-    if (error) {
-      noteSyncError();
-      console.warn('Supabase DB Error (saveUserIdentityToCloud):', error.message);
-    }
-  } catch (error) {
-    noteSyncError();
-    console.warn('Failed to save the user identity to Supabase.', error);
-  }
-};
-
-/**
- * Push just the store's position to the owner's profile row.
- *
- * Separate from saveBusinessProfileToCloud because the catalog gate can capture
- * a position long after onboarding, when the profile row already exists and
- * nothing else needs rewriting. Without this the coordinates would live only in
- * the browser that captured them: a second device would find nothing to restore
- * and would have to be standing in the shop again.
- *
- * An UPDATE rather than an upsert: the row may not exist yet (the owner has not
- * finished onboarding), and an upsert would fail on the NOT NULL store_name. A
- * no-op update is safe because the position is also in localStorage, so the next
- * saveBusinessProfileToCloud carries it along.
- */
+/** Pushes only the store location coordinates to `business_profiles`. */
 export const saveStoreLocationToCloud = async (
   location: StoreLocation,
-  explicitUserId?: string,
+  explicitUserId?: string
 ): Promise<void> => {
   try {
-    if (!isSupabaseConfigured()) return;
-
-    const userId = await resolveActiveUserId(explicitUserId);
+    const userId = await requireCloudUserId(explicitUserId);
     if (!userId) return;
 
     const { error } = await supabase
@@ -901,40 +695,7 @@ export const saveStoreLocationToCloud = async (
   }
 };
 
-// The boot path is not called once: React StrictMode runs effects twice, and the
-// auth listener fires separately for the restored session and the fresh sign-in.
-// Both telemetry writes are therefore once-per-load, guarded here rather than at
-// the call site so a second caller cannot reintroduce the duplicate. A retry
-// after a failure is deliberately not attempted — a missing telemetry row costs
-// less than an app that keeps retrying one.
-let deviceSessionRecorded = false;
-let merchantPreferencesRecorded = false;
-let userIdentityRecorded = false;
-
-/** One device session row per app load. */
-export const syncDeviceSessionOnceForAppLoad = async (): Promise<void> => {
-  if (deviceSessionRecorded) return;
-  deviceSessionRecorded = true;
-  await saveDeviceSessionToCloud();
-};
-
-/** One preferences row per app load. */
-export const syncMerchantPreferencesOnceForAppLoad = async (): Promise<void> => {
-  if (merchantPreferencesRecorded) return;
-  merchantPreferencesRecorded = true;
-  await saveMerchantPreferencesToCloud();
-};
-
-/** One identity row per app load. */
-export const syncUserIdentityOnceForAppLoad = async (): Promise<void> => {
-  if (userIdentityRecorded) return;
-  userIdentityRecorded = true;
-  await saveUserIdentityToCloud();
-};
-
-/**
- * Automatically loads user data from Supabase upon login, or uploads and claims local data under the user's UUID.
- */
+/** Restores cloud data on login, or migrates local store data for a newly onboarded user. */
 export const syncOnLogin = async (
   currentOrders: Order[],
   currentProducts: Product[],
@@ -943,90 +704,91 @@ export const syncOnLogin = async (
   profile: any | null;
   products: Product[] | null;
   orders: Order[] | null;
-  /**
-   * The language saved against this account, if any. Returned from the same
-   * round trip as the rest of the restore so the caller can apply it BEFORE the
-   * boot-time preferences write, which would otherwise push this device's
-   * default English over the account's real choice.
-   */
   language: string | null;
+  profileFetchFailed?: boolean;
 }> => {
   try {
     if (!isSupabaseConfigured()) {
-      return { profile: null, products: null, orders: null, language: null };
+      return { profile: null, products: null, orders: null, language: null, profileFetchFailed: false };
     }
 
     const userId = await resolveActiveUserId(loggedInUser?.id);
     if (!userId) {
-      console.warn('syncOnLogin: no active user ID');
-      return { profile: null, products: null, orders: null, language: null };
+      return { profile: null, products: null, orders: null, language: null, profileFetchFailed: true };
     }
 
-    console.log('Synchronizing Supabase database for user UUID:', userId);
-
-    // Fetch existing cloud data for this owner only
-    const cloudProfile = await fetchBusinessProfileFromCloud();
-    const cloudProducts = await fetchProductsFromCloud();
-    const cloudOrders = await fetchOrdersFromCloud();
-    const cloudPreferences = await fetchMerchantPreferencesFromCloud(userId);
+    const [{ profile: cloudProfile, failed: profileFetchFailed }, cloudProducts, cloudOrders, cloudPreferences] =
+      await Promise.all([
+        fetchBusinessProfileStateFromCloud(),
+        fetchProductsFromCloud(),
+        fetchAllOrdersFromCloud(),
+        fetchMerchantPreferencesFromCloud(userId),
+      ]);
     const language = cloudPreferences?.preferred_language ?? cloudProfile?.preferredLanguage ?? null;
 
-    const hasCloudData = Boolean(
-      cloudProfile || 
-      (cloudProducts && cloudProducts.length > 0) || 
-      (cloudOrders && cloudOrders.length > 0)
+    // Local rows belonging to a *different* account never migrate into this
+    // one; ownerless (guest) and own rows do. Products carry no owner field,
+    // so their cross-account guard remains the ownership reboot upstream.
+    const localOrders = (Array.isArray(currentOrders) ? currentOrders : []).filter(
+      (order) => order && (!order.userId || order.userId === userId)
     );
+    const localProducts = Array.isArray(currentProducts) ? currentProducts : [];
 
-    // If cloud records already exist in Supabase for this user, restore them into app state
-    if (hasCloudData) {
-      console.log('Restored existing store data from Supabase DB.');
+    // Union-merge instead of replacing: a non-empty cloud snapshot must
+    // never drop guest/local-only rows or shrink the list to one page.
+    const mergedOrders = mergeCloudAndLocalOrders(localOrders, cloudOrders);
+    const mergedProducts = mergeCloudAndLocalProducts(localProducts, cloudProducts);
+
+    if (cloudProfile || cloudProducts?.length || cloudOrders?.length || profileFetchFailed) {
+      if (!profileFetchFailed) {
+        // Migrate local-only rows up now (the persist effects would also
+        // carry them, but only for rows the caller actually applies).
+        const cloudOrderIds = new Set((cloudOrders ?? []).map((order) => order.id));
+        const localOnlyOrders = localOrders.filter((order) => order.id && !cloudOrderIds.has(order.id));
+        if (localOnlyOrders.length) await syncOrdersToCloud(localOnlyOrders, userId);
+
+        const cloudProductIds = new Set((cloudProducts ?? []).map((product) => product.id));
+        if (localProducts.some((product) => product.id && !cloudProductIds.has(product.id))) {
+          // Full merged snapshot: syncProductsToCloud's stale-delete phase
+          // must never see a partial list or it would delete cloud rows.
+          await syncProductsToCloud(mergedProducts, userId);
+        }
+      }
       return {
         profile: cloudProfile,
-        products: cloudProducts,
-        orders: cloudOrders,
+        products: mergedProducts.length ? mergedProducts : null,
+        orders: mergedOrders.length ? mergedOrders : null,
         language,
+        profileFetchFailed,
       };
     }
 
-    // Otherwise, first-time sign-in / registration:
-    // Persist current store details, products, and orders under the user's UUID!
-    // No placeholder: writing a profile row before onboarding would hand the
-    // account a "My Store" store, and a profile row is what marks an account as
-    // already onboarded — the row has to wait for the real name.
     const storeName = localStorage.getItem('dukan-store-name');
-    const storeContext = localStorage.getItem('dukan-store-context');
-    const category = localStorage.getItem('dukan-store-category');
-    
     if (storeName) {
-      const profileData = {
-        storeDetails: {
-          storeName,
-          category: category || 'Kirana / General Store',
-        },
-        answers: storeContext ? JSON.parse(storeContext) : {},
-        ownerName: localStorage.getItem('dukan-profile-name') || undefined,
-        timestamp: new Date().toISOString()
-      };
+      const storeContext = localStorage.getItem('dukan-store-context');
       const onboardingRaw = localStorage.getItem('dukan-business-intelligence-context');
-      let onboarding: any = undefined;
+      let onboarding: any;
       try {
         if (onboardingRaw) onboarding = JSON.parse(onboardingRaw);
-      } catch (e) {
-        console.warn('syncOnLogin: could not parse business intelligence context', e);
-      }
-
-      await saveBusinessProfileToCloud(storeName, profileData, userId, onboarding);
+      } catch {}
+      await saveBusinessProfileToCloud(
+        storeName,
+        {
+          storeDetails: {
+            storeName,
+            category: localStorage.getItem('dukan-store-category') || 'Kirana / General Store',
+          },
+          answers: storeContext ? JSON.parse(storeContext) : {},
+          ownerName: localStorage.getItem('dukan-profile-name') || undefined,
+          timestamp: new Date().toISOString(),
+        },
+        userId,
+        onboarding
+      );
     }
 
-    if (currentProducts && currentProducts.length > 0) {
-      await syncProductsToCloud(currentProducts, userId);
-    }
-
-    if (currentOrders && currentOrders.length > 0) {
-      await syncOrdersToCloud(currentOrders, userId);
-    }
-
-    console.log('Successfully initialized user store in Supabase with user_id:', userId);
+    if (localProducts.length) await syncProductsToCloud(localProducts, userId);
+    if (localOrders.length) await syncOrdersToCloud(localOrders, userId);
 
     return { profile: null, products: null, orders: null, language };
   } catch (error) {

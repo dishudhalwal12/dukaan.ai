@@ -3,6 +3,10 @@ import { supabase, isSupabaseConfigured } from '../supabase.ts';
 import { clearFreshSignIn, markFreshSignIn } from '../utils/authOutcome.ts';
 import { CONFIRM_TYPES, parseConfirmationStatus } from '../utils/confirmLink.ts';
 import { shouldAbandonPendingOAuth, shouldIgnoreFocusSession, urlCarriesOAuthCallback } from '../utils/oauthState.ts';
+import { isTauri, openExternalUrl } from '../utils/nativeBridge.ts';
+
+const PUBLIC_WEB_REDIRECT = 'https://dukaan-ai-hypnexis.vercel.app/';
+const TAURI_OAUTH_REDIRECT = 'dukaan://auth/callback';
 
 export type { User };
 
@@ -30,6 +34,38 @@ const failure = (error: { message?: string; code?: string; status?: number } | n
 
 /** Set while a Google sign-in has left the page and has not come back yet. */
 export const OAUTH_IN_PROGRESS_KEY = 'dukan-oauth-in-progress';
+const HANDLED_CODES_STORAGE_KEY = 'dukan-handled-oauth-codes';
+
+let oauthExchangeInFlight = false;
+
+export const setOAuthExchangeInFlight = (active: boolean): void => {
+  oauthExchangeInFlight = active;
+};
+
+export const isOAuthExchangeInFlight = (): boolean => oauthExchangeInFlight;
+
+export const hasHandledOAuthCode = (code: string): boolean => {
+  if (!code) return false;
+  try {
+    const raw = sessionStorage.getItem(HANDLED_CODES_STORAGE_KEY);
+    const list: string[] = raw ? JSON.parse(raw) : [];
+    return Array.isArray(list) && list.includes(code);
+  } catch {
+    return false;
+  }
+};
+
+export const markHandledOAuthCode = (code: string): void => {
+  if (!code) return;
+  try {
+    const raw = sessionStorage.getItem(HANDLED_CODES_STORAGE_KEY);
+    const list: string[] = raw ? JSON.parse(raw) : [];
+    const next = Array.from(new Set([...(Array.isArray(list) ? list : []), code])).slice(-10);
+    sessionStorage.setItem(HANDLED_CODES_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage unavailable
+  }
+};
 
 export const isOAuthPending = (): boolean => {
   try {
@@ -78,10 +114,12 @@ export const signInWithGoogle = async (): Promise<AuthResult> => {
     // Set flag so App knows an OAuth redirect is underway and won't pop up the modal prematurely
     localStorage.setItem('dukan-oauth-in-progress', 'true');
 
-    const { error } = await supabase.auth.signInWithOAuth({
+    const inTauri = isTauri();
+    const { data, error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: {
-        redirectTo: window.location.origin + window.location.pathname,
+        redirectTo: inTauri ? TAURI_OAUTH_REDIRECT : (window.location.origin + window.location.pathname),
+        skipBrowserRedirect: inTauri,
         // Deliberately no `prompt: 'consent'`: forcing the consent screen on
         // every sign-in gave the shopkeeper one extra window to close, and
         // closing it is what used to leave the button spinning.
@@ -95,6 +133,10 @@ export const signInWithGoogle = async (): Promise<AuthResult> => {
       localStorage.removeItem('dukan-oauth-in-progress');
       console.warn('Supabase Google Auth Error:', error.message);
       return { user: null, error: error.message };
+    }
+
+    if (inTauri && data?.url) {
+      await openExternalUrl(data.url);
     }
 
     return { user: null, error: null };
@@ -153,7 +195,7 @@ export const signUpWithEmail = async (
           first_name: firstName,
           last_name: lastName,
         },
-        emailRedirectTo: window.location.origin + window.location.pathname,
+        emailRedirectTo: isTauri() ? PUBLIC_WEB_REDIRECT : (window.location.origin + window.location.pathname),
       },
     });
 
@@ -161,20 +203,6 @@ export const signUpWithEmail = async (
       console.warn('Supabase Auth Error (SignUp):', error.message);
       clearFreshSignIn();
       return failure(error);
-    }
-
-    // Supabase anti-enumeration protection: if user already exists, Supabase returns
-    // a dummy user with an empty identities array [] and null session, sending NO email.
-    if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
-      clearFreshSignIn();
-      return {
-        user: null,
-        session: null,
-        error: 'An account with this email already exists. Please sign in or use Continue with Google.',
-        // Supabase reports this as a success with an empty `identities` array,
-        // so the reason has to be named here for the UI to switch its message.
-        code: 'account_exists',
-      };
     }
 
     // Only a session means the user is actually signed in. Without one the
@@ -326,10 +354,15 @@ export const listenToAuthState = (
     // against it so it can report a real change without re-running the caller's
     // sign-in sync on every app switch.
     let lastUserId: string | null = null;
+    let hasDelivered = false;
+    let lastConfirmed = true;
+    let disposed = false;
 
     /** Caches the identity, reports it, and remembers it. */
     const deliver = (user: User | null, confirmed = true) => {
       lastUserId = user?.id ?? null;
+      lastConfirmed = confirmed;
+      hasDelivered = true;
       if (user) {
         localStorage.setItem('dukan-auth-user', JSON.stringify({
           id: user.id,
@@ -350,20 +383,82 @@ export const listenToAuthState = (
       callback(user, { confirmed });
     };
 
-    // 1. Initial session check
-    supabase.auth.getSession().then(({ data: { session } }) => {
+    /**
+     * Delivery dedupe. The callback's owner re-runs the whole login sync per
+     * delivery, so a TOKEN_REFRESHED (or USER_UPDATED) for the user already
+     * delivered, and the INITIAL_SESSION/getSession pair answering the same
+     * initial question twice, must not re-deliver. Delivery happens on the
+     * first answer, on an identity change, on SIGNED_IN/SIGNED_OUT, and when
+     * a previously unconfirmed "no session" becomes a confirmed sign-out.
+     */
+    const maybeDeliver = (user: User | null, confirmed: boolean, event?: string) => {
+      if (disposed) return;
+      if (!hasDelivered) {
+        deliver(user, confirmed);
+        return;
+      }
+      if ((user?.id ?? null) !== lastUserId) {
+        deliver(user, confirmed);
+        return;
+      }
+      if (!user) {
+        if (confirmed && !lastConfirmed) deliver(null, true);
+        return;
+      }
+      if (event === 'SIGNED_IN') deliver(user, confirmed);
+    };
+
+    // 1. Initial session check. A stored session is only a cached claim, so
+    //    when no OAuth exchange owns it right now, ask the server once
+    //    (`getUser`): an explicit 401 means the claim is dead — deliver a
+    //    confirmed sign-out (which clears the cached identity) instead of
+    //    painting a phantom signed-in/synced shell. Any other outcome
+    //    (server confirms, or the network simply cannot answer) keeps the
+    //    cached-session behaviour exactly as before.
+    supabase.auth.getSession().then(async ({ data: { session } }) => {
+      if (disposed) return;
       if (session?.user) {
-        deliver(session.user);
+        const exchangeOwnsSession =
+          isOAuthPending() ||
+          isOAuthExchangeInFlight() ||
+          urlCarriesOAuthCallback(window.location.href);
+        if (!exchangeOwnsSession) {
+          try {
+            // Bounded check: a hung network must not delay (or lose) the
+            // cached-session delivery — on timeout, fall through to it.
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const timeout = new Promise<'timeout'>((resolve) => {
+              timer = setTimeout(() => resolve('timeout'), 3000);
+            });
+            const check = await Promise.race([supabase.auth.getUser(), timeout]);
+            if (timer) clearTimeout(timer);
+            if (disposed) return;
+            if (check !== 'timeout') {
+              const { data: { user }, error } = check;
+              if (error && (error as { status?: number }).status === 401) {
+                maybeDeliver(null, true, 'GET_USER_401');
+                return;
+              }
+              if (user) {
+                maybeDeliver(user, true, 'INITIAL_SESSION');
+                return;
+              }
+            }
+          } catch {
+            // Offline/unreachable: fall through to the cached session.
+          }
+        }
+        maybeDeliver(session.user, true, 'INITIAL_SESSION');
       } else {
         // If no active session and not in the middle of OAuth redirect, notify
         // null — unconfirmed, because this answer only says "not yet here".
         const isOAuth = window.location.search.includes('code=') || window.location.hash.includes('access_token=');
         if (!isOAuth) {
-          deliver(null, false);
+          maybeDeliver(null, false, 'INITIAL_SESSION');
         }
       }
     }).catch(() => {
-      deliver(null, false);
+      maybeDeliver(null, false, 'INITIAL_SESSION');
     });
 
     // 2. Realtime auth state listener
@@ -371,9 +466,9 @@ export const listenToAuthState = (
       console.log('Supabase Auth Event:', event, session?.user?.email);
 
       if (session?.user) {
-        deliver(session.user);
+        maybeDeliver(session.user, true, event);
       } else if (event === 'SIGNED_OUT') {
-        deliver(null);
+        maybeDeliver(null, true, event);
       }
     });
 
@@ -384,6 +479,7 @@ export const listenToAuthState = (
     const onForeground = () => {
       if (document.visibilityState !== 'visible') return;
       supabase.auth.getSession().then(({ data: { session } }) => {
+        if (disposed) return;
         const user = session?.user ?? null;
         // Returning from Google is not a sign-out. While a redirect is pending
         // or its callback is still in the URL, the exchange owns the session and
@@ -407,6 +503,7 @@ export const listenToAuthState = (
     window.addEventListener('focus', onForeground);
 
     return () => {
+      disposed = true;
       document.removeEventListener('visibilitychange', onForeground);
       window.removeEventListener('focus', onForeground);
       subscription.unsubscribe();
@@ -435,7 +532,7 @@ export const resendConfirmationEmail = async (
       type: 'signup',
       email,
       options: {
-        emailRedirectTo: window.location.origin + window.location.pathname,
+        emailRedirectTo: isTauri() ? PUBLIC_WEB_REDIRECT : (window.location.origin + window.location.pathname),
       },
     });
 
@@ -522,14 +619,22 @@ export const confirmEmail = async (
  * session the link created lives only in the browser that opened it, so a device
  * still waiting has to ask. A failure to ask is reported as "not confirmed yet"
  * and simply polled again — it is never surfaced as an error.
+ *
+ * Deliberately tokenless (Batch 4 restored the endpoint to an unauthenticated
+ * one-bit answer: `{ confirmed: boolean }`): the device polling here has NO
+ * session by definition — an unconfirmed user cannot sign in — so requiring a
+ * bearer token made the intended caller always get false. supabase-js still
+ * attaches the anon key/apikey header itself; the endpoint ignores identity
+ * and answers only the one bit, throttled server-side.
  */
 export const getEmailConfirmationStatus = async (email: string): Promise<boolean> => {
   try {
     if (!isSupabaseConfigured()) return false;
-    if (!email || !email.trim()) return false;
+    const normalized = email?.trim().toLowerCase() || '';
+    if (!normalized || !normalized.includes('@')) return false;
 
     const { data, error } = await supabase.functions.invoke('email-confirmation-status', {
-      body: { email: email.trim().toLowerCase() },
+      body: { email: normalized },
     });
 
     if (error) {

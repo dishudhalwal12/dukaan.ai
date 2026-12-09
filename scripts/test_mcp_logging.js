@@ -90,7 +90,7 @@ const serverConfig = {
 const verifier = {
   async verifyAccessToken(token) {
     if (token !== 'good-token') throw new OAuthError('invalid_token', 'bad token');
-    return { token, clientId: 'c', scopes: [], expiresAt: Math.floor(Date.now() / 1000) + 3600, extra: { userId: '11111111-1111-4111-8111-111111111111' } };
+    return { token, clientId: 'c', scopes: ['dukan:read', 'dukan:write'], expiresAt: Math.floor(Date.now() / 1000) + 3600, extra: { userId: '11111111-1111-4111-8111-111111111111' } };
   },
 };
 const shop = {

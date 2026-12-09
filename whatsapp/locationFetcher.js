@@ -2,7 +2,9 @@
  * WhatsApp Location Pin Resolver
  * Parses locationMessage / liveLocationMessage and reverse-geocodes to a human-readable street address
  */
-export async function resolveLocation(locMsg) {
+export const NOMINATIM_TIMEOUT_MS = 5000;
+
+export async function resolveLocation(locMsg, { fetchImpl = globalThis.fetch, timeoutMs = NOMINATIM_TIMEOUT_MS } = {}) {
   if (!locMsg) return null;
 
   const lat = locMsg.degreesLatitude;
@@ -18,14 +20,19 @@ export async function resolveLocation(locMsg) {
 
   // If WhatsApp didn't include a street address string, reverse-geocode via OpenStreetMap Nominatim
   if (!readableAddress) {
+    // Bounded Nominatim fetch: this runs inside the sequential
+    // messages.upsert loop, so a hang here would freeze all processing.
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const res = await fetch(
+      const res = await fetchImpl(
         `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=18&addressdetails=1`,
         {
           headers: {
             'User-Agent': 'DukanStoreWhatsAppBot/1.0',
             'Accept-Language': 'en'
-          }
+          },
+          signal: ctrl.signal,
         }
       );
       if (res.ok) {
@@ -36,6 +43,8 @@ export async function resolveLocation(locMsg) {
       }
     } catch (e) {
       console.warn('[Location] Reverse geocoding fallback failed:', e.message);
+    } finally {
+      clearTimeout(timer);
     }
   }
 

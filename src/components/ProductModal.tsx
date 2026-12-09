@@ -3,8 +3,9 @@ import { Product } from '../types.ts';
 import { XIcon, CameraIcon } from './Icons.tsx';
 import { useProducts } from '../contexts/ProductContext.tsx';
 import { resizeImage } from '../utils/image.ts';
-import { isValidStockInput, normalizeStock } from '../utils/stock.ts';
+import { normalizeStock, validateProductFormInput } from '../utils/stock.ts';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
+import { useAndroidBackClose } from '../utils/mobileViewport.ts';
 
 interface ProductModalProps {
   isOpen: boolean;
@@ -22,13 +23,16 @@ const ProductModal: React.FC<ProductModalProps> = ({ isOpen, onClose, productToE
   const [stockUnit, setStockUnit] = useState('units');
   const [imageUrl, setImageUrl] = useState('');
   const [isProcessingImage, setIsProcessingImage] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   
   const fileInputRef = useRef<HTMLInputElement>(null);
+  useAndroidBackClose(isOpen, onClose);
 
   // Upstock feature state and logic
   const lowStockItems = products.filter(p => p.stock < 10);
 
   useEffect(() => {
+    setFormError(null);
     if (productToEdit) {
       setName(t(productToEdit.name));
       setPrice(productToEdit.price.replace('₹', ''));
@@ -59,20 +63,19 @@ const ProductModal: React.FC<ProductModalProps> = ({ isOpen, onClose, productToE
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name || !price || !stock) {
-        alert("Please fill all fields.");
-        return;
-    }
-    // `min="0"` stops the arrows going below zero, but not a typed "-5", and not
-    // the spinner in browsers that ignore `min` on a manual entry. Say so plainly
+    // Name (trimmed, non-empty), price (finite, > 0) and stock (whole number
+    // >= 0 — `min="0"` stops the arrows, not a typed "-5"): refuse visibly
     // instead of silently saving a corrected number.
-    if (!isValidStockInput(stock)) {
-        alert("Stock has to be a whole number, 0 or more.");
+    const validationError = validateProductFormInput({ name, price, stock });
+    if (validationError) {
+        setFormError(validationError);
         return;
     }
+    setFormError(null);
+    const trimmedName = name.trim();
     const productData = {
-      name,
-      price: `₹${price}`,
+      name: trimmedName,
+      price: `₹${price.trim()}`,
       stock: normalizeStock(stock),
       stockUnit,
       imageUrl: imageUrl || 'https://via.placeholder.com/150/1A1A1A/E6E6FA?text=No+Image',
@@ -82,7 +85,7 @@ const ProductModal: React.FC<ProductModalProps> = ({ isOpen, onClose, productToE
       // If the name hasn't changed from the translated initial name,
       // we should save the original key, not the translated string.
       // Otherwise, we save the new user-entered name.
-      if (t(productToEdit.name) === name) {
+      if (t(productToEdit.name) === trimmedName) {
         productData.name = productToEdit.name;
       }
       updateProduct({ ...productData, id: productToEdit.id });
@@ -125,7 +128,7 @@ const ProductModal: React.FC<ProductModalProps> = ({ isOpen, onClose, productToE
         aria-hidden="true"
       />
       <div
-        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-40 transform transition-transform duration-300 ease-in-out ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
+        className={`fixed bottom-0 left-0 right-0 max-w-sm mx-auto bg-[#1A1A1A] text-white rounded-t-2xl p-6 z-40 transform transition-transform duration-300 ease-in-out max-h-[calc(100dvh-env(safe-area-inset-top)-var(--kb-height,0px)-12px)] overflow-y-auto overscroll-contain pb-[calc(1.25rem+env(safe-area-inset-bottom)+var(--kb-height,0px))] ${isOpen ? 'translate-y-0' : 'translate-y-full'}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="product-modal-title"
@@ -134,7 +137,7 @@ const ProductModal: React.FC<ProductModalProps> = ({ isOpen, onClose, productToE
           <h3 id="product-modal-title" className="text-lg font-bold text-white">
             {productToEdit ? t('edit_product') : t('add_new_product')}
           </h3>
-          <button onClick={onClose} className="text-neutral-400 hover:text-white" aria-label="Close">
+          <button onClick={onClose} className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center text-neutral-400 hover:text-white" aria-label="Close">
             <XIcon className="w-6 h-6" />
           </button>
         </div>
@@ -153,21 +156,21 @@ const ProductModal: React.FC<ProductModalProps> = ({ isOpen, onClose, productToE
              <input type="file" ref={fileInputRef} onChange={handleFileChange} accept="image/*" className="hidden" />
             <div className="w-full">
                 <label htmlFor="product-name" className="text-sm font-medium text-neutral-400">Product Name</label>
-                <input id="product-name" type="text" value={name} onChange={e => setName(e.target.value)} className="w-full bg-[#2D2D2D] mt-1 text-white rounded-md p-2 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
+                <input id="product-name" type="text" value={name} onChange={e => { setName(e.target.value); if (formError) setFormError(null); }} className="w-full bg-[#2D2D2D] mt-1 text-white text-base rounded-md p-2.5 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
             </div>
           </div>
           <div>
             <label htmlFor="price" className="text-sm font-medium text-neutral-400">Price (₹)</label>
-            <input id="price" type="number" value={price} onChange={e => setPrice(e.target.value)} className="w-full bg-[#2D2D2D] mt-1 text-white rounded-md p-2 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
+            <input id="price" type="number" min="0" step="0.01" inputMode="decimal" value={price} onChange={e => { setPrice(e.target.value); if (formError) setFormError(null); }} className="w-full bg-[#2D2D2D] mt-1 text-white text-base rounded-md p-2.5 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
           </div>
           <div className="grid grid-cols-2 gap-4">
             <div>
               <label htmlFor="stock" className="text-sm font-medium text-neutral-400">Stock</label>
-              <input id="stock" type="number" min="0" step="1" inputMode="numeric" value={stock} onChange={e => setStock(e.target.value)} className="w-full bg-[#2D2D2D] mt-1 text-white rounded-md p-2 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
+              <input id="stock" type="number" min="0" step="1" inputMode="numeric" value={stock} onChange={e => { setStock(e.target.value); if (formError) setFormError(null); }} className="w-full bg-[#2D2D2D] mt-1 text-white text-base rounded-md p-2.5 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" required/>
             </div>
             <div>
               <label htmlFor="unit" className="text-sm font-medium text-neutral-400">Unit</label>
-              <input id="unit" type="text" value={stockUnit} onChange={e => setStockUnit(e.target.value)} className="w-full bg-[#2D2D2D] mt-1 text-white rounded-md p-2 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" />
+              <input id="unit" type="text" value={stockUnit} onChange={e => setStockUnit(e.target.value)} className="w-full bg-[#2D2D2D] mt-1 text-white text-base rounded-md p-2.5 border-transparent focus:ring-2 focus:ring-[#E6E6FA] focus:outline-none" />
             </div>
           </div>
           
@@ -191,6 +194,10 @@ const ProductModal: React.FC<ProductModalProps> = ({ isOpen, onClose, productToE
               </div>
               <span className="material-symbols-outlined text-neutral-400">chevron_right</span>
           </button>
+
+          {formError && (
+            <p role="alert" className="text-sm text-red-400">{formError}</p>
+          )}
 
           <div className="pt-2">
             <button type="submit" className="w-full bg-[#E6E6FA] text-black font-bold py-3 rounded-lg hover:opacity-90 transition-opacity active:scale-95 transform">

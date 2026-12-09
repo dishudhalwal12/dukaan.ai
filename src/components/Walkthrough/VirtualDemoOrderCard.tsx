@@ -3,11 +3,17 @@ import UseAnimations from 'react-useanimations';
 import checkCircle from 'react-useanimations/lib/checkCircle';
 import refresh from 'react-useanimations/lib/refresh';
 import { playOrderChime } from '../../utils/audioAlert.ts';
+import { notifyNewOrder } from '../../utils/nativeBridge.ts';
 import { useLanguage } from '../../contexts/LanguageContext.tsx';
 import { WhatsAppIcon } from '../Icons.tsx';
-import { buildUpiQrUrl, STORE_UPI_ID } from '../../utils/upi.ts';
+import { buildUpiQrUrl, DEMO_UPI_ID, DEMO_UPI_NAME } from '../../utils/upi.ts';
 
-const DEMO_QR_URL = buildUpiQrUrl({ id: 'DKN-DEMO-0001', total: 580 });
+// Walkthrough only: the demo QR pays the clearly-demo account above, never a
+// real shop's UPI ID (live orders build their QR from the shop's own details).
+const DEMO_QR_URL = buildUpiQrUrl(
+  { id: 'DKN-DEMO-0001', total: 580 },
+  { upiId: DEMO_UPI_ID, upiPayeeName: DEMO_UPI_NAME },
+);
 
 export type DemoOrderStep = 'new_order' | 'order_details' | 'scan_to_pay' | 'completed';
 
@@ -36,6 +42,21 @@ export const VirtualDemoOrderCard: React.FC<VirtualDemoOrderCardProps> = ({
     setIsSwiping(false);
   }, [step]);
 
+  const demoNotifiedRef = useRef(false);
+  useEffect(() => {
+    if (step === 'new_order' && !demoNotifiedRef.current) {
+      demoNotifiedRef.current = true;
+      void notifyNewOrder({
+        id: 'DKN-DEMO-0001',
+        customerName: 'Pulkit Khowal',
+        items: [{ name: 'Tata Tea Premium (500g)', quantity: 2 }],
+        total: 580,
+      });
+    } else if (step === 'completed') {
+      demoNotifiedRef.current = false;
+    }
+  }, [step]);
+
   const handleAcceptSwipe = useCallback(() => {
     if (step !== 'new_order') return;
     playOrderChime();
@@ -56,16 +77,27 @@ export const VirtualDemoOrderCard: React.FC<VirtualDemoOrderCardProps> = ({
     onAdvance('completed');
   }, [onAdvance, step]);
 
+  const getClientX = (e: React.TouchEvent | React.MouseEvent): number | null => {
+    if ('touches' in e) {
+      const point = e.touches[0] ?? e.changedTouches?.[0];
+      return point ? point.clientX : null;
+    }
+    return e.clientX;
+  };
+
   const handleTouchStart = (e: React.TouchEvent | React.MouseEvent) => {
     if (step !== 'new_order') return;
+    const x = getClientX(e);
+    if (x === null) return;
     setIsSwiping(true);
-    startXRef.current = 'touches' in e ? e.touches[0].clientX : e.clientX;
+    startXRef.current = x;
   };
 
   const handleTouchMove = (e: React.TouchEvent | React.MouseEvent) => {
     if (!isSwiping || !sliderRef.current) return;
-    const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX;
-    const maxSwipe = sliderRef.current.offsetWidth - 56;
+    const clientX = getClientX(e);
+    if (clientX === null) return;
+    const maxSwipe = Math.max(1, sliderRef.current.offsetWidth - 56);
     const delta = Math.max(0, Math.min(clientX - startXRef.current, maxSwipe));
     setSwipeOffset(delta);
 
@@ -82,6 +114,11 @@ export const VirtualDemoOrderCard: React.FC<VirtualDemoOrderCardProps> = ({
     } else {
       setSwipeOffset(0);
     }
+  };
+
+  const handleTouchCancel = () => {
+    setIsSwiping(false);
+    setSwipeOffset(0);
   };
 
   return (
@@ -135,11 +172,12 @@ export const VirtualDemoOrderCard: React.FC<VirtualDemoOrderCardProps> = ({
             <div className="pt-2 space-y-2.5">
               <div
                 ref={sliderRef}
-                className="relative w-full bg-[#2D2D2D] rounded-full h-14 flex items-center justify-center overflow-hidden select-none"
+                className="relative w-full bg-[#2D2D2D] rounded-full h-14 flex items-center justify-center overflow-hidden select-none touch-none"
                 onMouseMove={handleTouchMove}
                 onMouseUp={handleTouchEnd}
                 onTouchMove={handleTouchMove}
                 onTouchEnd={handleTouchEnd}
+                onTouchCancel={handleTouchCancel}
               >
                 <p
                   className="text-neutral-300 font-semibold z-10 pointer-events-none transition-opacity duration-200"
@@ -263,7 +301,7 @@ export const VirtualDemoOrderCard: React.FC<VirtualDemoOrderCardProps> = ({
             <div className="text-center space-y-1">
               <p className="text-sm font-normal text-neutral-400">{t('tour_demo_amount')}</p>
               <p className="text-3xl font-extrabold text-white tracking-tight">₹580.00</p>
-              <p className="text-xs font-mono text-neutral-400">{t('tour_demo_upi')}: {STORE_UPI_ID}</p>
+              <p className="text-xs font-mono text-neutral-400">{t('tour_demo_upi')}: {DEMO_UPI_ID}</p>
             </div>
 
             <button

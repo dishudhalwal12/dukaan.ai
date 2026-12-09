@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import SettingsSubHeader from '../../components/SettingsSubHeader.tsx';
 import { hasSupportWhatsApp, supportTelHref, SUPPORT_WHATSAPP_LABEL } from '../../config/support.ts';
+import { isTauri, openExternalUrl } from '../../utils/nativeBridge.ts';
 
 interface FAQItem {
   question: string;
@@ -137,6 +138,7 @@ const HelpCenterScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             </p>
             <a
               href="mailto:support@dukan.ai"
+              onClick={(e) => { if (isTauri()) { e.preventDefault(); void openExternalUrl('mailto:support@dukan.ai'); } }}
               className="flex items-center gap-4 p-3 bg-black rounded-xl active:bg-neutral-900 transition-colors"
             >
               <div className="w-10 h-10 bg-[#E6E6FA]/10 rounded-full flex items-center justify-center">
@@ -151,6 +153,7 @@ const HelpCenterScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             {hasSupportWhatsApp && (
             <a
               href={supportTelHref}
+              onClick={(e) => { if (isTauri()) { e.preventDefault(); void openExternalUrl(supportTelHref); } }}
               className="flex items-center gap-4 p-3 bg-black rounded-xl active:bg-neutral-900 transition-colors"
             >
               <div className="w-10 h-10 bg-[#E6E6FA]/10 rounded-full flex items-center justify-center">

@@ -4,9 +4,14 @@ import { fileURLToPath } from 'url';
 import { dukanCatalog, resolveCatalogItem, searchInCatalog } from './dukanCatalog.js';
 import { dukanOrders } from './dukanOrders.js';
 import { matchNearestShop, loadShops } from './dukanShops.js';
-import { registryStatus, loadShopCatalog } from './dukanCloud.js';
+import { registryStatus, loadShopCatalog, mirrorOrder } from './dukanCloud.js';
 import { callLocalSlm } from './localSlm.js';
-import { resolveFallbackModels } from './aiProxy.js';
+import {
+  resolveFallbackModels,
+  resolveOpenCodeConfig,
+  buildOpenCodeRequest,
+  OPENCODE_TEXT_FALLBACKS,
+} from './aiProxy.js';
 import {
   MESSAGE_TEMPLATES,
   welcomeMessage,
@@ -76,6 +81,7 @@ const activeSessions = new Map();
 // Onboarding handshake: "/hey" opens the chat, but ordering only starts once the
 // customer shares a location pin (that pin decides WHICH store serves them).
 const awaitingLocations = new Set();  // jids that sent /hey and still need a pin
+const awaitingSince = new Map();      // jid -> handshake start (so the sweeper can expire it)
 const pendingRequests = new Map();    // jid -> text typed alongside /hey
 export const activeShops = new Map(); // jid -> shop matched from their location
 
@@ -190,6 +196,7 @@ export function beginLocationHandshake(jid, pendingText = '') {
   conversationHistories.delete(jid);
   customerLocations.delete(jid); // a new order starts fresh — no stale address
   awaitingLocations.add(jid);
+  awaitingSince.set(jid, Date.now());
   if (pendingText) pendingRequests.set(jid, pendingText);
   else pendingRequests.delete(jid);
 }
@@ -200,6 +207,7 @@ export function beginLocationHandshake(jid, pendingText = '') {
  */
 export function completeLocationHandshake(jid, shop) {
   awaitingLocations.delete(jid);
+  awaitingSince.delete(jid);
   // A pin that matches no shop must not leave a stale shop (or a stale owner)
   // attached to this customer.
   if (shop) activeShops.set(jid, shop);
@@ -211,6 +219,7 @@ export function completeLocationHandshake(jid, shop) {
 
 export function clearLocationHandshake(jid) {
   awaitingLocations.delete(jid);
+  awaitingSince.delete(jid);
   pendingRequests.delete(jid);
 }
 
@@ -232,14 +241,147 @@ export function resetAllContext() {
   lastOfferedItems.clear();
   activeSessions.clear();
   awaitingLocations.clear();
+  awaitingSince.clear();
   pendingRequests.clear();
   activeShops.clear();
   customerLocations.clear();
   console.log('[Dukan Bot] Chatbot context completely erased on startup/restart.');
 }
 
+/**
+ * Expire idle per-customer state older than SESSION_IDLE_TTL_MS.
+ *
+ * Most maps were only evicted lazily when that same JID next appeared, so a
+ * one-time customer's cart/session/handshake (and the shop matched for them)
+ * lived in memory forever. This sweep is called opportunistically from
+ * handleMessage (throttled) instead of by a timer, so importing this module
+ * never starts background work in tests or tools. Returns entries removed.
+ */
+export function sweepIdleBotState(now = Date.now(), exceptJid = null) {
+  let removed = 0;
+  const drop = (map, jid) => { if (map.delete(jid)) removed += 1; };
+  // The JID currently being served is never swept mid-turn: its lazily-read
+  // state (location pin, session) expires through the getters as before,
+  // and its matched shop must survive the turn that is about to use it.
+  const skip = (jid) => jid === exceptJid;
+
+  for (const [jid, at] of activeSessions) {
+    if (!skip(jid) && now - at > SESSION_IDLE_TTL_MS) drop(activeSessions, jid);
+  }
+  for (const jid of [...awaitingLocations]) {
+    if (skip(jid)) continue;
+    const since = awaitingSince.get(jid);
+    if (since === undefined) { awaitingSince.set(jid, now); continue; } // grace: stamp unknown-age entries once
+    if (now - since > SESSION_IDLE_TTL_MS) {
+      awaitingLocations.delete(jid);
+      awaitingSince.delete(jid);
+      drop(pendingRequests, jid);
+      removed += 1;
+    }
+  }
+  for (const [jid, entry] of customerLocations) {
+    if (!skip(jid) && now - (entry?.at || 0) > SESSION_IDLE_TTL_MS) drop(customerLocations, jid);
+  }
+  for (const [jid, cart] of customerCarts) {
+    if (!skip(jid) && cart && now - (cart.updatedAt || 0) > SESSION_IDLE_TTL_MS) drop(customerCarts, jid);
+  }
+  // Shop/history/offer state has no clock of its own: drop it once nothing
+  // live (session, handshake, location, cart) remains for that JID.
+  const liveJids = new Set([
+    ...activeSessions.keys(),
+    ...awaitingLocations,
+    ...customerLocations.keys(),
+    ...customerCarts.keys(),
+  ]);
+  if (exceptJid) liveJids.add(exceptJid);
+  for (const jid of [...activeShops.keys()]) {
+    if (!liveJids.has(jid)) drop(activeShops, jid);
+  }
+  for (const jid of [...conversationHistories.keys()]) {
+    if (!liveJids.has(jid)) drop(conversationHistories, jid);
+  }
+  for (const jid of [...lastOfferedItems.keys()]) {
+    if (!liveJids.has(jid)) drop(lastOfferedItems, jid);
+  }
+  return removed;
+}
+
+let lastIdleSweepAt = 0;
+function maybeSweepIdleBotState(now = Date.now(), exceptJid = null) {
+  if (now - lastIdleSweepAt < 60_000) return;
+  lastIdleSweepAt = now;
+  sweepIdleBotState(now, exceptJid);
+}
+
 // Affirmative regex for explicit order confirmation
 export const AFFIRMATIVE_REGEX = /^(yes|yeas|yep|yeah|yup|y|haan|ha|confirm|confirmed|proceed|order|order now|bhejo|haan bhej do|sahi hai bhej do|pack kar do|pack karo)[\s.!,]*$/i;
+
+// ─── LID -> phone mapping cache ─────────────────────────────────────────────
+// Baileys persists `lid-mapping-<phone>.json` (content: the lid) and
+// `lid-mapping-<lid>_reverse.json` (content: the phone) in the auth dir. The
+// old resolver re-read EVERY mapping file on EVERY @lid message. Instead we
+// cache the parsed contents keyed by each file's mtime+size: a call stats the
+// directory listing (cheap) and re-reads only files that changed, so mappings
+// Baileys writes mid-run are still picked up on the next lookup.
+const lidMappingCaches = new Map(); // dir -> { files: Map<path,{mtimeMs,size,data}>, phoneByLid: Map }
+
+/** Local part of a JID (everything before '@'). Linear scan — the regex
+ *  form /@.*$/ is flagged as polynomial on '@@@…' inputs. */
+function stripAtDomain(value) {
+  const s = String(value ?? '');
+  const at = s.indexOf('@');
+  return at === -1 ? s : s.slice(0, at);
+}
+
+function loadLidMappingCache(dir) {
+  let cache = lidMappingCaches.get(dir);
+  if (!cache) {
+    cache = { files: new Map(), phoneByLid: new Map() };
+    lidMappingCaches.set(dir, cache);
+  }
+  let names = [];
+  try {
+    names = fs.readdirSync(dir).filter((f) => f.startsWith('lid-mapping-') && f.endsWith('.json'));
+  } catch (e) {
+    return cache;
+  }
+  const seen = new Set();
+  for (const name of names) {
+    const filePath = path.join(dir, name);
+    seen.add(filePath);
+    let stat;
+    try { stat = fs.statSync(filePath); } catch (e) { continue; }
+    const cached = cache.files.get(filePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) continue;
+    let data = null;
+    try { data = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch (e) { data = null; }
+    cache.files.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, data });
+  }
+  for (const filePath of [...cache.files.keys()]) {
+    if (!seen.has(filePath)) cache.files.delete(filePath);
+  }
+  // Rebuild the reverse index from the (mostly cached) parsed contents.
+  cache.phoneByLid = new Map();
+  for (const [filePath, entry] of cache.files) {
+    const file = path.basename(filePath);
+    if (file.includes('_reverse')) {
+      const lid = file.replace('lid-mapping-', '').replace(/_reverse\.json$/, '');
+      if (typeof entry.data === 'string' && /^\d+$/.test(entry.data)) cache.phoneByLid.set(lid, entry.data);
+    } else {
+      const phone = file.replace('lid-mapping-', '').replace(/\.json$/, '');
+      if (typeof entry.data === 'string') {
+        const lid = stripAtDomain(entry.data);
+        if (lid) cache.phoneByLid.set(lid, phone);
+      }
+    }
+  }
+  return cache;
+}
+
+/** Drops every cached LID mapping (tests, auth-dir switches). */
+export function resetLidMappingCache() {
+  lidMappingCaches.clear();
+}
 
 /**
  * Resolves real phone number from WhatsApp JID
@@ -248,34 +390,16 @@ export function resolvePhoneNumber(jid, authDir) {
   if (!jid) return '';
   const cleanJid = jid.trim();
   if (!cleanJid.endsWith('@lid')) {
-    return cleanJid.replace(/@.*$/, '').replace(/:\d+/, '');
+    return stripAtDomain(cleanJid).replace(/:\d+/, '');
   }
-  const lid = cleanJid.replace(/@.*$/, '');
+  const lid = stripAtDomain(cleanJid);
   const dir = authDir || path.resolve(__dirname, 'auth_info');
-  const reverseFile = path.join(dir, `lid-mapping-${lid}_reverse.json`);
-  if (fs.existsSync(reverseFile)) {
-    try {
-      const content = JSON.parse(fs.readFileSync(reverseFile, 'utf8'));
-      if (typeof content === 'string' && /^\d+$/.test(content)) {
-        return content;
-      }
-    } catch (e) {}
-  }
   try {
-    if (fs.existsSync(dir)) {
-      const files = fs.readdirSync(dir);
-      for (const file of files) {
-        if (file.startsWith('lid-mapping-') && !file.includes('_reverse')) {
-          const filePath = path.join(dir, file);
-          const mappedLid = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-          if (mappedLid === lid) {
-            return file.replace('lid-mapping-', '').replace('.json', '');
-          }
-        }
-      }
-    }
-  } catch (e) {}
-  return lid;
+    const cache = loadLidMappingCache(dir);
+    return cache.phoneByLid.get(lid) || lid;
+  } catch (e) {
+    return lid;
+  }
 }
 
 /**
@@ -324,10 +448,56 @@ function createOwnedOrder(jid, fields) {
   return order;
 }
 
+/**
+ * Mirrors a customer-cancelled order to Supabase (status CANCELLED) so the
+ * shopkeeper app doesn't resurrect it on the next poll. Never throws: a
+ * mirror failure is logged, the local cancellation stands.
+ */
+async function mirrorCancelledOrder(order) {
+  if (!order) return;
+  try {
+    const result = await mirrorOrder(order);
+    if (!result.ok && !result.skipped) {
+      console.warn(`[Dukan Bot] Cancel mirror failed for #${order.id}: ${result.error}`);
+    }
+  } catch (err) {
+    console.warn(`[Dukan Bot] Cancel mirror failed for #${order.id}:`, err?.message || err);
+  }
+}
+
 /** True when a shop (with a catalog) is connected for this customer. */
 export function hasConnectedShop(jid) {
   const shop = activeShops.get(jid);
   return Boolean(shop && shop.userId);
+}
+
+/**
+ * Per-line quantity ceiling, MCP parity (mcp/orderRules.js MAX_QUANTITY = 20):
+ * one line may never exceed 20 units, and never more than the catalog stock
+ * when that stock is a known finite number. Applied everywhere a quantity
+ * enters a cart/order so a model-supplied 99999 can no longer become a
+ * ₹14,99,985 line. Every clamp is recorded ({name, requested, applied,
+ * limit}) so the reply can SAY it was adjusted instead of silently accepting
+ * or silently cutting.
+ */
+export const MAX_LINE_QTY = 20;
+
+export function lineQuantityCap(product) {
+  let cap = MAX_LINE_QTY;
+  const stock = product?.stock;
+  if (typeof stock === 'number' && Number.isFinite(stock) && stock >= 0) {
+    cap = Math.min(cap, Math.floor(stock));
+  }
+  return cap;
+}
+
+/** Clamps a final line quantity to the cap; `capped` marks a real reduction. */
+export function clampLineQuantity(requestedQty, product) {
+  const parsed = parseInt(requestedQty, 10);
+  const requested = Number.isFinite(parsed) ? parsed : 1;
+  const cap = lineQuantityCap(product);
+  const qty = cap <= 0 ? 0 : Math.min(Math.max(1, requested), cap);
+  return { qty, requested, cap, capped: qty < requested };
 }
 
 /**
@@ -337,25 +507,30 @@ export function hasConnectedShop(jid) {
  *
  * An item the catalog does not contain is DROPPED — it is never priced from the
  * model's own number (that is how a hallucinated ₹30 line used to reach an order).
+ * Quantities are clamped to the per-line cap (see MAX_LINE_QTY); reductions are
+ * reported in `clamped`, the model's own prices stay discarded.
  */
 export function resolveAndPriceItems(rawItems, catalog = null) {
   if (!Array.isArray(rawItems) || rawItems.length === 0) {
-    return { items: [], totalAmount: 0 };
+    return { items: [], totalAmount: 0, clamped: [] };
   }
 
   const products = catalog || dukanCatalog.getAll();
   const verifiedItems = [];
+  const clamped = [];
 
   for (const raw of rawItems) {
     if (!raw) continue;
     let query = String(raw.name || raw.query || raw.item || '').trim();
     query = query.replace(/\([^\)]+\)/g, '').replace(/product_/g, '').trim();
-    const qty = Math.max(1, parseInt(raw.quantity || raw.qty, 10) || 1);
 
     const match = resolveCatalogItem(products, query);
     if (match.status === 'ok') {
       const matched = match.product;
       const unitPrice = Number(matched.price) || 0;
+      const { qty, requested, cap, capped } = clampLineQuantity(raw.quantity ?? raw.qty, matched);
+      if (qty < 1) continue; // known-zero stock: nothing may be priced
+      if (capped) clamped.push({ name: matched.name, requested, applied: qty, limit: cap });
       verifiedItems.push({
         id: matched.id,
         name: matched.name,
@@ -370,7 +545,7 @@ export function resolveAndPriceItems(rawItems, catalog = null) {
   }
 
   const totalAmount = verifiedItems.reduce((sum, it) => sum + (it.total || 0), 0);
-  return { items: verifiedItems, totalAmount };
+  return { items: verifiedItems, totalAmount, clamped };
 }
 
 /**
@@ -439,6 +614,7 @@ export function extractOrderFromSummaryText(text, defaultAddress = '', catalog =
   return {
     items: priced.items,
     totalAmount: priced.totalAmount,
+    clamped: priced.clamped || [],
     deliveryAddress
   };
 }
@@ -449,6 +625,9 @@ export function extractOrderFromSummaryText(text, defaultAddress = '', catalog =
 export function parseOpenRouterReply(replyText, jid, resolvedPhone, defaultName, userText = '', locationData = null) {
   let cleanReply = replyText || '';
   let newOrder = null;
+  let addressRefused = false;
+  let gateClamped = [];
+  let gateResult = null;
 
   // JSON Action Block (CREATE_ORDER)
   const jsonMatch = replyText.match(/```(?:json)?\s*([\s\S]*?)\s*```/) || replyText.match(/(\{\s*"action"\s*:\s*"CREATE_ORDER"[\s\S]*?\})/);
@@ -457,20 +636,32 @@ export function parseOpenRouterReply(replyText, jid, resolvedPhone, defaultName,
       const parsed = JSON.parse(jsonMatch[1].trim());
       if (parsed.action === 'CREATE_ORDER' && Array.isArray(parsed.items) && parsed.items.length > 0) {
         const resolved = resolveAndPriceItems(parsed.items, catalogForCustomer(jid));
+        gateClamped.push(...(resolved.clamped || []));
         // An order with nothing in it is not an order: every requested item was
         // dropped by the gate (nothing this shop stocks was asked for).
         if (resolved.items.length > 0) {
-          newOrder = createOwnedOrder(jid, {
-            customerJid: jid,
-            customerPhone: resolvedPhone,
-            customerName: parsed.customerName || defaultName || 'Customer',
-            deliveryAddress: (locationData ? locationData.fullDescription : '') || parsed.deliveryAddress || 'Address not specified',
-            location: locationData || null,
-            items: resolved.items,
-            totalAmount: resolved.totalAmount,
-            notes: 'Cash on Delivery'
-          });
-          if (newOrder) customerCarts.delete(jid);
+          // Same address rule as the live CONFIRM_ORDER path (M11): the
+          // compat parser may be exercised by old model output formats, but
+          // it must never mint an order carrying the sentinel address. It
+          // has no production callers today (tests only) — keep it honest.
+          const parsedAddress = String(parsed.deliveryAddress || '').trim();
+          const address = cartDeliveryAddress(customerCarts.get(jid), locationData)
+            || (parsedAddress && parsedAddress !== 'Address not specified' ? parsedAddress : '');
+          if (!address) {
+            addressRefused = true;
+          } else {
+            newOrder = createOwnedOrder(jid, {
+              customerJid: jid,
+              customerPhone: resolvedPhone,
+              customerName: parsed.customerName || defaultName || 'Customer',
+              deliveryAddress: address,
+              location: locationData || null,
+              items: resolved.items,
+              totalAmount: resolved.totalAmount,
+              notes: 'Cash on Delivery'
+            });
+            if (newOrder) customerCarts.delete(jid);
+          }
         }
       }
     } catch (e) {}
@@ -479,24 +670,35 @@ export function parseOpenRouterReply(replyText, jid, resolvedPhone, defaultName,
   // Summary text fallback
   if (!newOrder) {
     const extracted = extractOrderFromSummaryText(replyText, locationData ? locationData.fullDescription : '', catalogForCustomer(jid));
+    if (extracted && extracted.items.length > 0) gateClamped.push(...(extracted.clamped || []));
     if (extracted && extracted.items.length > 0 && /confirm/i.test(userText)) {
-      newOrder = createOwnedOrder(jid, {
-        customerJid: jid,
-        customerPhone: resolvedPhone,
-        customerName: defaultName || 'Customer',
-        deliveryAddress: extracted.deliveryAddress || 'Address not specified',
-        location: locationData || null,
-        items: extracted.items,
-        totalAmount: extracted.totalAmount,
-        notes: 'Cash on Delivery'
-      });
-      if (newOrder) customerCarts.delete(jid);
+      const extractedAddress = String(extracted.deliveryAddress || '').trim();
+      const address = cartDeliveryAddress(customerCarts.get(jid), locationData)
+        || (extractedAddress && extractedAddress !== 'Address not specified' ? extractedAddress : '');
+      if (!address) {
+        addressRefused = true;
+      } else {
+        newOrder = createOwnedOrder(jid, {
+          customerJid: jid,
+          customerPhone: resolvedPhone,
+          customerName: defaultName || 'Customer',
+          deliveryAddress: address,
+          location: locationData || null,
+          items: extracted.items,
+          totalAmount: extracted.totalAmount,
+          notes: 'Cash on Delivery'
+        });
+        if (newOrder) customerCarts.delete(jid);
+      }
     }
   }
 
   const actions = parseActionTags(replyText);
   if (actions.length > 0 && !newOrder) {
     const actResult = executeModelActions(actions, jid, defaultName, resolvedPhone, locationData);
+    gateResult = actResult;
+    gateClamped.push(...(actResult.clamped || []));
+    if (actResult.addressRequired) addressRefused = true;
     if (actResult.orderCreated) {
       newOrder = actResult.orderCreated;
     }
@@ -504,7 +706,14 @@ export function parseOpenRouterReply(replyText, jid, resolvedPhone, defaultName,
 
   cleanReply = cleanUserFacingReply(cleanReply);
   if (newOrder) {
-    cleanReply = formatOrderConfirmation(newOrder);
+    cleanReply = withGatedNote(formatOrderConfirmation(newOrder), {
+      unavailable: gateResult?.unavailable || [],
+      clarifications: gateResult?.clarifications || [],
+      clamped: gateClamped,
+      unmatched: gateResult?.unmatched || [],
+    });
+  } else if (addressRefused) {
+    cleanReply = ADDRESS_REQUIRED_REPLY;
   }
 
   return { reply: cleanReply, newOrder };
@@ -711,12 +920,82 @@ function cleanUserFacingReply(raw) {
 }
 
 /**
+ * Recomputes a cart's totalAmount from its items — the single definition of
+ * "the cart total". Every order-creation path must run this immediately
+ * before reading cart.totalAmount: cart.totalAmount is only refreshed at
+ * the end of executeModelActions, so a CONFIRM_ORDER (or an explicit
+ * "confirm" turn) in the SAME turn as an ADD_TO_CART would otherwise create
+ * the order with the stale, pre-add total.
+ */
+export function finalizeCartTotal(cart) {
+  if (!cart) return 0;
+  cart.totalAmount = (cart.items || []).reduce(
+    (s, it) => s + (it.total || (it.price * it.quantity)),
+    0
+  );
+  return cart.totalAmount;
+}
+
+/** Canned refusal when an order is confirmed with nowhere to deliver it. */
+export const ADDRESS_REQUIRED_REPLY =
+  'I cannot place this order yet because I do not have your delivery address. Please send your address or a location pin first, and I will place it right away.';
+
+/**
+ * The delivery address a cart can actually ship to: the address saved on the
+ * cart, else this turn's pin, else the pin remembered on the cart. Empty when
+ * none exists — the old sentinel "Address not specified" counts as missing,
+ * so an order can never be created carrying it.
+ */
+export function cartDeliveryAddress(cart, locationData = null) {
+  const candidates = [cart?.deliveryAddress, locationData?.fullDescription, cart?.location?.fullDescription];
+  for (const candidate of candidates) {
+    const value = String(candidate || '').trim();
+    if (value && value !== 'Address not specified') return value;
+  }
+  return '';
+}
+
+/**
+ * Resolves an UPDATE_QTY / REMOVE_ITEM name against the cart's items with the
+ * SAME fuzzy logic ADD_TO_CART uses against the catalog (resolveCatalogItem),
+ * instead of the old both-ways substring test that matched any cart item
+ * containing the requested text. The exact-name fast path is preserved.
+ *
+ * @returns {{status:'ok', item} | {status:'ambiguous', reason, options} | {status:'missing', reason}}
+ * Single-character names never match: they identify nothing.
+ */
+export function matchCartItem(cartItems, requestedName) {
+  const q = String(requestedName || '').trim();
+  if (!Array.isArray(cartItems) || cartItems.length === 0) return { status: 'missing', reason: 'empty-cart' };
+  if (q.length < 2) return { status: 'missing', reason: 'too-short' };
+  const exact = cartItems.find(it => String(it.name || '').toLowerCase() === q.toLowerCase());
+  if (exact) return { status: 'ok', item: exact };
+  // Cart items carry no inStock/keywords fields, and searchInCatalog skips
+  // rows without inStock; present them as stocked catalog rows (they ARE in
+  // the cart) so the identical scoring runs, then map the hit back by id.
+  const asCatalog = cartItems.map(it => ({ ...it, inStock: true, keywords: Array.isArray(it.keywords) ? it.keywords : [] }));
+  const resolution = resolveCatalogItem(asCatalog, q);
+  if (resolution.status === 'ok') {
+    const item = cartItems.find(it => String(it.id) === String(resolution.product.id)) || resolution.product;
+    return { status: 'ok', item };
+  }
+  if (resolution.status === 'ambiguous') {
+    return { status: 'ambiguous', reason: 'ambiguous', options: resolution.options };
+  }
+  return { status: 'missing', reason: 'not-found' };
+}
+
+/**
  * Executes parsed model action tags deterministically.
  *
  * ADD_TO_CART is gated by the customer's catalog: a stocked item is added at the
  * shop's authoritative price, an unknown item is dropped (`unavailable`), and a
  * genuinely ambiguous one is not guessed (`clarifications`) — the caller turns
- * those into a rebuilt reply.
+ * those into a rebuilt reply. UPDATE_QTY / REMOVE_ITEM resolve against the cart
+ * with the same fuzzy logic; an unresolvable or ambiguous name mutates nothing
+ * (`unmatched`). Every quantity is clamped to the per-line cap (`clamped`).
+ * CONFIRM_ORDER refuses to create an order with no delivery address at all
+ * (`addressRequired`) and keeps the cart intact for the next turn.
  */
 export function executeModelActions(actions, jid, pushName, phone, locationData, catalog = null) {
   const products = catalog || catalogForCustomer(jid);
@@ -733,14 +1012,23 @@ export function executeModelActions(actions, jid, pushName, phone, locationData,
   let cartUpdated = false;
   let orderCreated = null;
   let orderCancelled = false;
+  let cancelledOrder = null;
   const unavailable = [];
   const clarifications = [];
+  const clamped = [];
+  const unmatched = [];
+
+  const registerUnmatched = (match, requested) => {
+    unmatched.push({ name: String(requested), reason: match.reason || match.status });
+    if (match.status === 'ambiguous') {
+      clarifications.push({ name: String(requested), options: match.options });
+    }
+  };
 
   for (const act of actions) {
     if (act.type === 'ADD_TO_CART' && act.args.name) {
       const requested = String(act.args.name);
       const resolution = resolveCatalogItem(products, requested);
-      const qty = Math.max(1, parseInt(act.args.qty, 10) || 1);
       if (resolution.status === 'ambiguous') {
         // Never guess between genuinely distinct products.
         clarifications.push({ name: requested, options: resolution.options });
@@ -751,10 +1039,20 @@ export function executeModelActions(actions, jid, pushName, phone, locationData,
         continue;
       }
       const p = resolution.product;
+      const cap = lineQuantityCap(p);
+      const parsedQty = parseInt(act.args.qty, 10);
+      const wanted = Math.max(1, Number.isFinite(parsedQty) ? parsedQty : 1);
       const existing = cart.items.find(it => it.id === p.id);
+      const attempted = (existing ? existing.quantity : 0) + wanted;
+      const finalQty = cap <= 0 ? 0 : Math.min(attempted, cap);
+      if (finalQty < 1) {
+        unavailable.push(requested);
+        continue;
+      }
+      if (finalQty < attempted) clamped.push({ name: p.name, requested: attempted, applied: finalQty, limit: cap });
       if (existing) {
-        existing.quantity += qty;
-        existing.total = existing.price * existing.quantity;
+        existing.quantity = finalQty;
+        existing.total = existing.price * finalQty;
       } else {
         cart.items.push({
           id: p.id,
@@ -762,27 +1060,42 @@ export function executeModelActions(actions, jid, pushName, phone, locationData,
           category: p.category,
           price: p.price,
           unit: p.unit,
-          quantity: qty,
-          total: p.price * qty
+          quantity: finalQty,
+          total: p.price * finalQty
         });
       }
       cartUpdated = true;
     } else if (act.type === 'UPDATE_QTY' && act.args.name) {
-      const q = String(act.args.name).toLowerCase();
-      const existing = cart.items.find(it => it.name.toLowerCase().includes(q) || q.includes(it.name.toLowerCase()));
-      const qty = parseInt(act.args.qty, 10) || 0;
-      if (existing) {
-        if (qty <= 0) {
+      const match = matchCartItem(cart.items, act.args.name);
+      if (match.status !== 'ok') {
+        registerUnmatched(match, act.args.name);
+        continue;
+      }
+      const existing = match.item;
+      const parsedQty = parseInt(act.args.qty, 10);
+      const qty = Number.isFinite(parsedQty) ? parsedQty : 0;
+      if (qty <= 0) {
+        cart.items = cart.items.filter(it => it.id !== existing.id);
+      } else {
+        const catalogProduct = products.find(prod => String(prod.id) === String(existing.id)) || existing;
+        const cap = lineQuantityCap(catalogProduct);
+        const finalQty = cap <= 0 ? 0 : Math.min(qty, cap);
+        if (finalQty < qty) clamped.push({ name: existing.name, requested: qty, applied: finalQty, limit: cap });
+        if (finalQty < 1) {
           cart.items = cart.items.filter(it => it.id !== existing.id);
         } else {
-          existing.quantity = qty;
-          existing.total = existing.price * qty;
+          existing.quantity = finalQty;
+          existing.total = existing.price * finalQty;
         }
-        cartUpdated = true;
       }
+      cartUpdated = true;
     } else if (act.type === 'REMOVE_ITEM' && act.args.name) {
-      const q = String(act.args.name).toLowerCase();
-      cart.items = cart.items.filter(it => !it.name.toLowerCase().includes(q) && !q.includes(it.name.toLowerCase()));
+      const match = matchCartItem(cart.items, act.args.name);
+      if (match.status !== 'ok') {
+        registerUnmatched(match, act.args.name);
+        continue;
+      }
+      cart.items = cart.items.filter(it => it.id !== match.item.id);
       cartUpdated = true;
     } else if (act.type === 'CLEAR_CART') {
       cart.items = [];
@@ -793,34 +1106,52 @@ export function executeModelActions(actions, jid, pushName, phone, locationData,
       cartUpdated = true;
     } else if (act.type === 'CONFIRM_ORDER') {
       if (cart.items.length > 0) {
+        const address = cartDeliveryAddress(cart, locationData);
+        if (!address) {
+          // No address and no pin: refuse (never an "Address not specified"
+          // order), keep the cart exactly as built this turn, and let the
+          // caller prompt for the address with the cart footer attached.
+          finalizeCartTotal(cart);
+          cart.updatedAt = Date.now();
+          customerCarts.set(jid, cart);
+          return { cartUpdated, orderCreated: null, addressRequired: true, cart, unavailable, clarifications, clamped, unmatched };
+        }
+        // This branch returns before the post-loop total refresh below, so
+        // an ADD_TO_CART earlier in this same turn would be missing from
+        // cart.totalAmount. Finalize from the items first.
+        finalizeCartTotal(cart);
         orderCreated = createOwnedOrder(jid, {
           customerJid: jid,
           customerPhone: phone,
           customerName: cart.customerName || pushName || 'Customer',
-          deliveryAddress: cart.deliveryAddress || (locationData ? locationData.fullDescription : 'Address not specified'),
+          deliveryAddress: address,
           location: locationData || cart.location || null,
           items: cart.items,
           totalAmount: cart.totalAmount,
           notes: 'Cash on Delivery'
         });
         if (orderCreated) customerCarts.delete(jid);
-        return { cartUpdated: false, orderCreated, cart: orderCreated ? null : cart, unavailable, clarifications };
+        return { cartUpdated: false, orderCreated, addressRequired: false, cart: orderCreated ? null : cart, unavailable, clarifications, clamped, unmatched };
       }
     } else if (act.type === 'CANCEL_ORDER') {
       customerCarts.delete(jid);
-      dukanOrders.cancelOrderByCustomer(phone || jid);
-      orderCancelled = true;
-      return { cartUpdated: false, orderCreated: null, orderCancelled: true, cart: null, unavailable, clarifications };
+      // Only claim a cancellation when one actually happened: a PENDING order
+      // for this exact customer (see cancelOrderByCustomer). Mirror the
+      // CANCELLED status to the cloud so it cannot resurrect in the app.
+      cancelledOrder = dukanOrders.cancelOrderByCustomer(phone || jid);
+      orderCancelled = Boolean(cancelledOrder);
+      if (cancelledOrder) void mirrorCancelledOrder(cancelledOrder);
+      return { cartUpdated: false, orderCreated: null, orderCancelled, cancelledOrder, addressRequired: false, cart: null, unavailable, clarifications, clamped, unmatched };
     }
   }
 
   if (cartUpdated) {
-    cart.totalAmount = cart.items.reduce((s, it) => s + (it.total || (it.price * it.quantity)), 0);
+    finalizeCartTotal(cart);
     cart.updatedAt = Date.now();
     customerCarts.set(jid, cart);
   }
 
-  return { cartUpdated, orderCreated, orderCancelled, cart, unavailable, clarifications };
+  return { cartUpdated, orderCreated, orderCancelled, cancelledOrder, addressRequired: false, cart, unavailable, clarifications, clamped, unmatched };
 }
 
 /**
@@ -888,57 +1219,94 @@ function stockedWords(catalog) {
  * phrased like an offer of the missing item ("would you like to add it?") from one
  * that offers something the shop really has ("we have Tata Salt, want it?").
  */
-export function composeGatedNarrative(narrative, { unavailable = [], clarifications = [], unstocked = [], catalog = [] } = {}) {
-  if (clarifications.length > 0) {
-    const options = clarifications
-      .flatMap((c) => c.options)
-      .slice(0, 3)
-      .map((p) => `${p.name} (₹${p.price})`)
-      .join('  ·  ');
-    return itemAmbiguousMessage(options);
-  }
-
+export function composeGatedNarrative(narrative, { unavailable = [], clarifications = [], unstocked = [], catalog = [], clamped = [], unmatched = [] } = {}) {
   const missing = [
     ...unavailable.map((n) => String(n)),
     ...unstocked.map((p) => String((p && p.name) || p)),
   ].filter(Boolean);
 
   let out = String(narrative || '').trim();
+  const notes = [];
 
-  if (missing.length > 0) {
-    const names = missing.map((n) => n.toLowerCase());
-    // A sentence is dropped when it claims a missing item, or when it refers back
-    // to such a claim ("would you like to add it?") and names nothing the shop
-    // actually stocks. That second condition is what keeps a true offer like
-    // "we have Tata Salt, would you like to add it?" from dying with the claim it
-    // happened to follow.
-    const stockWords = stockedWords(catalog);
-    const namesStocked = (line) => stockWords.some((w) => line.includes(w));
-    const BACK_REFERENCE = /\b(it|that|this|these|those|them)\b/i;
-    const OFFER_VERB = /\b(add|order|get|pack|include|buy|want|like)\b/i;
-
-    const kept = [];
-    let droppedPrevious = false;
-    for (const line of out.split(/\n|(?<=[.!?])\s+/)) {
-      const lower = line.toLowerCase();
-      const claimsMissing = names.some((n) => lower.includes(n));
-      const danglesFromMissing =
-        droppedPrevious && BACK_REFERENCE.test(lower) && OFFER_VERB.test(lower) && !namesStocked(lower);
-      if (claimsMissing || danglesFromMissing) {
-        droppedPrevious = true;
-        continue;
-      }
-      droppedPrevious = false;
-      kept.push(line);
-    }
-    out = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-
-    const list = missing.join(', ');
-    const note = itemUnavailableMessage(list);
-    out = out ? `${out}\n\n${note}` : note;
+  if (clarifications.length > 0) {
+    const options = clarifications
+      .flatMap((c) => c.options)
+      .slice(0, 3)
+      .map((p) => `${p.name} (₹${p.price})`)
+      .join('  ·  ');
+    notes.push(itemAmbiguousMessage(options));
+    out = ''; // legacy: an ambiguous turn is replaced by the one either/or question
   }
 
-  return out;
+  if (missing.length > 0) {
+    if (clarifications.length === 0) {
+      const names = missing.map((n) => n.toLowerCase());
+      // A sentence is dropped when it claims a missing item, or when it refers back
+      // to such a claim ("would you like to add it?") and names nothing the shop
+      // actually stocks. That second condition is what keeps a true offer like
+      // "we have Tata Salt, would you like to add it?" from dying with the claim it
+      // happened to follow.
+      const stockWords = stockedWords(catalog);
+      const namesStocked = (line) => stockWords.some((w) => line.includes(w));
+      const BACK_REFERENCE = /\b(it|that|this|these|those|them)\b/i;
+      const OFFER_VERB = /\b(add|order|get|pack|include|buy|want|like)\b/i;
+
+      const kept = [];
+      let droppedPrevious = false;
+      for (const line of out.split(/\n|(?<=[.!?])\s+/)) {
+        const lower = line.toLowerCase();
+        const claimsMissing = names.some((n) => lower.includes(n));
+        const danglesFromMissing =
+          droppedPrevious && BACK_REFERENCE.test(lower) && OFFER_VERB.test(lower) && !namesStocked(lower);
+        if (claimsMissing || danglesFromMissing) {
+          droppedPrevious = true;
+          continue;
+        }
+        droppedPrevious = false;
+        kept.push(line);
+      }
+      out = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    }
+    notes.push(itemUnavailableMessage(missing.join(', ')));
+  }
+
+  if (Array.isArray(clamped)) {
+    for (const c of clamped) {
+      if (!c) continue;
+      notes.push(`${c.name}: quantity limited to ${c.applied} per order (limit ${c.limit}).`);
+    }
+  }
+
+  if (Array.isArray(unmatched)) {
+    const clarifiedNames = new Set(clarifications.map((c) => String(c.name || '').toLowerCase()));
+    for (const u of unmatched) {
+      if (!u) continue;
+      // An ambiguous refusal already produced the either/or question above;
+      // repeating "could not identify" for the same name would contradict it.
+      if (u.reason === 'ambiguous' && clarifiedNames.has(String(u.name || '').toLowerCase())) continue;
+      notes.push(`I could not identify "${u.name}" in your cart, so I have left it unchanged.`);
+    }
+  }
+
+  const tail = notes.filter(Boolean).join('\n\n');
+  if (!tail) return out;
+  return out ? `${out}\n\n${tail}` : tail;
+}
+
+/**
+ * The gated pieces of a turn (unavailable / ambiguous / clamped / unmatched)
+ * rendered on their own, for prepending to an order confirmation. A same-turn
+ * CONFIRM_ORDER used to drop these silently: the customer was charged for the
+ * stocked items and never told the dropped ones were dropped.
+ */
+export function gatedConfirmationPrefix(gate = {}) {
+  return composeGatedNarrative('', gate);
+}
+
+/** Order confirmation with any gated note from the same turn prepended. */
+export function withGatedNote(confirmation, gate = {}) {
+  const prefix = gatedConfirmationPrefix(gate);
+  return prefix ? `${prefix}\n\n${confirmation}` : confirmation;
 }
 
 /**
@@ -948,18 +1316,71 @@ export function composeGatedNarrative(narrative, { unavailable = [], clarificati
  * a price like ₹14 must never be read as a quantity.
  */
 export function extractStatedQuantity(text, product) {
-  const keys = [product.name, ...(product.keywords || [])]
+  const raw = String(text || '');
+  if (!raw || !product) return 0;
+  const keywordList = Array.isArray(product.keywords) ? product.keywords : [];
+  const keys = [product.name, ...keywordList]
     .map(k => String(k).trim().split(/\s+/)[0])
     .filter(Boolean);
+
+  // Adjacent patterns first ("2 maggi", "maggi 2 kar do"). A number is never a
+  // quantity when it is priced: preceded by ₹ ("₹14 maggi") or immediately
+  // followed by a price word ("maggi 14 rs wali" is the ₹14 listing, qty 1 —
+  // the prompt's own rule).
+  const PRICE_WORD_AFTER = '(?!\\s*(?:rs\\.?|rupaye|\\u20B9|%))';
   for (const key of keys) {
     const esc = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const before = new RegExp(`\\b(\\d{1,2})\\s*(?:x\\s*)?${esc}\\b`, 'i').exec(text);
+    // No price-word lookahead here: in "2 maggi ₹14" the ₹14 AFTER the item is
+    // its price and "2" before it is still the quantity.
+    const before = new RegExp(`(?<!₹\\s?)\\b(\\d{1,2})\\s*(?:x\\s*)?${esc}\\b`, 'i').exec(raw);
     if (before) return parseInt(before[1], 10);
-    const after = new RegExp(`\\b${esc}\\b\\s*(?:x\\s*)?(\\d{1,2})\\b`, 'i').exec(text);
+    const after = new RegExp(`\\b${esc}\\b\\s*(?:x\\s*)?(\\d{1,2})\\b${PRICE_WORD_AFTER}`, 'i').exec(raw);
     if (after) return parseInt(after[1], 10);
   }
-  const bare = /(?<!₹\s?)\b(\d{1,2})\b(?!\s*%)/.exec(text);
-  return bare ? parseInt(bare[1], 10) : 0;
+
+  // Bare-number fallback, tightly fenced: the number must be essentially the
+  // whole message (a bare "4" = the item just shown) or sit in a message that
+  // is only the product mention plus filler. Anything else ("house is 42",
+  // a pin code, "14 rs wali") is not a quantity. This is what stops an address
+  // number from becoming a quantity.
+  const tokenRe = /[a-z]+|\d+/gi;
+  const tokens = [];
+  let tokMatch;
+  while ((tokMatch = tokenRe.exec(raw)) !== null) {
+    tokens.push({ tok: tokMatch[0].toLowerCase(), start: tokMatch.index });
+  }
+  const productTokens = new Set();
+  for (const source of [product.name, ...keywordList]) {
+    for (const w of String(source || '').toLowerCase().match(/[a-z]+|\d+/g) || []) productTokens.add(w);
+  }
+  const FILLER = new Set([
+    'x', 'pack', 'packs', 'packet', 'packets', 'pkt', 'pc', 'pcs', 'piece', 'pieces',
+    'please', 'add', 'kar', 'do', 'dena', 'de', 'dijiye', 'bhej', 'bhejo', 'chahiye',
+    'hai', 'quantity', 'qty', 'only', 'bas', 'sirf', 'aur', 'and', 'ye', 'yeh',
+    'wala', 'wali', 'wale', 'ek', 'of', 'the', 'a', 'an', 'ji', 'bhai', 'bhaiya', 'karo',
+  ]);
+  const ADDRESS_WORDS = new Set([
+    'house', 'no', 'flat', 'plot', 'street', 'st', 'road', 'rd', 'lane', 'gali',
+    'nagar', 'colony', 'sector', 'block', 'marg', 'apartment', 'tower', 'mohalla',
+    'village', 'pin', 'pincode', 'address',
+  ]);
+
+  for (let i = 0; i < tokens.length; i++) {
+    const { tok, start } = tokens[i];
+    if (!/^\d{1,2}$/.test(tok)) continue;
+    const end = start + tok.length;
+    // Price readings are never quantities.
+    if (/₹\s?$/.test(raw.slice(0, start))) continue;
+    if (/^\s*(?:rs\.?|rupaye|₹|%)/i.test(raw.slice(end))) continue;
+    // Address/pin context: an address word next to the number ("house no 42").
+    const nearAddress = tokens.some((t, j) => j !== i && Math.abs(j - i) <= 3 && ADDRESS_WORDS.has(t.tok));
+    if (nearAddress) continue;
+    // Essentially just this number and/or the product mention?
+    const others = tokens.filter((_t, j) => j !== i).map((t) => t.tok);
+    if (!others.every((t) => productTokens.has(t) || FILLER.has(t))) continue;
+    return parseInt(tok, 10);
+  }
+  return 0;
 }
 
 /** Cheap check that a line is a delivery address rather than a chat message. */
@@ -975,13 +1396,52 @@ export function looksLikeAddress(text) {
  * search matches on generic words inside product names — "just 2 maggi total"
  * once matched "Lifebuoy *Total* 10 Soap".
  */
+// Generic descriptor words that appear in many product names ("Lifebuoy
+// TOTAL soap", "Maggi SPECIAL masala"). Alone they name nothing — matching on
+// them is exactly how "just 2 maggi total" once matched a soap. They still
+// count inside a multi-word phrase ("white bread", "chai patti").
+const GENERIC_MENTION_TOKENS = new Set([
+  'total', 'special', 'classic', 'premium', 'fresh', 'natural', 'pure', 'original',
+  'new', 'best', 'super', 'white', 'gold', 'soft', 'smooth', 'extra', 'deluxe',
+  'select', 'fine', 'rich', 'good',
+]);
+
+function normalizedWords(value) {
+  return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().split(/\s+/).filter(Boolean);
+}
+
+/**
+ * Did the customer actually name this product? Any distinctive token of the
+ * catalog name, or any keyword (multi-word keywords match as phrases), counts
+ * — not just the first word, so "taaza doodh" names Amul Taaza Milk and
+ * "chai patti" names Red Label Tea. Generic descriptors alone never count
+ * (see above), and tokens shorter than 3 chars never count, so the safety net
+ * still only touches products the customer named ("just 2 maggi total" must
+ * not match "Lifebuoy Total 10 Soap").
+ */
 export function mentionsProduct(text, product) {
-  const first = String(product.name || '').trim().split(/\s+/)[0] || '';
-  const tokens = [first, first.split('-')[0]]
-    .map(t => t.replace(/[^a-z0-9]/gi, ''))
-    .filter(t => t.length >= 3);
-  const hay = String(text).toLowerCase();
-  return tokens.some(t => new RegExp(`\\b${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(hay));
+  if (!text || !product) return false;
+  const hayWords = normalizedWords(text);
+  if (hayWords.length === 0) return false;
+  const hay = ` ${hayWords.join(' ')} `;
+
+  const tokens = new Set();
+  const phrases = new Set();
+  const sources = [product.name, ...(Array.isArray(product.keywords) ? product.keywords : [])];
+  for (const source of sources) {
+    const words = normalizedWords(source);
+    if (words.length > 1) phrases.add(words.join(' '));
+    for (const w of words) tokens.add(w);
+  }
+
+  for (const phrase of phrases) {
+    if (hay.includes(` ${phrase} `)) return true;
+  }
+  for (const token of tokens) {
+    if (token.length < 3 || GENERIC_MENTION_TOKENS.has(token)) continue;
+    if (hay.includes(` ${token} `)) return true;
+  }
+  return false;
 }
 
 /**
@@ -997,13 +1457,34 @@ export function mentionsProduct(text, product) {
  * is ALREADY in the cart is treated as the FINAL quantity, never an addition —
  * that is what customers mean, and it is what stops "2 became 4".
  */
+const PERMISSION_PHRASES = /\b(shall i|shall we|should i|should we|would you like|do you want|want me to|can i|may i|let me add|ok to add)\b/i;
+const CART_CHANGE_VERBS = /\b(add|adding|added|update|updating|remove|removing|pack|packing|include|including|change)\b/i;
+
+/**
+ * Does this reply actually ask permission ABOUT the cart change — as opposed
+ * to merely containing a "?" somewhere ("Adding 2 Maggi. Anything else?")?
+ * The old gate suppressed the safety net on ANY question mark, so a model
+ * that said "added" and then asked anything at all left the cart unchanged.
+ * Suppression now needs, in the same sentence: a permission phrase (or a
+ * question referring to the change) AND a cart-change verb. "Shall I place
+ * your order?" asks about placement, not the add, and does not suppress.
+ */
+export function asksPermissionAboutChange(narrative) {
+  const sentences = String(narrative || '').split(/(?<=[.!?])\s+|\n+/).filter(Boolean);
+  return sentences.some((sentence) => {
+    if (!CART_CHANGE_VERBS.test(sentence)) return false;
+    if (PERMISSION_PHRASES.test(sentence)) return true;
+    return sentence.includes('?') && /\b(you|your|it|that|this)\b/i.test(sentence);
+  });
+}
+
 export function reconcileMissedActions(userText, narrative, actions, jid, pushName, phone, locationData) {
   const hasCartAction = actions.some(a =>
     ['ADD_TO_CART', 'UPDATE_QTY', 'REMOVE_ITEM', 'CLEAR_CART'].includes(a.type)
   );
   const hasAddressAction = actions.some(a => a.type === 'SET_ADDRESS');
 
-  const asksPermission = /\?|shall i|would you like|do you want|should i/i.test(narrative);
+  const asksPermission = asksPermissionAboutChange(narrative);
   const inferred = [];
 
   if (!hasCartAction && !asksPermission && /\b(add|added|adding|update|updated|updating)\b/i.test(narrative)) {
@@ -1101,14 +1582,50 @@ const CORRECTIVE_NUDGE =
   'Reply again in clear English, as a complete and friendly sentence, following every rule above. Do not mention this correction.';
 
 /**
- * The model chain: Groq first, then the OpenRouter free models from the env
- * policy, then a local SLM if one is configured. Returns the first usable text.
+ * The model chain: OpenCode Go (`deepseek-v4.1-flash`) as primary, Groq and
+ * OpenRouter as fallbacks, then a local SLM if configured. Returns the first usable text.
  */
-async function generateReply(messages, cfg) {
+async function generateReply(messages, cfg, sessionId = 'dukaan-whatsapp') {
   let reply = null;
 
-  // PRIMARY: Groq
-  if (cfg.groqKey && cfg.groqKey !== 'placeholder') {
+  // PRIMARY: OpenCode Go (deepseek-v4.1-flash + Go fallbacks)
+  if (cfg.openCodeKey && cfg.openCodeKey !== 'placeholder') {
+    const ocModels = Array.from(new Set([cfg.openCodeModel, ...OPENCODE_TEXT_FALLBACKS])).filter(Boolean);
+    for (const ocModel of ocModels) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 25000);
+        const { url, init } = buildOpenCodeRequest({
+          body: { messages, temperature: 0.5, max_tokens: 1800 },
+          apiKey: cfg.openCodeKey,
+          baseUrl: cfg.openCodeBaseUrl,
+          model: ocModel,
+          sessionId,
+          reasoningEffort: 'low',
+        });
+        const res = await fetch(url, { ...init, signal: ctrl.signal });
+        clearTimeout(timer);
+
+        if (res.ok) {
+          const data = await res.json();
+          const content = String(data.choices?.[0]?.message?.content || '').trim();
+          if (content) {
+            console.log(`[AI Engine] Reply generated via OpenCode Go (${ocModel})`);
+            reply = content;
+            break;
+          }
+          console.warn(`[AI Engine] OpenCode Go (${ocModel}) returned empty content; trying next model.`);
+        } else {
+          console.warn(`[AI Engine] OpenCode Go (${ocModel}) HTTP ${res.status}: ${await res.text()}`);
+        }
+      } catch (e) {
+        console.warn(`[AI Engine] OpenCode Go (${ocModel}) error (${e.message})`);
+      }
+    }
+  }
+
+  // SECONDARY: Groq
+  if (!reply && cfg.groqKey && cfg.groqKey !== 'placeholder') {
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 20000);
@@ -1145,8 +1662,7 @@ async function generateReply(messages, cfg) {
     }
   }
 
-  // SECONDARY: OpenRouter. The model list comes from AI_MODEL_FALLBACKS, capped at
-  // three by OpenRouter itself, so one env edit governs this path too.
+  // FALLBACK: OpenRouter. Ensure default is a valid model rather than retired liquid model.
   if (!reply && cfg.openRouterKey && cfg.openRouterKey !== 'placeholder') {
     try {
       const ctrl = new AbortController();
@@ -1167,7 +1683,7 @@ async function generateReply(messages, cfg) {
           ...(models.length > 1 ? { models } : {}),
           messages,
           temperature: 0.5,
-          max_tokens: 600
+          max_tokens: 800
         }),
         signal: ctrl.signal
       });
@@ -1177,7 +1693,7 @@ async function generateReply(messages, cfg) {
         const data = await res.json();
         const content = data.choices?.[0]?.message?.content;
         if (content && content.trim()) {
-          console.log(`[AI Engine] Reply generated via OpenRouter (${cfg.openRouterModel})`);
+          console.log(`[AI Engine] Reply generated via OpenRouter (${models[0]})`);
           reply = content.trim();
         }
       } else {
@@ -1200,12 +1716,45 @@ async function generateReply(messages, cfg) {
   return reply;
 }
 
+/** Deterministic catalog-grounded fallback ONLY when every AI provider failed. */
+function catalogAssistedFallback(userText, catalog = []) {
+  if (!Array.isArray(catalog) || catalog.length === 0) return null;
+  const available = catalog.filter((p) => p && p.inStock !== false);
+  if (available.length === 0) return null;
+
+  const matches = searchInCatalog(available, userText).slice(0, 3);
+  if (matches.length > 0) {
+    const list = matches.map((p) => `• *${p.name}* (${p.unit || 'unit'}) — ₹${p.price}`).join('\n');
+    return `Here is what we have matching your request:\n${list}\n\nTell me which item and how many packs you would like to add.`;
+  }
+
+  const featured = available.slice(0, 4).map((p) => `• *${p.name}* — ₹${p.price}`).join('\n');
+  return `Here are a few popular items available right now:\n${featured}\n\nReply with the item name and quantity (for example, "2 Maggi") and I will add it to your cart.`;
+}
+
+/**
+ * The deterministic reply when the model produced nothing sendable twice in a
+ * row (failed validateReply on the first attempt AND the corrective retry):
+ * the catalog-grounded fallback when there is a catalog, else the canned
+ * "Got it. What else do you need?" the engine already uses for empty
+ * narratives. A failed-validation reply is never sent as-is.
+ */
+export function deterministicReplyFallback(userText, catalog = []) {
+  const grounded = catalogAssistedFallback(userText, catalog);
+  if (grounded) return grounded;
+  return 'Got it. What else do you need?';
+}
+
 async function callAiEngine(userText, customerName, customerPhone, jid, locationData = null) {
+  const oc = resolveOpenCodeConfig(process.env);
   const cfg = {
+    openCodeKey: oc.apiKey,
+    openCodeBaseUrl: oc.baseUrl,
+    openCodeModel: oc.model,
     groqKey: (process.env.GROQ_API_KEY || '').trim(),
     groqModel: (process.env.GROQ_MODEL || 'qwen/qwen3.8-27b').trim(),
     openRouterKey: (process.env.OPENROUTER_API_KEY || '').trim(),
-    openRouterModel: (process.env.OPENROUTER_MODEL || 'liquid/lfm-2.5-2.6b:free').trim(),
+    openRouterModel: (process.env.OPENROUTER_MODEL || 'openrouter/free').trim(),
     fallbacks: resolveFallbackModels(process.env.AI_MODEL_FALLBACKS),
   };
 
@@ -1224,25 +1773,40 @@ async function callAiEngine(userText, customerName, customerPhone, jid, location
     { role: 'user', content: userText }
   ];
 
-  let rawReply = await generateReply(messages, cfg);
+  const sessionId = `wa-${String(customerPhone || jid || 'guest').replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  let rawReply = await generateReply(messages, cfg, sessionId);
 
-  // One corrective retry when the reply is clearly unfit to send.
+  // One corrective retry when the reply is clearly unfit to send. If the
+  // retry is ALSO unfit, send the deterministic safe fallback instead of the
+  // rejected text: a fragment, wrong-script or prompt-leaking reply must
+  // never reach the customer (and its action tags must never execute).
   const verdict = validateReply(rawReply);
   if (rawReply && !verdict.ok) {
     console.warn(`[AI Engine] reply rejected (${verdict.reason}); retrying once`);
     const retry = await generateReply(
       [messages[0], { role: 'system', content: CORRECTIVE_NUDGE }, ...messages.slice(1)],
-      cfg
+      cfg,
+      sessionId
     );
     if (retry && validateReply(retry).ok) {
       rawReply = retry;
       console.log('[AI Engine] corrected reply accepted');
-    } else if (!String(rawReply).trim() && retry) {
-      rawReply = retry;
+    } else {
+      const fallback = deterministicReplyFallback(userText, catalog);
+      console.warn('[AI Engine] corrected reply also rejected; sending deterministic fallback');
+      rememberTurn(jid, userText, fallback);
+      return { reply: fallback, newOrder: null };
     }
   }
 
-  if (!rawReply) return null;
+  if (!rawReply) {
+    const emergency = catalogAssistedFallback(userText, catalog);
+    if (emergency) {
+      rememberTurn(jid, userText, emergency);
+      return { reply: emergency, newOrder: null };
+    }
+    return null;
+  }
 
   const rawClean = rawReply.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 
@@ -1252,6 +1816,9 @@ async function callAiEngine(userText, customerName, customerPhone, jid, location
   let { cartUpdated, orderCreated, cart: currentCart } = modelResult;
   const unavailable = [...(modelResult.unavailable || [])];
   const clarifications = [...(modelResult.clarifications || [])];
+  const clamped = [...(modelResult.clamped || [])];
+  const unmatched = [...(modelResult.unmatched || [])];
+  let addressRequired = Boolean(modelResult.addressRequired);
 
   // The model's own words, with any cart block it wrote itself removed.
   let narrative = stripModelCartBlock(cleanUserFacingReply(rawClean));
@@ -1265,12 +1832,44 @@ async function callAiEngine(userText, customerName, customerPhone, jid, location
       currentCart = reconciled.cart || currentCart;
       unavailable.push(...(reconciled.unavailable || []));
       clarifications.push(...(reconciled.clarifications || []));
+      clamped.push(...(reconciled.clamped || []));
+      unmatched.push(...(reconciled.unmatched || []));
+      addressRequired = addressRequired || Boolean(reconciled.addressRequired);
     }
   }
 
-  // Order placed via CONFIRM_ORDER: one canonical confirmation, nothing else.
+  // CONFIRM_ORDER with no delivery address anywhere: no order, cart intact,
+  // and the customer is asked for the address (the cart footer repeats the
+  // warning under the items so the total is still visible).
+  if (addressRequired && !orderCreated) {
+    const prompted = composeGatedNarrative(ADDRESS_REQUIRED_REPLY, {
+      unavailable,
+      clarifications,
+      clamped,
+      unmatched,
+      catalog: catalogForCustomer(jid),
+    });
+    let reply = prompted;
+    if (currentCart && Array.isArray(currentCart.items) && currentCart.items.length > 0) {
+      reply += formatCartFooter(currentCart);
+    }
+    rememberTurn(jid, userText, reply);
+    return { reply, newOrder: null };
+  }
+
+  // Order placed via CONFIRM_ORDER: the canonical confirmation, preceded by
+  // any gated note from this same turn (dropped/ambiguous/clamped items are
+  // never silently swallowed).
   if (orderCreated) {
-    const reply = formatOrderConfirmation(orderCreated);
+    const unstockedNow = unstockedMentions(narrative, catalogForCustomer(jid));
+    const reply = withGatedNote(formatOrderConfirmation(orderCreated), {
+      unavailable,
+      clarifications,
+      unstocked: unstockedNow,
+      clamped,
+      unmatched,
+      catalog: catalogForCustomer(jid),
+    });
     rememberTurn(jid, userText, reply);
     return { reply, newOrder: orderCreated };
   }
@@ -1291,6 +1890,8 @@ async function callAiEngine(userText, customerName, customerPhone, jid, location
     unavailable,
     clarifications,
     unstocked,
+    clamped,
+    unmatched,
     catalog: catalogForCustomer(jid),
   });
 
@@ -1349,13 +1950,16 @@ export const dukanBot = {
    * local SLM as automatic fallbacks.
    */
   async handleMessage(msg, sock, locationData = null) {
-    const jid = msg.remoteJid;
+    const jid = msg.canonicalJid || msg.remoteJid;
     let text = (msg.text || '').trim();
     const pushName = msg.pushName || '';
     const phone = msg.from || resolvePhoneNumber(jid);
 
-    // Keep the engaged chat warm (sliding idle window)
+    // Keep this engaged chat warm (sliding idle window), then
+    // opportunistically expire OTHER customers' idle state (throttled;
+    // this JID is exempt so its matched shop/cart survive this turn).
     activateSession(jid, Date.now());
+    maybeSweepIdleBotState(Date.now(), jid);
 
     // A pin on this turn is remembered for every later turn; `loc` is the
     // location to use for the rest of this message (explicit pin, else memory).
@@ -1471,11 +2075,22 @@ export const dukanBot = {
     if (isExplicitConfirm) {
       const cart = customerCarts.get(jid);
       if (cart && Array.isArray(cart.items) && cart.items.length > 0) {
+        // No address and no pin anywhere: refuse, keep the cart, prompt. An
+        // order shipped to "Address not specified" helps nobody.
+        const address = cartDeliveryAddress(cart, loc);
+        if (!address) {
+          finalizeCartTotal(cart);
+          cart.updatedAt = Date.now();
+          return { reply: ADDRESS_REQUIRED_REPLY + formatCartFooter(cart), newOrder: null };
+        }
+        // Same stale-total hazard as CONFIRM_ORDER: never trust the cached
+        // total when creating an order from cart state.
+        finalizeCartTotal(cart);
         const order = createOwnedOrder(jid, {
           customerJid: jid,
           customerPhone: phone,
           customerName: cart.customerName || pushName || 'Customer',
-          deliveryAddress: cart.deliveryAddress || (loc ? loc.fullDescription : 'Address not specified'),
+          deliveryAddress: address,
           location: loc || cart.location || null,
           items: cart.items,
           totalAmount: cart.totalAmount,
@@ -1496,10 +2111,21 @@ export const dukanBot = {
     if (isExplicitCancel) {
       customerCarts.delete(jid);
       conversationHistories.delete(jid);
-      dukanOrders.cancelOrderByCustomer(phone || jid);
+      const cancelledOrder = dukanOrders.cancelOrderByCustomer(phone || jid);
+      if (!cancelledOrder) {
+        // Truthful reply: no PENDING order for this customer exists (already
+        // accepted/finished, or none placed), so nothing was cancelled here.
+        return {
+          reply: `Your cart is cleared. I could not cancel an order because no pending order was found for this number. If the shop has already accepted it, please contact the shop directly.`,
+          newOrder: null,
+          cancelledOrder: null
+        };
+      }
+      await mirrorCancelledOrder(cancelledOrder);
       return {
         reply: `Cancelled. Nothing will be dispatched and no payment is due.`,
-        newOrder: null
+        newOrder: null,
+        cancelledOrder
       };
     }
 

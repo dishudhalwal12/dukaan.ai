@@ -38,6 +38,12 @@ jobs:
         run: npx tsc --noEmit
       - name: Master stress test (Hermetic 10-checkpoint suite)
         run: npm run stress:hermetic
+      # JWT-aware secret guard (scripts/check-secrets.mjs): rejects non-anon
+      # JWTs in tracked files / dist and non-anon pins in vercel.json. Runs
+      # here on the tracked tree as well as via build's postbuild hook, so a
+      # service_role-shaped JWT fails CI even before the bundle exists.
+      - name: Secret guard (JWT-aware)
+        run: node scripts/check-secrets.mjs
       - name: Build production bundle & verify secrets
         run: npm run build
 
@@ -54,6 +60,12 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
         working-directory: whatsapp
+      # test_admin_push_studio imports scripts/admin-server.mjs, which needs
+      # root dependencies (@supabase/supabase-js, firebase-admin). On a clean
+      # runner the bot install alone left it unable to import — same class of
+      # miss the frontend job already handles for the bot stress suite.
+      - name: Install root dependencies for the admin push studio suite
+        run: npm ci --no-audit --no-fund
       # Hermetic by construction: no .env, no credentials, throwaway stores.
       - name: Run bot unit tests
         run: npm test

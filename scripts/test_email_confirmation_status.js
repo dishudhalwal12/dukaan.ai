@@ -1,5 +1,13 @@
 import assert from 'assert';
-import { normalizeEmail, isLikelyEmail, parseConfirmedFlag, callerKey } from '../supabase/functions/email-confirmation-status/logic.ts';
+import {
+  normalizeEmail,
+  isLikelyEmail,
+  parseConfirmedFlag,
+  callerKey,
+  extractBearerToken,
+  doesAuthenticatedUserMatchEmail,
+  createWindowLimiter,
+} from '../supabase/functions/email-confirmation-status/logic.ts';
 
 console.log('--- RUNNING EMAIL-CONFIRMATION STATUS TESTS ---');
 
@@ -49,6 +57,49 @@ for (const value of ['', '   ', null, undefined]) {
   assert.strictEqual(callerKey(value), 'unknown', `unusable header: ${JSON.stringify(value)}`);
 }
 ok('the throttle keys on the platform-appended hop, not a client-supplied one');
+
+// ── Test 6: bearer helpers retained as pure functions (Batch 4, H-M4) ───────
+// The endpoint no longer requires a bearer token: the device it serves has no
+// session by definition, so the ownership gate made the intended caller always
+// get 401. These helpers stay (and stay tested) but no longer gate access;
+// the endpoint's bounds are the one-bit answer + the capped throttle (Test 7).
+console.log('\nTest 6: extractBearerToken & doesAuthenticatedUserMatchEmail');
+assert.strictEqual(extractBearerToken('Bearer abc.def.ghi'), 'abc.def.ghi');
+assert.strictEqual(extractBearerToken('Basic xyz'), '');
+assert.strictEqual(extractBearerToken(null), '');
+assert.deepStrictEqual(
+  doesAuthenticatedUserMatchEmail({ email: 'Owner@Example.com', email_confirmed_at: '2026-01-01T00:00:00Z' }, 'owner@example.com'),
+  { authorized: true, confirmed: true }
+);
+assert.deepStrictEqual(
+  doesAuthenticatedUserMatchEmail({ email: 'other@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' }, 'owner@example.com'),
+  { authorized: false, confirmed: false },
+  'caller must never query confirmation status of a foreign email'
+);
+ok('bearer helpers still behave as pure functions (retained, no longer gating)');
+
+// ── Test 7: the throttle is capped and evicts oldest (Batch 4, H-M4/M8) ─────
+console.log('\nTest 7: createWindowLimiter caps the key map');
+{
+  let now = 1_000_000;
+  const limited = createWindowLimiter({ maxPerWindow: 2, windowMs: 60_000, maxKeys: 3 }, () => now);
+  assert.strictEqual(limited('ip:a'), false);
+  assert.strictEqual(limited('ip:a'), false);
+  assert.strictEqual(limited('ip:a'), true, 'the third hit in the window is over the limit');
+  assert.strictEqual(limited('ip:b'), false, 'keys are independent');
+  // Spray distinct keys past the cap: oldest entries are evicted, so the map
+  // cannot grow without bound in a warm instance. Eviction is observable:
+  // 'ip:a' (already over its limit) loses its history and is allowed again.
+  limited('ip:c');
+  limited('ip:d');
+  assert.strictEqual(limited('ip:a'), false, 'evicted keys start fresh — the map stays bounded at maxKeys');
+  now += 61_000;
+  assert.strictEqual(limited('ip:b'), false, 'the window slides');
+  const production = createWindowLimiter();
+  for (let i = 0; i < 6000; i += 1) production(`ip:${i}`);
+  assert.strictEqual(production('ip:5999'), false, 'a fresh key is admitted after 6000 distinct keys');
+  ok('limiter enforces the window, isolates keys, and evicts oldest past the cap');
+}
 
 console.log('\n========================================');
 console.log('🎉 ALL EMAIL-CONFIRMATION STATUS TESTS PASSED! 🎉');

@@ -6,6 +6,13 @@ import { useLanguage } from '../../contexts/LanguageContext.tsx';
 import LocationModal from '../../components/LocationModal.tsx';
 import { getStoredStoreLocation, saveStoreLocation } from '../../utils/location.ts';
 import { saveStoreLocationToCloud, saveBusinessProfileToCloud, saveSupplierToCloud } from '../../services/cloudSync.ts';
+import {
+    getStoredShopUpiDetails,
+    isValidUpiId,
+    SHOP_UPI_ID_KEY,
+    SHOP_UPI_PAYEE_NAME_KEY,
+} from '../../utils/upi.ts';
+import { isPlausibleWhatsAppNumber, toWhatsAppDigits } from '../../utils/phone.ts';
 
 const FormField: React.FC<{ label: string; value: string; onChange: (value: string) => void; placeholder?: string }> = 
 ({ label, value, onChange, placeholder }) => (
@@ -33,6 +40,14 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     
     const [supplierName, setSupplierName] = useState(() => localStorage.getItem('dukan-supplier-name') || '');
     const [supplierWhatsapp, setSupplierWhatsapp] = useState(() => localStorage.getItem('dukan-supplier-whatsapp-display') || '');
+
+    // The shop's own UPI account: payment QRs on its orders pay this handle,
+    // and a shop with none set shows no QR (cash instead). Blank is allowed.
+    const [upiId, setUpiId] = useState(() => getStoredShopUpiDetails().upiId);
+    const [upiPayeeName, setUpiPayeeName] = useState(() => getStoredShopUpiDetails().upiPayeeName);
+    const [upiIdError, setUpiIdError] = useState('');
+    const [upiPayeeNameError, setUpiPayeeNameError] = useState('');
+    const [supplierWhatsappError, setSupplierWhatsappError] = useState('');
 
     const [isSaving, setIsSaving] = useState(false);
     const [isProcessingImage, setIsProcessingImage] = useState(false);
@@ -62,23 +77,53 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     };
 
     const handleSave = () => {
+        const trimmedUpiId = upiId.trim();
+        const trimmedUpiPayeeName = upiPayeeName.trim();
+        if (trimmedUpiId && !isValidUpiId(trimmedUpiId)) {
+            setUpiIdError(t('manage_store_upi_id_invalid'));
+            return;
+        }
+        if (trimmedUpiPayeeName.length > 64) {
+            setUpiPayeeNameError(t('manage_store_upi_payee_name_invalid'));
+            return;
+        }
+        // A supplier number that was typed must be diallable; blank stays
+        // allowed (the supplier row is optional here).
+        const supplierWhatsappDigits = toWhatsAppDigits(supplierWhatsapp);
+        if (supplierWhatsapp.trim() && !isPlausibleWhatsAppNumber(supplierWhatsappDigits)) {
+            setSupplierWhatsappError('Please enter a valid supplier WhatsApp number (a 10-digit mobile works).');
+            return;
+        }
+        setUpiIdError('');
+        setUpiPayeeNameError('');
+        setSupplierWhatsappError('');
         setIsSaving(true);
         try {
             localStorage.setItem('dukan-store-name', storeName);
             localStorage.setItem('dukan-store-category', category);
+            if (trimmedUpiId) {
+                localStorage.setItem(SHOP_UPI_ID_KEY, trimmedUpiId);
+            } else {
+                localStorage.removeItem(SHOP_UPI_ID_KEY);
+            }
+            if (trimmedUpiPayeeName) {
+                localStorage.setItem(SHOP_UPI_PAYEE_NAME_KEY, trimmedUpiPayeeName);
+            } else {
+                localStorage.removeItem(SHOP_UPI_PAYEE_NAME_KEY);
+            }
             if (storeBanner) {
                 localStorage.setItem('dukan-store-banner', storeBanner);
             } else {
                 localStorage.removeItem('dukan-store-banner');
             }
 
-            // Save supplier details
-            const whatsappDigits = supplierWhatsapp.replace(/[^0-9]/g, '');
+            // Save supplier details (normalized: bare 10-digit gains its 91)
+            const whatsappDigits = supplierWhatsappDigits;
             localStorage.setItem('dukan-supplier-name', supplierName);
             localStorage.setItem('dukan-supplier-whatsapp', whatsappDigits);
             localStorage.setItem('dukan-supplier-whatsapp-display', supplierWhatsapp); // Save display version too
 
-            console.log('Saving store details:', { storeName, category, supplierName, supplierWhatsapp });
+            console.log('Saving store details:', { storeName, category, supplierName, supplierWhatsapp, upiId: trimmedUpiId, upiPayeeName: trimmedUpiPayeeName });
 
             // Persist updated store & supplier details to Supabase cloud profile
             const readJson = (key: string) => {
@@ -91,10 +136,17 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                     category,
                     supplierName,
                     supplierWhatsapp: whatsappDigits,
+                    upiId: trimmedUpiId || undefined,
+                    upiPayeeName: trimmedUpiPayeeName || undefined,
                 },
                 answers: readJson('dukan-store-context'),
                 ownerName: localStorage.getItem('dukan-profile-name') || undefined,
                 preferredLanguage: localStorage.getItem('dukan-language') || 'en',
+                // Explicit (even when '') so cloudSync clears the columns when
+                // the shop removes its UPI ID here, instead of carrying the
+                // device-stored value forward.
+                upiId: trimmedUpiId,
+                upiPayeeName: trimmedUpiPayeeName,
                 timestamp: new Date().toISOString(),
             }, undefined, readJson('dukan-business-intelligence-context'));
 
@@ -116,15 +168,10 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         }
     };
 
-    const handleCopyUrl = () => {
-        navigator.clipboard.writeText("sunil-kirana.dukan.ai");
-        alert("Store URL copied to clipboard!");
-    }
-
     return (
         <div>
             <SettingsSubHeader title={t('manage_store_title')} onBack={onBack} onSave={handleSave} isSaving={isSaving} />
-            <div className="p-4 space-y-6">
+            <div className="p-4 pb-[calc(7rem+var(--kb-height,0px))] space-y-6">
                 <div className="flex flex-col items-center">
                     <button onClick={handleUploadBannerClick} className="relative w-full h-32 bg-[#1A1A1A] rounded-lg flex items-center justify-center overflow-hidden text-neutral-400 hover:bg-[#2D2D2D] transition-colors">
                         {storeBanner && !isProcessingImage && (
@@ -139,7 +186,7 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                         {isProcessingImage && (
                            <div className="w-10 h-10 border-4 border-white border-t-transparent rounded-full animate-spin"></div>
                         )}
-                         <div className="absolute bottom-2 right-2 h-8 w-8 bg-[#E6E6FA] rounded-full flex items-center justify-center text-black pointer-events-none">
+                         <div className="absolute bottom-2 right-2 h-11 w-11 bg-[#E6E6FA] rounded-full flex items-center justify-center text-black pointer-events-none">
                             <span className="material-symbols-outlined text-lg">edit</span>
                         </div>
                     </button>
@@ -175,19 +222,43 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                         </button>
                     </div>
 
+                    {/* No online-store URL field: no real shop domain/slug exists
+                        on the profile to show, so the old hardcoded shop URL
+                        affordance was removed rather than shown for every shop. */}
+
                     <div>
-                        <label className="block text-sm font-medium text-neutral-400 mb-1.5 px-1">{t('label_online_store_url')}</label>
-                        <div className="relative">
-                            <input 
-                                type="text"
-                                value="sunil-kirana.dukan.ai"
-                                readOnly
-                                className="w-full bg-transparent border-b-2 border-neutral-600 text-neutral-300 text-lg py-2 pr-12"
-                            />
-                            <button onClick={handleCopyUrl} className="absolute inset-y-0 right-0 flex items-center justify-center w-12 text-[#E6E6FA]">
-                                <span className="material-symbols-outlined">content_copy</span>
-                            </button>
-                        </div>
+                        <label className="block text-sm font-medium text-neutral-400 mb-1.5 px-1">{t('label_shop_upi_id')}</label>
+                        <input
+                            type="text"
+                            value={upiId}
+                            placeholder={t('placeholder_shop_upi_id_example')}
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
+                            onChange={(e) => { setUpiId(e.target.value); if (upiIdError) setUpiIdError(''); }}
+                            onBlur={() => setUpiId((value) => value.trim())}
+                            className="w-full bg-transparent border-b-2 border-neutral-600 text-white text-lg py-2 focus:outline-none focus:border-[#E6E6FA] placeholder-neutral-400 transition-colors duration-300"
+                        />
+                        {upiIdError ? (
+                            <p role="alert" className="text-xs text-red-400 mt-1.5 px-1">{upiIdError}</p>
+                        ) : (
+                            <p className="text-xs text-neutral-500 mt-1.5 px-1">{t('manage_store_upi_hint')}</p>
+                        )}
+                    </div>
+
+                    <div>
+                        <label className="block text-sm font-medium text-neutral-400 mb-1.5 px-1">{t('label_upi_payee_name')}</label>
+                        <input
+                            type="text"
+                            value={upiPayeeName}
+                            placeholder={t('placeholder_upi_payee_name_example')}
+                            onChange={(e) => { setUpiPayeeName(e.target.value); if (upiPayeeNameError) setUpiPayeeNameError(''); }}
+                            onBlur={() => setUpiPayeeName((value) => value.trim())}
+                            className="w-full bg-transparent border-b-2 border-neutral-600 text-white text-lg py-2 focus:outline-none focus:border-[#E6E6FA] placeholder-neutral-400 transition-colors duration-300"
+                        />
+                        {upiPayeeNameError && (
+                            <p role="alert" className="text-xs text-red-400 mt-1.5 px-1">{upiPayeeNameError}</p>
+                        )}
                     </div>
                 </div>
 
@@ -200,12 +271,17 @@ const ManageStoreScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                         <label className="block text-sm font-medium text-neutral-400 mb-1.5 px-1">{t('label_supplier_whatsapp')}</label>
                         <input 
                             type="tel"
+                            inputMode="tel"
                             value={supplierWhatsapp}
                             placeholder="+91 9876543210"
-                            onChange={(e) => setSupplierWhatsapp(e.target.value)}
+                            onChange={(e) => { setSupplierWhatsapp(e.target.value); if (supplierWhatsappError) setSupplierWhatsappError(''); }}
                             className="w-full bg-transparent border-b-2 border-neutral-600 text-white text-lg py-2 focus:outline-none focus:border-[#E6E6FA] placeholder-neutral-400 transition-colors duration-300"
                         />
-                        <p className="text-xs text-neutral-500 mt-1.5 px-1">{t('manage_store_whatsapp_hint')}</p>
+                        {supplierWhatsappError ? (
+                            <p role="alert" className="text-xs text-red-400 mt-1.5 px-1">{supplierWhatsappError}</p>
+                        ) : (
+                            <p className="text-xs text-neutral-500 mt-1.5 px-1">{t('manage_store_whatsapp_hint')}</p>
+                        )}
                     </div>
                 </div>
             </div>

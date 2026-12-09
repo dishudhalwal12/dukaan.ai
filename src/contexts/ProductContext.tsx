@@ -43,6 +43,10 @@ export const ProductProvider: React.FC<{ children: ReactNode }> = ({ children })
   // the old stream's remaining chunks are ignored instead of being appended to
   // the new (possibly different-language) list.
   const insightsRequestId = useRef(0);
+  // The live generation's abort controller: starting a new generation (or
+  // unmounting) aborts the previous stream at the network layer instead of
+  // merely ignoring its late chunks.
+  const insightsAbortRef = useRef<AbortController | null>(null);
 
   /* ─── [MULTI-BUSINESS] commented for grocery-only build — restore to re-enable ───
   // ─── Neutral fallback for "Other" — mirrors OnboardingFlow's constant ──────
@@ -205,12 +209,16 @@ export const ProductProvider: React.FC<{ children: ReactNode }> = ({ children })
 
   const refreshInsights = useCallback(async () => {
     const requestId = ++insightsRequestId.current;
+    // Abort the previous generation's stream before starting this one.
+    insightsAbortRef.current?.abort();
+    const controller = new AbortController();
+    insightsAbortRef.current = controller;
     setIsLoadingInsights(true);
     setError(null);
     setInsights([]); // Clear previous insights for streaming
 
     try {
-      for await (const insight of generateDynamicInsights(products, language, t)) {
+      for await (const insight of generateDynamicInsights(products, language, t, { signal: controller.signal })) {
         if (requestId !== insightsRequestId.current) return;
         setInsights(prevInsights => [...prevInsights, insight]);
       }
@@ -220,11 +228,22 @@ export const ProductProvider: React.FC<{ children: ReactNode }> = ({ children })
       setError(errorMessage);
       console.error(err);
     } finally {
+      if (insightsAbortRef.current === controller) {
+        insightsAbortRef.current = null;
+      }
       if (requestId === insightsRequestId.current) {
         setIsLoadingInsights(false);
       }
     }
   }, [products, language, t]);
+
+  // Abort any in-flight insights stream on unmount.
+  useEffect(() => {
+    return () => {
+      insightsAbortRef.current?.abort();
+      insightsAbortRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     // Runs when the catalogue has loaded, and again when the language changes:
