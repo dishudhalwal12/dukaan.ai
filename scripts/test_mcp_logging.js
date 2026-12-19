@@ -90,7 +90,7 @@ const serverConfig = {
 const verifier = {
   async verifyAccessToken(token) {
     if (token !== 'good-token') throw new OAuthError('invalid_token', 'bad token');
-    return { token, clientId: 'c', scopes: [], expiresAt: Math.floor(Date.now() / 1000) + 3600, extra: { userId: '11111111-1111-4111-8111-111111111111' } };
+    return { token, clientId: 'c', scopes: ['dukan:read', 'dukan:write'], expiresAt: Math.floor(Date.now() / 1000) + 3600, extra: { userId: '11111111-1111-4111-8111-111111111111' } };
   },
 };
 const shop = {
@@ -123,7 +123,7 @@ const repo = {
 // only channel that survives — the assertion below proves the bag arrives.
 const requestDiagnostics = {};
 const server = createServerFactory(serverConfig, { repo })({
-  authInfo: { token: 't', clientId: 'c', scopes: [], expiresAt: 9e9, extra: { userId: repo.userId, diagnostics: requestDiagnostics } },
+  authInfo: { token: 't', clientId: 'c', scopes: ['dukan:read', 'dukan:write'], expiresAt: 9e9, extra: { userId: repo.userId, diagnostics: requestDiagnostics } },
 });
 const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 const client = new Client({ name: 'log-test', version: '1.0.0' }, { capabilities: {} });

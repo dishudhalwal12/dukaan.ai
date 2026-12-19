@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { ALLOWED_API_ORIGINS } from '../src/services/apiClient.ts';
 
 /**
  * Repository hygiene.
@@ -70,11 +71,17 @@ const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   // deploy cannot depend on a setting nobody can inspect from the repo.
   assert.ok(base, 'vercel.json must pin VITE_API_BASE so the deployed site can reach the API');
   assert.ok(/^https:\/\//.test(base), `VITE_API_BASE must be https, got ${base}`);
+  let parsedOrigin = '';
+  try { parsedOrigin = new URL(base).origin; } catch { parsedOrigin = ''; }
   assert.ok(
-    !/\.vercel\.app/.test(base),
-    'VITE_API_BASE must not point at Vercel itself — that origin serves no API'
+    ALLOWED_API_ORIGINS.includes(parsedOrigin),
+    `VITE_API_BASE (${base}) must be an origin in the compiled ALLOWED_API_ORIGINS allowlist`
   );
-  ok('the deployed frontend is pinned to a real API origin');
+  assert.ok(
+    !/\.ngrok-free\.dev/.test(base),
+    'VITE_API_BASE must not point at a free tunnel host the operator does not own'
+  );
+  ok('the deployed frontend is pinned to an allowlisted API origin (issue #51)');
 }
 
 // ── 5. the deploy cannot destroy live state ──────────────────────────────────

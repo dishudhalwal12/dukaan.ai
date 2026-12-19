@@ -1,8 +1,10 @@
 import type { User, EmailOtpType } from '@supabase/supabase-js';
-import { supabase, isSupabaseConfigured } from '../supabase.ts';
+import { supabase, consentSupabase, isSupabaseConfigured } from '../supabase.ts';
 import { clearFreshSignIn, markFreshSignIn } from '../utils/authOutcome.ts';
 import { CONFIRM_TYPES, parseConfirmationStatus } from '../utils/confirmLink.ts';
 import { shouldAbandonPendingOAuth, shouldIgnoreFocusSession, urlCarriesOAuthCallback } from '../utils/oauthState.ts';
+import { resolveApiUrl, buildAuthHeaders } from './apiClient.ts';
+import { clearAllAppStorage } from '../utils/localStore.ts';
 
 export type { User };
 
@@ -252,23 +254,86 @@ export const signInWithEmail = async (
  * Sign out the currently authenticated user.
  */
 export const signOutUser = async (): Promise<boolean> => {
+  let succeeded = true;
   try {
-    localStorage.removeItem('dukan-auth-user');
-    localStorage.removeItem('dukan-oauth-in-progress');
-
     if (!isSupabaseConfigured()) {
       return true;
     }
 
-    const { error } = await supabase.auth.signOut();
-    if (error) {
-      console.warn('Supabase Auth Error (SignOut):', error.message);
-      return false;
+    const clients = [supabase, consentSupabase];
+    for (const client of clients) {
+      try {
+        const { data } = await client.auth.getSession();
+        const token = data?.session?.access_token;
+        if (!token) continue;
+
+        // Proactively revoke the session token with the bot so cached access is
+        // immediately revoked.
+        try {
+          const base = import.meta.env?.VITE_API_BASE as string | undefined;
+          const revokeUrl = resolveApiUrl(base, '/api/auth/revoke', typeof window !== 'undefined' ? window.location : null);
+          await fetch(revokeUrl, {
+            method: 'POST',
+            headers: buildAuthHeaders(token, {}, revokeUrl, typeof window !== 'undefined' ? window.location : null),
+          }).catch(() => {});
+        } catch {
+          // Network failure must not stop local sign-out.
+        }
+
+        // Tell the authorization server every grant approved by this session
+        // is over. Best effort: a missing OAuth server must not block sign-out.
+        try {
+          const oauth = client.auth?.oauth;
+          if (oauth && typeof oauth.listGrants === 'function') {
+            const grantsResult = await oauth.listGrants();
+            const grants = Array.isArray(grantsResult?.data) ? grantsResult.data : [];
+            for (const grant of grants) {
+              const clientId = grant?.client?.id;
+              if (!clientId) continue;
+              try {
+                await oauth.revokeGrant({ clientId });
+              } catch {
+                // Continue revoking the remaining grants.
+              }
+            }
+          }
+        } catch {
+          // OAuth grant listing is unavailable in some projects; still sign out.
+        }
+      } catch {
+        // One client failing must not leave the other session alive.
+      }
     }
-    return true;
+
+    try {
+      const { error } = await supabase.auth.signOut();
+      if (error) {
+        console.warn('Supabase Auth Error (SignOut):', error.message);
+        succeeded = false;
+      }
+    } catch (error: any) {
+      console.warn('Supabase Auth Exception (SignOut):', error);
+      succeeded = false;
+    }
+
+    try {
+      await consentSupabase.auth.signOut();
+    } catch {
+      // The local consent key is cleared in finally regardless.
+    }
+    return succeeded;
   } catch (error) {
     console.warn('Supabase Auth Exception (SignOut):', error);
     return false;
+  } finally {
+    try {
+      localStorage.removeItem('dukan-auth-user');
+      localStorage.removeItem('dukan-oauth-in-progress');
+      localStorage.removeItem('dukan_oauth_consent_auth_token');
+    } catch {
+      // Storage unavailable.
+    }
+    clearAllAppStorage();
   }
 };
 
@@ -287,14 +352,10 @@ export const getCurrentUser = async (): Promise<User | null> => {
 
 export interface AuthReport {
   /**
-   * Whether this report is proof of who the user is.
+   * Whether this report is confirmed by the auth server.
    *
-   * A `getSession()` answer of "no session" is NOT proof. The shell boots from
-   * the cached identity, and that request can answer long after the page has
-   * painted as signed in — or after a session it has not seen yet was stored by
-   * a token refresh. Treating that answer as a sign-out made the app drop its
-   * cache and hard-reload underneath an order popup. Only a session Supabase
-   * accepted, or an explicit SIGNED_OUT, is proof.
+   * A confirmed session (or confirmed absence of session) is verified by Supabase.
+   * Stale or unverified localStorage entries are purged when confirmed is true and user is null.
    */
   confirmed: boolean;
 }
@@ -308,6 +369,9 @@ export const listenToAuthState = (
 ): (() => void) => {
   try {
     if (!isSupabaseConfigured()) {
+      try {
+        localStorage.removeItem('dukan-auth-user');
+      } catch {}
       callback(null, { confirmed: true });
       return () => {};
     }
@@ -338,10 +402,7 @@ export const listenToAuthState = (
         localStorage.removeItem('dukan-guest-mode');
         localStorage.removeItem('dukan-oauth-in-progress');
       } else if (confirmed) {
-        // Only a confirmed sign-out may erase the cached identity. An
-        // unconfirmed "no session yet" must leave it alone: it is what the
-        // shell reads on the next boot, and wiping it made a signed-in
-        // shopkeeper look like a guest.
+        // A confirmed absence of session or sign-out erases the cached identity.
         localStorage.removeItem('dukan-auth-user');
       }
       // Cleaned on both branches. A refused callback leaves `error=...` in the
@@ -353,17 +414,17 @@ export const listenToAuthState = (
     // 1. Initial session check
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session?.user) {
-        deliver(session.user);
+        deliver(session.user, true);
       } else {
-        // If no active session and not in the middle of OAuth redirect, notify
-        // null — unconfirmed, because this answer only says "not yet here".
+        // When there is no active session and not in the middle of OAuth redirect,
+        // confirm the lack of session so any stale or spoofed entry is removed.
         const isOAuth = window.location.search.includes('code=') || window.location.hash.includes('access_token=');
         if (!isOAuth) {
-          deliver(null, false);
+          deliver(null, true);
         }
       }
     }).catch(() => {
-      deliver(null, false);
+      deliver(null, true);
     });
 
     // 2. Realtime auth state listener
@@ -371,9 +432,9 @@ export const listenToAuthState = (
       console.log('Supabase Auth Event:', event, session?.user?.email);
 
       if (session?.user) {
-        deliver(session.user);
-      } else if (event === 'SIGNED_OUT') {
-        deliver(null);
+        deliver(session.user, true);
+      } else if (event === 'SIGNED_OUT' || !session) {
+        deliver(null, true);
       }
     });
 

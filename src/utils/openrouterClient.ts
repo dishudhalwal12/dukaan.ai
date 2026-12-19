@@ -123,9 +123,10 @@ export async function callOpenRouter(options: GenerateContentOptions): Promise<{
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const response = await fetch(apiUrl(AI_CHAT_ENDPOINT), {
+      const chatUrl = apiUrl(AI_CHAT_ENDPOINT);
+      const response = await fetch(chatUrl, {
         method: 'POST',
-        headers: await authHeaders({ 'Content-Type': 'application/json' }),
+        headers: await authHeaders({ 'Content-Type': 'application/json' }, chatUrl),
         body: JSON.stringify({ messages }),
         signal: controller.signal
       });
@@ -205,9 +206,10 @@ export async function* streamOpenRouter(options: GenerateContentOptions): AsyncG
 
   let streamResponse: Response;
   try {
-    streamResponse = await fetch(apiUrl(AI_CHAT_ENDPOINT), {
+    const streamUrl = apiUrl(AI_CHAT_ENDPOINT);
+    streamResponse = await fetch(streamUrl, {
       method: 'POST',
-      headers: await authHeaders({ 'Content-Type': 'application/json' }),
+      headers: await authHeaders({ 'Content-Type': 'application/json' }, streamUrl),
       body: JSON.stringify({ stream: true, messages }),
       signal: controller.signal
     });

@@ -214,51 +214,139 @@ export function resolveCatalogItem(products, rawName) {
   return { status: 'ok', product: matches[0] };
 }
 
+function normaliseAuth(auth) {
+  if (!auth) return null;
+  if (typeof auth === 'string') return { userId: auth, isOperator: false };
+  if (typeof auth === 'object') {
+    return { userId: auth.userId || null, isOperator: Boolean(auth.isOperator) };
+  }
+  return null;
+}
+
+function canManage(item, auth) {
+  if (!item) return false;
+  const principal = normaliseAuth(auth);
+  if (!principal) return true;
+  if (principal.isOperator) return true;
+  if (!principal.userId) return false;
+  return Boolean(item.userId) && String(item.userId) === String(principal.userId);
+}
+
+function cleanProductUpdates(updates) {
+  if (!updates || typeof updates !== 'object' || Array.isArray(updates)) return null;
+  const has = (field) => Object.prototype.hasOwnProperty.call(updates, field);
+  const clean = {};
+
+  // `id` and `userId` are identity fields, never caller-writable.
+  if (has('name')) {
+    if (typeof updates.name !== 'string') return null;
+    const name = updates.name.trim();
+    if (!name) return null;
+    clean.name = KNOWN_NAME_MAP[name] || name;
+  }
+  if (has('category')) {
+    if (typeof updates.category !== 'string') return null;
+    clean.category = updates.category.trim() || 'General';
+  }
+  if (has('price')) {
+    const price = typeof updates.price === 'number' ? updates.price : Number(String(updates.price ?? '').trim());
+    if (!Number.isFinite(price) || price < 0 || price > 1_000_000) return null;
+    clean.price = price;
+  }
+  if (has('unit')) {
+    if (typeof updates.unit !== 'string') return null;
+    clean.unit = updates.unit.trim() || 'unit';
+  }
+  if (has('inStock')) {
+    const raw = updates.inStock;
+    if (typeof raw === 'boolean') clean.inStock = raw;
+    else if (raw === 1 || raw === '1' || raw === 'true') clean.inStock = true;
+    else if (raw === 0 || raw === '0' || raw === 'false') clean.inStock = false;
+    else return null;
+  }
+  if (has('keywords')) {
+    const raw = updates.keywords;
+    if (Array.isArray(raw)) {
+      if (!raw.every((entry) => typeof entry === 'string')) return null;
+      clean.keywords = raw.map((entry) => entry.trim()).filter(Boolean);
+    } else if (typeof raw === 'string') {
+      clean.keywords = raw.split(',').map((entry) => entry.trim()).filter(Boolean);
+    } else {
+      return null;
+    }
+  }
+  return clean;
+}
+
 export const dukanCatalog = {
-  getAll() {
-    return catalog;
+  getAll(ownerId = null) {
+    if (ownerId == null) return catalog;
+    return catalog.filter((item) => Boolean(item.userId) && String(item.userId) === String(ownerId));
+  },
+
+  getForOwner(userId, { isOperator = false } = {}) {
+    if (isOperator) return catalog;
+    return this.getAll(userId);
   },
 
   getInStock() {
     return catalog.filter(p => p.inStock);
   },
 
-  getById(id) {
-    return catalog.find(p => p.id === id);
+  getById(id, ownerId = null) {
+    if (ownerId == null) return catalog.find(p => p.id === id);
+    return catalog.find(
+      (p) => p.id === id && Boolean(p.userId) && String(p.userId) === String(ownerId)
+    );
   },
 
-  search(query) {
-    return searchInCatalog(catalog, query);
+  search(query, ownerId = null) {
+    return searchInCatalog(this.getAll(ownerId), query);
   },
 
-  addProduct(item) {
+  addProduct(item, ownerId = null) {
     const rawName = String(item.name || '').trim();
     const resolvedName = KNOWN_NAME_MAP[rawName] || rawName;
     const newProduct = {
-      id: 'p' + Date.now(),
+      id: 'p' + Date.now() + Math.random().toString(36).slice(2, 6),
+      userId: ownerId || null,
       name: resolvedName,
       category: item.category || 'General',
       price: Number(item.price) || 0,
       unit: item.unit || 'unit',
       inStock: item.inStock !== false,
-      keywords: getAliasesForName(resolvedName).concat(item.keywords || [])
+      keywords: getAliasesForName(resolvedName).concat(Array.isArray(item.keywords) ? item.keywords : [])
     };
     catalog.push(newProduct);
     saveCatalog();
     return newProduct;
   },
 
-  updateProduct(id, updates) {
-    const index = catalog.findIndex(p => p.id === id);
+  updateProduct(id, updates, auth = null) {
+    const principal = normaliseAuth(auth);
+    const index = catalog.findIndex((p) => {
+      if (p.id !== id) return false;
+      if (!principal || principal.isOperator) return true;
+      return Boolean(p.userId) && String(p.userId) === String(principal.userId);
+    });
     if (index === -1) return null;
-    catalog[index] = { ...catalog[index], ...updates };
+    if (!canManage(catalog[index], auth)) return null;
+    const clean = cleanProductUpdates(updates);
+    if (!clean) return null;
+    catalog[index] = { ...catalog[index], ...clean };
     saveCatalog();
     return catalog[index];
   },
 
-  deleteProduct(id) {
-    const index = catalog.findIndex(p => p.id === id);
+  deleteProduct(id, auth = null) {
+    const principal = normaliseAuth(auth);
+    const index = catalog.findIndex((p) => {
+      if (p.id !== id) return false;
+      if (!principal || principal.isOperator) return true;
+      return Boolean(p.userId) && String(p.userId) === String(principal.userId);
+    });
     if (index === -1) return false;
+    if (!canManage(catalog[index], auth)) return false;
     catalog.splice(index, 1);
     saveCatalog();
     return true;
@@ -273,41 +361,53 @@ export const dukanCatalog = {
     return catalog;
   },
 
-  syncFromStore(products) {
-    if (!Array.isArray(products) || products.length === 0) return catalog;
+  syncFromStore(products, ownerId = null) {
+    if (!Array.isArray(products) || products.length === 0) {
+      return ownerId == null ? catalog : this.getAll(ownerId);
+    }
+    const own = ownerId == null ? null : String(ownerId);
+    const owned = (item) => {
+      if (own == null) return !item.userId;
+      return Boolean(item.userId) && String(item.userId) === own;
+    };
     for (const p of products) {
+      if (!p || typeof p !== 'object') continue;
       let priceNum = 0;
       if (typeof p.price === 'number') {
-        priceNum = p.price;
+        priceNum = Number.isFinite(p.price) && p.price >= 0 ? p.price : 0;
       } else if (typeof p.price === 'string') {
         priceNum = parseFloat(p.price.replace(/[^\d.]/g, '')) || 0;
       }
 
       const rawName = String(p.name || '').trim();
+      if (!rawName) continue;
       const resolvedName = KNOWN_NAME_MAP[rawName] || rawName;
       const aliases = getAliasesForName(resolvedName);
-      if (rawName !== resolvedName) {
-        aliases.push(rawName.toLowerCase());
-      }
+      if (rawName !== resolvedName) aliases.push(rawName.toLowerCase());
 
-      const existingIdx = catalog.findIndex(item => item.id === p.id || item.name.toLowerCase() === resolvedName.toLowerCase());
+      const existingIdx = catalog.findIndex(
+        (item) =>
+          owned(item) &&
+          (item.id === p.id || String(item.name || '').toLowerCase() === resolvedName.toLowerCase())
+      );
       if (existingIdx !== -1) {
         if (priceNum > 0) catalog[existingIdx].price = priceNum;
         if (typeof p.stock === 'number') catalog[existingIdx].inStock = p.stock > 0;
         else if (p.inStock !== undefined) catalog[existingIdx].inStock = Boolean(p.inStock);
       } else {
         catalog.push({
-          id: String(p.id || 'p' + Date.now()),
+          id: String(p.id || 'p' + Date.now() + Math.random().toString(36).slice(2, 6)),
+          userId: ownerId || null,
           name: resolvedName,
           category: p.category || 'General',
           price: priceNum,
           unit: p.stockUnit || p.unit || 'unit',
           inStock: typeof p.stock === 'number' ? p.stock > 0 : (p.inStock !== false),
-          keywords: Array.from(new Set([...aliases, ...(p.keywords || [])]))
+          keywords: Array.from(new Set([...aliases, ...(Array.isArray(p.keywords) ? p.keywords : [])]))
         });
       }
     }
     saveCatalog();
-    return catalog;
+    return ownerId == null ? catalog : this.getAll(ownerId);
   }
 };

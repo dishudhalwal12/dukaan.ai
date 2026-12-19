@@ -163,6 +163,18 @@ export function buildOrderRow(order) {
     customer_name: order?.customerName || 'Customer',
     delivery_address: order?.deliveryAddress || null,
     notes: order?.notes ?? null,
+    updated_by: order?.updatedBy ?? null,
+  };
+}
+
+/** Builds a row for the append-only order_events audit table. */
+export function buildOrderEventRow(event, order = {}) {
+  return {
+    order_id: event?.orderId || order?.id || null,
+    actor_id: event?.actorId || order?.updatedBy || null,
+    previous_status: event?.previousStatus ?? null,
+    new_status: event?.newStatus ?? null,
+    created_at: event?.timestamp || event?.createdAt || new Date().toISOString(),
   };
 }
 
@@ -192,7 +204,7 @@ export async function mirrorOrder(order, { fetchImpl = globalThis.fetch, timeout
       // An older deployed table may carry only the JSONB and the base columns; the
       // optional flat columns then fail the whole upsert. Retry without them so the
       // order is saved rather than dropped.
-      const { customer_phone, customer_name, delivery_address, notes, ...baseRow } = row;
+      const { customer_phone, customer_name, delivery_address, notes, updated_by, ...baseRow } = row;
       try {
         await restRequest('orders?on_conflict=user_id,external_id', {
           method: 'POST',
@@ -206,6 +218,28 @@ export async function mirrorOrder(order, { fetchImpl = globalThis.fetch, timeout
         return { ok: false, error: inner.message };
       }
     }
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+/**
+ * Appends a status-change audit row. Never throws; a mirror failure must not
+ * undo a status change the shopkeeper already made.
+ */
+export async function mirrorOrderEvent(event, order = {}, { fetchImpl = globalThis.fetch, timeoutMs = REST_TIMEOUT_MS } = {}) {
+  try {
+    const { configured } = cloudConfig();
+    if (!configured) return { ok: false, skipped: true, error: 'Supabase is not configured' };
+    if (!event?.orderId || !event?.newStatus) return { ok: false, error: 'event is incomplete' };
+    await restRequest('order_events', {
+      method: 'POST',
+      body: buildOrderEventRow(event, order),
+      prefer: 'return=minimal',
+      fetchImpl,
+      timeoutMs,
+    });
+    return { ok: true };
   } catch (e) {
     return { ok: false, error: e.message };
   }

@@ -42,7 +42,14 @@
  */
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
-import { callerKey, isLikelyEmail, normalizeEmail, parseConfirmedFlag } from './logic.ts';
+import {
+  callerKey,
+  createWindowLimiter,
+  extractBearerToken,
+  isLikelyEmail,
+  normalizeEmail,
+  parseConfirmedFlag,
+} from './logic.ts';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -57,20 +64,9 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
-// Best-effort throttle, keyed on the hop the platform appended (see callerKey).
-// One instance's memory, reset by a cold start: it bounds a burst, it does not
-// prevent enumeration.
-const WINDOW_MS = 60_000;
-const MAX_PER_WINDOW = 30;
-const hits = new Map<string, number[]>();
-
-function rateLimited(key: string): boolean {
-  const now = Date.now();
-  const recent = (hits.get(key) ?? []).filter((at) => now - at < WINDOW_MS);
-  recent.push(now);
-  hits.set(key, recent);
-  return recent.length > MAX_PER_WINDOW;
-}
+// Best-effort burst throttle, keyed on the hop the platform appended (see
+// callerKey). The map is capped so distinct IPs cannot grow it without bound.
+const rateLimited = createWindowLimiter({ maxPerWindow: 30, windowMs: 60_000, maxKeys: 5000 });
 
 Deno.serve(async (request: Request): Promise<Response> => {
   if (request.method === 'OPTIONS') {
@@ -81,7 +77,7 @@ Deno.serve(async (request: Request): Promise<Response> => {
   }
 
   const caller = callerKey(request.headers.get('x-forwarded-for'));
-  if (rateLimited(caller)) {
+  if (rateLimited(`ip:${caller}`)) {
     return json({ error: 'too many requests' }, 429);
   }
 
@@ -92,12 +88,20 @@ Deno.serve(async (request: Request): Promise<Response> => {
     return json({ error: 'invalid json body' }, 400);
   }
 
-  const email = (payload as { email?: unknown })?.email;
-  if (!isLikelyEmail(email)) {
-    // Not a lookup failure, and not the caller's business to distinguish: an
-    // address that cannot exist is simply not a confirmed account.
+  // The answer is derived from the caller's own verified token, never from an
+  // arbitrary address in the body: a caller can only ask about their own
+  // account, and an unauthenticated probe gets the same generic answer for
+  // every address (no enumeration oracle).
+  const token = extractBearerToken(request.headers.get('authorization'));
+  if (!token) {
     return json({ confirmed: false });
   }
+
+  const email = (payload as { email?: unknown })?.email;
+  if (!isLikelyEmail(email)) {
+    return json({ confirmed: false });
+  }
+  const normalized = normalizeEmail(email);
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL');
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
@@ -109,8 +113,18 @@ Deno.serve(async (request: Request): Promise<Response> => {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
+  const { data: userData, error: userError } = await admin.auth.getUser(token);
+  const callerUser = userData?.user;
+  if (userError || !callerUser?.email) {
+    return json({ confirmed: false });
+  }
+  if (normalizeEmail(callerUser.email) !== normalized) {
+    // Another address is never answered, even by a signed-in caller.
+    return json({ confirmed: false });
+  }
+
   const { data, error } = await admin.rpc('is_email_confirmed', {
-    p_email: normalizeEmail(email),
+    p_email: normalized,
   });
 
   if (error) {

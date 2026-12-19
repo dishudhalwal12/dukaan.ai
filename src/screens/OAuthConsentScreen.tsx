@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { createIsolatedSupabaseClient, isSupabaseConfigured } from '../supabase.ts';
+import { consentSupabase, isSupabaseConfigured } from '../supabase.ts';
 import { GoogleIcon } from '../components/Icons.tsx';
 import LocationModal from '../components/LocationModal.tsx';
 import type { StoreLocation } from '../utils/location.ts';
@@ -11,11 +11,17 @@ import {
   saveCapturedCustomerLocation,
   type SavedCustomerLocation,
 } from '../services/customerLocation.ts';
+import {
+  clearStoredConsentRequest,
+  readConsentParams,
+  readStoredConsentRequest,
+  scopesFromDetails,
+  storeConsentRequest,
+  verifyConsentRequest,
+} from '../utils/oauthConsentGuard.ts';
 
-// The consent page is a customer surface. Keep its session out of the
-// merchant app's auth key so approving an AI client cannot sign the shopkeeper
-// out of their own dashboard.
-const consentSupabase = createIsolatedSupabaseClient('dukan_oauth_consent_auth_token');
+// The consent page is a customer surface. It uses the consent-scoped client
+// exported by supabase.ts so sign-out can clear and revoke every session.
 
 /**
  * A redirect that never came back (the Google window was closed) leaves the
@@ -27,12 +33,16 @@ const CONSENT_OAUTH_KEY = 'dukan-oauth-consent-in-progress';
 const LOCATION_ASKED_KEY = 'dukan-consent-location-asked';
 const GOOGLE_STUCK_MS = 15_000;
 
-const PERMISSIONS: { icon: string; text: string }[] = [
-  { icon: 'storefront', text: 'Find nearby shops and read their public prices' },
-  { icon: 'location_on', text: 'Use the delivery addresses you saved' },
-  { icon: 'receipt_long', text: 'Place orders that you confirm, and show their status' },
-  { icon: 'do_not_disturb_on', text: 'Cancel your own order before the shop accepts it' },
-];
+const SCOPE_DETAILS: Record<string, { icon: string; text: string }> = {
+  openid: { icon: 'badge', text: 'Confirm your identity' },
+  email: { icon: 'mail', text: 'Read your account email address' },
+  profile: { icon: 'person', text: 'Read your basic account profile' },
+  'dukan:read': { icon: 'storefront', text: 'Find nearby shops and read their public prices' },
+  'dukan:write': { icon: 'receipt_long', text: 'Use saved addresses and place or cancel orders you confirm' },
+};
+
+const describeScope = (scope: string): { icon: string; text: string } =>
+  SCOPE_DETAILS[scope] || { icon: 'settings', text: `Use the requested permission: ${scope}` };
 
 type Busy = null | 'signin' | 'signup' | 'google' | 'approve' | 'deny' | 'switch';
 
@@ -204,13 +214,22 @@ const LocationRow: React.FC<{
  * charcoal surfaces.
  */
 const OAuthConsentScreen: React.FC = () => {
-  const authorizationId = useMemo(() => new URLSearchParams(window.location.search).get('authorization_id') || '', []);
+  const consentRequest = useMemo(() => readConsentParams(window.location.search), []);
+  const authorizationId = consentRequest.authorizationId;
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [checking, setChecking] = useState(true);
   const [signedInEmail, setSignedInEmail] = useState<string | null>(null);
   const [signedInUserId, setSignedInUserId] = useState<string>('');
   const [details, setDetails] = useState<any>(null);
+  const requestedScopes = useMemo(() => {
+    // The list shown comes from the authorization server's request, never a
+    // hardcoded constant. Support both `details.scopes` and `details.scope`.
+    const fromDetails = Array.isArray(details?.scopes)
+      ? details.scopes
+      : details?.scope;
+    return scopesFromDetails({ scopes: fromDetails });
+  }, [details]);
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -243,6 +262,23 @@ const OAuthConsentScreen: React.FC = () => {
 
 
     try {
+      // Remember the request this browser opened. If a state parameter is
+      // present, the signed-in browser must still hold the same value.
+      if (!readStoredConsentRequest()) {
+        storeConsentRequest(consentRequest);
+      }
+      const storedRequest = readStoredConsentRequest();
+      const preCheck = verifyConsentRequest({
+        request: consentRequest,
+        stored: storedRequest,
+      });
+      if (!preCheck.ok) {
+        setDetails(null);
+        setError(preCheck.error);
+        setChecking(false);
+        return;
+      }
+
       const { data: sessionData, error: sessionError } = await consentSupabase.auth.getSession();
 
       if (sessionError) {
@@ -284,9 +320,25 @@ const OAuthConsentScreen: React.FC = () => {
 
       // Already approved or denied earlier: the server hands back where to go.
       if (data && 'redirect_url' in data && data.redirect_url) {
+        clearStoredConsentRequest();
         window.location.assign(data.redirect_url);
         return;
       }
+
+      // The consent link must belong to the signed-in account and to the
+      // request this browser stored; never approve a stranger's authorization.
+      const guard = verifyConsentRequest({
+        request: consentRequest,
+        stored: readStoredConsentRequest(),
+        detailsUserId: data?.user?.id || null,
+        sessionUserId: user.id || null,
+      });
+      if (!guard.ok) {
+        setDetails(null);
+        setError(guard.error);
+        return;
+      }
+      storeConsentRequest(consentRequest);
 
       setDetails(data);
       setNotice(null);
@@ -298,7 +350,7 @@ const OAuthConsentScreen: React.FC = () => {
     } finally {
       setChecking(false);
     }
-  }, [authorizationId]);
+  }, [authorizationId, consentRequest]);
 
   useEffect(() => {
     void load();
@@ -448,6 +500,16 @@ const OAuthConsentScreen: React.FC = () => {
 
   const decide = async (approve: boolean) => {
     if (busy) return;
+    const guard = verifyConsentRequest({
+      request: consentRequest,
+      stored: readStoredConsentRequest(),
+      detailsUserId: details?.user?.id || null,
+      sessionUserId: signedInUserId || null,
+    });
+    if (!guard.ok) {
+      setError(guard.error);
+      return;
+    }
     setError(null);
     setBusy(approve ? 'approve' : 'deny');
     try {
@@ -460,6 +522,7 @@ const OAuthConsentScreen: React.FC = () => {
         return;
       }
       if (data?.redirect_url) {
+        clearStoredConsentRequest();
         window.location.assign(data.redirect_url);
         return;
       }
@@ -494,6 +557,7 @@ const OAuthConsentScreen: React.FC = () => {
     } catch {
       // Ignore.
     }
+    clearStoredConsentRequest();
     setBusy(null);
     // The auth client fires SIGNED_OUT as well; the extra key makes the reset
     // reliable even when no session was stored.
@@ -748,14 +812,17 @@ const OAuthConsentScreen: React.FC = () => {
                   <div>
                     <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-neutral-500">This will let it</p>
                     <ul className="mt-2 space-y-2.5">
-                      {PERMISSIONS.map((permission) => (
-                        <li key={permission.icon} className="flex items-start gap-3">
-                          <span className="material-symbols-outlined mt-px text-lg leading-none text-[#E6E6FA]">
-                            {permission.icon}
-                          </span>
-                          <span className="text-sm leading-snug text-neutral-300">{permission.text}</span>
-                        </li>
-                      ))}
+                      {(requestedScopes.length > 0 ? requestedScopes : ['openid', 'email', 'profile']).map((scope) => {
+                        const permission = describeScope(scope);
+                        return (
+                          <li key={scope} className="flex items-start gap-3">
+                            <span className="material-symbols-outlined mt-px text-lg leading-none text-[#E6E6FA]">
+                              {permission.icon}
+                            </span>
+                            <span className="text-sm leading-snug text-neutral-300">{permission.text}</span>
+                          </li>
+                        );
+                      })}
                     </ul>
                   </div>
 

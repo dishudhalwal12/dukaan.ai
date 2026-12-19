@@ -15,6 +15,32 @@
 export const normalizeEmail = (value: unknown): string =>
   typeof value === 'string' ? value.trim().toLowerCase() : '';
 
+/** Extracts a bearer token from an Authorization header, or ''. */
+export const extractBearerToken = (headerValue: unknown): string => {
+  if (typeof headerValue !== 'string') return '';
+  const match = /^Bearer\s+(.+)$/i.exec(headerValue.trim());
+  return match ? match[1].trim() : '';
+};
+
+/**
+ * Whether an authenticated user's identity matches the requested address.
+ * The endpoint only ever answers about the caller's own address.
+ */
+export const doesAuthenticatedUserMatchEmail = (
+  user: { email?: unknown; email_confirmed_at?: unknown; confirmed_at?: unknown } | null | undefined,
+  requestedEmail: unknown
+): { authorized: boolean; confirmed: boolean } => {
+  const authedEmail = normalizeEmail(user?.email);
+  const targetEmail = normalizeEmail(requestedEmail);
+  if (!authedEmail || !targetEmail || authedEmail !== targetEmail) {
+    return { authorized: false, confirmed: false };
+  }
+  return {
+    authorized: true,
+    confirmed: Boolean(user?.email_confirmed_at || user?.confirmed_at),
+  };
+};
+
 /**
  * A shape check, not a deliverability check. Its job is to keep junk out of the
  * database call, so it stays deliberately loose about the local part and firm
@@ -52,3 +78,22 @@ export const callerKey = (forwardedFor: unknown): string => {
   const hops = forwardedFor.split(',').map((hop) => hop.trim()).filter(Boolean);
   return hops.length > 0 ? hops[hops.length - 1]! : 'unknown';
 };
+
+/**
+ * Capped sliding-window limiter used by the endpoint. The map is bounded so a
+ * caller spraying distinct addresses cannot grow a warm instance's memory.
+ */
+export function createWindowLimiter(
+  { maxPerWindow = 30, windowMs = 60_000, maxKeys = 5000 }: { maxPerWindow?: number; windowMs?: number; maxKeys?: number } = {},
+  nowFn: () => number = () => Date.now(),
+): (key: string) => boolean {
+  const hits = new Map<string, number[]>();
+  return (key: string): boolean => {
+    const now = nowFn();
+    const recent = (hits.get(key) ?? []).filter((at) => now - at < windowMs);
+    recent.push(now);
+    hits.set(key, recent);
+    while (hits.size > maxKeys) hits.delete(hits.keys().next().value!);
+    return recent.length > maxPerWindow;
+  };
+}

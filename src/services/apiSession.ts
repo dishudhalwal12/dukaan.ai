@@ -30,5 +30,13 @@ export const getAuthToken = async (): Promise<string | null> => {
   }
 };
 
-export const authHeaders = async (extra: Record<string, string> = {}): Promise<Record<string, string>> =>
-  buildAuthHeaders(await getAuthToken(), extra);
+export const authHeaders = async (
+  extra: Record<string, string> = {},
+  targetUrl?: string | null,
+): Promise<Record<string, string>> =>
+  buildAuthHeaders(
+    await getAuthToken(),
+    extra,
+    targetUrl,
+    typeof window !== 'undefined' ? window.location : null,
+  );

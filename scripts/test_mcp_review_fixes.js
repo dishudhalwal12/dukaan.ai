@@ -126,7 +126,7 @@ function makeRepo({ address = verifiedAddress } = {}) {
 
 async function connect(repo) {
   const server = createServerFactory(config, { repo, now: () => now })({
-    authInfo: { token: 't', clientId: 'test', scopes: [], expiresAt: 9e9, extra: { userId } },
+    authInfo: { token: 't', clientId: 'test', scopes: ['dukan:read', 'dukan:write'], expiresAt: 9e9, extra: { userId } },
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'review-fix-test', version: '1.0.0' }, { capabilities: {} });

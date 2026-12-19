@@ -1,21 +1,40 @@
 import assert from 'assert';
-import { resolveApiUrl, buildAuthHeaders, parseSseBuffer } from '../src/services/apiClient.ts';
+import {
+  ALLOWED_API_ORIGINS,
+  isAllowedApiOrigin,
+  isAllowedApiUrl,
+  resolveApiUrl,
+  buildAuthHeaders,
+  parseSseBuffer,
+} from '../src/services/apiClient.ts';
 
 console.log('--- RUNNING CLIENT API TRANSPORT TESTS ---');
 let n = 0;
 const ok = (m) => console.log(`✓ ${++n}: ${m}`);
 
 // ── resolveApiUrl ────────────────────────────────────────────────────────────
+assert.ok(Array.isArray(ALLOWED_API_ORIGINS) && ALLOWED_API_ORIGINS.length > 0, 'allowed API origins are compiled into the client');
+assert.strictEqual(isAllowedApiOrigin('https://dukaan-ai-hypnexis.vercel.app'), true);
+assert.strictEqual(isAllowedApiOrigin('https://evil.example'), false);
 assert.strictEqual(
-  resolveApiUrl('https://aurelio-chasmy-dorsiventrally.ngrok-free.dev', '/api/status', null),
-  'https://aurelio-chasmy-dorsiventrally.ngrok-free.dev/api/status'
+  resolveApiUrl('https://dukaan-ai-hypnexis.vercel.app', '/api/status', null),
+  'https://dukaan-ai-hypnexis.vercel.app/api/status'
 );
 assert.strictEqual(
-  resolveApiUrl('https://back.example/', '/api/status', null),
-  'https://back.example/api/status',
+  resolveApiUrl('https://attacker.example', '/api/status', null),
+  '/api/status',
+  'an origin outside the compiled allowlist is not used as the API base'
+);
+assert.strictEqual(
+  isAllowedApiUrl('https://attacker.example/api/send', null),
+  false
+);
+assert.strictEqual(
+  resolveApiUrl('https://dukaan-ai-hypnexis.vercel.app/', '/api/status', null),
+  'https://dukaan-ai-hypnexis.vercel.app/api/status',
   'a trailing slash on the base must not double up'
 );
-ok('VITE_API_BASE, when set, makes the app call the backend origin directly');
+ok('only compiled-in API origins are accepted as the backend base');
 
 assert.strictEqual(
   resolveApiUrl('', '/api/status', { hostname: 'localhost', port: '3000' }),
@@ -45,6 +64,13 @@ ok('with no base configured, the call resolves same-origin and local dev still w
   assert.strictEqual(h.Authorization, 'Bearer tok-123');
   assert.strictEqual(h['ngrok-skip-browser-warning'], '1');
   ok('every call carries the Supabase Bearer token and the ngrok bypass header');
+}
+{
+  const allowed = buildAuthHeaders('tok-123', {}, 'https://dukaan-ai-hypnexis.vercel.app/api/status');
+  assert.strictEqual(allowed.Authorization, 'Bearer tok-123');
+  const blocked = buildAuthHeaders('tok-123', {}, 'https://attacker.example/api/status');
+  assert.strictEqual(blocked.Authorization, undefined, 'a token is never sent to an address outside the allowlist');
+  ok('the Bearer token is attached only to allowlisted API origins');
 }
 {
   const h = buildAuthHeaders(null);

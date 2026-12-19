@@ -1,8 +1,33 @@
 /** Uniform tool results: a readable text line plus structured data for hosts. */
 
+/**
+ * Escape untrusted values before they are pasted into the markdown/HTML text
+ * channel. Names, addresses and notes come from shops or customers, so a value
+ * such as `<img src=x onerror=alert(1)>` must render as text, not markup.
+ */
+export function escapeToolText(value) {
+  return String(value ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/`/g, '\\`')
+    .replace(/\*/g, '\\*')
+    .replace(/_/g, '\\_')
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]')
+    .replace(/\(/g, '\\(')
+    .replace(/\)/g, '\\)')
+    .replace(/#/g, '\\#')
+    .replace(/\|/g, '\\|')
+    .replace(/~/g, '\\~');
+}
+
 export function ok(text, structured = {}) {
   return {
-    content: [{ type: 'text', text }],
+    content: [{ type: 'text', text: escapeToolText(text) }],
     structuredContent: { ok: true, ...structured },
   };
 }

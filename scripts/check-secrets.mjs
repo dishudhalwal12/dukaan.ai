@@ -158,6 +158,41 @@ if (!existsSync(envFile)) {
   }
 }
 
+
+// ── 3b: the frontend build may only point at an allowlisted API origin ───────
+{
+  let allowedOrigins = new Set();
+  try {
+    const clientSource = readText(join(root, 'src/services/apiClient.ts'));
+    const block = clientSource.match(/ALLOWED_API_ORIGINS[^=]*=\s*Object\.freeze\(\[([\s\S]*?)\]\)/);
+    if (block) {
+      for (const m of block[1].matchAll(/['"](https?:\/\/[^'"]+)['"]/g)) {
+        try { allowedOrigins.add(new URL(m[1]).origin); } catch {}
+      }
+    }
+  } catch {}
+
+  let vercelBase = '';
+  try {
+    const vercel = JSON.parse(readText(join(root, 'vercel.json')));
+    vercelBase = String(vercel?.build?.env?.VITE_API_BASE || '');
+  } catch {}
+  const envBase = String(process.env.VITE_API_BASE || '').trim();
+  const candidates = [
+    ['vercel.json build.env.VITE_API_BASE', vercelBase],
+    ['process.env.VITE_API_BASE', envBase],
+  ].filter(([, value]) => value);
+  if (allowedOrigins.size === 0) {
+    add('API origin allowlist', 'src/services/apiClient.ts does not declare ALLOWED_API_ORIGINS');
+  }
+  for (const [label, value] of candidates) {
+    let origin = '';
+    try { origin = new URL(value).origin; } catch { origin = ''; }
+    if (!origin || !allowedOrigins.has(origin)) {
+      add('API base outside allowlist', `${label}=${value} is not an origin the client is compiled to trust`);
+    }
+  }
+}
 // ── verdict ──────────────────────────────────────────────────────────────────
 if (findings.length === 0) {
   if (!quiet) {

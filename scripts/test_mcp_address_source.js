@@ -82,7 +82,7 @@ async function connect(repo, { fetchImpl } = {}) {
     fetchImpl: fetchImpl || (async () => {
       throw new Error('the geocoder must not be called on the happy path');
     }),
-  })({ authInfo: { token: 't', clientId: 'test', scopes: [], expiresAt: 9e9, extra: { userId } } });
+  })({ authInfo: { token: 't', clientId: 'test', scopes: ['dukan:read', 'dukan:write'], expiresAt: 9e9, extra: { userId } } });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'address-source-test', version: '1.0.0' }, { capabilities: {} });
   await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);

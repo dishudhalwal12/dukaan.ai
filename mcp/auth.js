@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { OAuthError } from '@modelcontextprotocol/server';
 import { parseJwtPayload } from './authConfig.js';
+import { sharedRevocationStore } from './tokenRevocation.js';
 
 /**
  * Verifies Supabase-issued OAuth access tokens for the MCP server.
@@ -24,21 +25,50 @@ function hash(token) {
  * @param {Function} [options.fetchImpl]
  * @param {number} [options.ttlMs]
  * @param {Function} [options.now]
+ * @param {object} [options.revocationStore]
  */
-export function createVerifier(config, { fetchImpl = globalThis.fetch, ttlMs = DEFAULT_TTL_MS, now = () => Date.now() } = {}) {
+export function createVerifier(
+  config,
+  {
+    fetchImpl = globalThis.fetch,
+    ttlMs = DEFAULT_TTL_MS,
+    now = () => Date.now(),
+    revocationStore = sharedRevocationStore,
+  } = {}
+) {
   const base = String(config.supabaseUrl || '').replace(/\/+$/, '');
   const apiKey = String(config.serviceKey || config.anonKey || '');
   if (!base || !apiKey) throw new Error('Supabase URL and key are required to verify MCP tokens');
 
   const cache = new Map();
   const issuer = String(config.issuer || '').replace(/\/+$/, '');
-  const expectedResource = String(config.expectedResource || '').replace(/\/+$/, '');
+  const expectedResource = String(
+    config.expectedResource || (!config.allowInsecure ? config.publicUrl || '' : '')
+  ).replace(/\/+$/, '');
+
+  function revoke(token) {
+    const raw = String(token || '').trim();
+    if (!raw) return;
+    const key = hash(raw);
+    cache.delete(key);
+    const payload = parseJwtPayload(raw);
+    const tokenExpMs = Number.isFinite(payload?.exp) ? payload.exp * 1000 : null;
+    if (revocationStore) {
+      revocationStore.revoke(raw, tokenExpMs);
+    }
+  }
 
   async function verifyAccessToken(token) {
     const raw = String(token || '').trim();
     if (!raw) throw new OAuthError('invalid_token', 'A bearer token is required.');
 
     const key = hash(raw);
+
+    if (revocationStore && revocationStore.isRevoked(raw)) {
+      cache.delete(key);
+      throw new OAuthError('invalid_token', 'The token has been revoked.');
+    }
+
     const hit = cache.get(key);
     if (hit && hit.expiresAt > now()) return hit.info;
     if (hit) cache.delete(key);
@@ -77,14 +107,23 @@ export function createVerifier(config, { fetchImpl = globalThis.fetch, ttlMs = D
     if (!userId) throw new OAuthError('invalid_token', 'The token has no user.');
 
     const audience = Array.isArray(payload?.aud) ? payload.aud.map(String) : payload?.aud ? [String(payload.aud)] : [];
-    const resource = expectedResource && audience.some((value) => value.replace(/\/+$/, '') === expectedResource)
-      ? new URL(expectedResource)
-      : undefined;
+    const normalizedAud = audience.map((value) => value.replace(/\/+$/, ''));
+    if (expectedResource && !normalizedAud.includes(expectedResource)) {
+      throw new OAuthError('invalid_token', 'The token was issued for a different resource.');
+    }
+    const resource = expectedResource ? new URL(expectedResource) : undefined;
+
+    const rawScopes = Array.isArray(payload?.scopes)
+      ? payload.scopes
+      : Array.isArray(payload?.scp)
+        ? payload.scp
+        : String(payload?.scope || payload?.scp || '').split(/\s+/);
+    const scopes = rawScopes.map((scope) => String(scope || '').trim()).filter(Boolean);
 
     const info = {
       token: raw,
       clientId: String(payload?.client_id || 'supabase-oauth'),
-      scopes: String(payload?.scope || '').split(/\s+/).filter(Boolean),
+      scopes,
       expiresAt,
       ...(resource ? { resource } : {}),
       extra: { userId, email: user.email || null },
@@ -94,7 +133,7 @@ export function createVerifier(config, { fetchImpl = globalThis.fetch, ttlMs = D
     return info;
   }
 
-  return { verifyAccessToken };
+  return { verifyAccessToken, revoke };
 }
 
 /** The authenticated user id carried by a verified AuthInfo. */

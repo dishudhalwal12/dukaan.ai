@@ -6,6 +6,43 @@
  * it never issues tokens.
  */
 
+export const DEFAULT_MCP_SCOPES = ['dukan:read', 'dukan:write'];
+export const READ_MCP_SCOPES = new Set(['dukan:read', 'dukan:write']);
+export const WRITE_MCP_SCOPES = new Set(['dukan:write']);
+export const MUTATING_MCP_TOOLS = new Set([
+  'remember_location',
+  'save_customer_profile',
+  'save_address',
+  'delete_address',
+  'quote_order',
+  'place_order',
+  'cancel_order',
+]);
+
+/** True when an MCP JSON-RPC payload calls a state-changing tool. */
+export function requiresWriteScope(rpcPayload) {
+  const entries = Array.isArray(rpcPayload) ? rpcPayload : rpcPayload ? [rpcPayload] : [];
+  for (const item of entries) {
+    if (item?.method === 'tools/call') {
+      const toolName = String(item?.params?.name || '');
+      if (MUTATING_MCP_TOOLS.has(toolName)) return true;
+    }
+  }
+  return false;
+}
+
+/** Whether the granted scopes satisfy a read or write tool call. */
+export function hasRequiredScopes(grantedScopes, writeRequired = false) {
+  const list = Array.isArray(grantedScopes) ? grantedScopes : [];
+  const allowed = writeRequired ? WRITE_MCP_SCOPES : READ_MCP_SCOPES;
+  return list.some((scope) => allowed.has(String(scope || '').trim()));
+}
+
+/** The scope a tool needs: writes require dukan:write, everything else read. */
+export function requiredScopeForTool(toolName) {
+  return MUTATING_MCP_TOOLS.has(String(toolName || '')) ? 'dukan:write' : 'dukan:read';
+}
+
 /** Strips one trailing slash; keeps the issuer path intact. */
 export function normaliseIssuer(issuer) {
   return String(issuer || '').trim().replace(/\/+$/, '');
@@ -24,7 +61,7 @@ export function normaliseIssuer(issuer) {
 export function protectedResourceMetadata({
   resourceUrl,
   issuer,
-  scopes = ['openid', 'email', 'profile'],
+  scopes = DEFAULT_MCP_SCOPES,
   documentationUrl,
   allowInsecure = false,
 }) {
