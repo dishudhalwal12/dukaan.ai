@@ -208,7 +208,7 @@ INSIGHT RULES:
       const isNetworkOffline = /failed to fetch|networkerror|load failed|aborted|offline|err_ngrok|404|502|503/i.test(detail);
       let title = translate('insights_error_title');
       let description = isNetworkOffline
-        ? 'Store server is offline right now. Reconnect your bot tunnel and tap Retry.'
+        ? 'AI service is unreachable right now. Tap Retry in a moment.'
         : `${translate('insights_error_description')} (${detail})`;
 
       if (errorString.includes('429') || errorString.includes('RESOURCE_EXHAUSTED')) {

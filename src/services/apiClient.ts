@@ -31,6 +31,26 @@ export function resolveApiUrl(
   return endpoint;
 }
 
+/**
+ * URL for a model call. Unlike the bot routes, the AI proxy also exists as a
+ * same-origin Vercel serverless function (`api/ai/chat/completions.js`), so
+ * the web build calls it relatively and needs neither the tunnel nor the
+ * always-on bot: on Vercel the relative path hits the function, behind the
+ * Vite dev server it is proxied to the local bot, and when the bot serves
+ * dist/ itself it answers on its own origin — three hosts, one path.
+ * Native (Tauri) builds have no same-origin server at all, so they keep the
+ * `VITE_API_BASE` bot origin like every other /api call.
+ */
+export function resolveAiUrl(
+  base: string | null | undefined,
+  endpoint: string,
+  location: { hostname?: string; port?: string } | null,
+  isNativeApp = false,
+): string {
+  if (isNativeApp) return resolveApiUrl(base, endpoint, location);
+  return endpoint;
+}
+
 /** SSE reconnect bounds: 3 s base, doubling, capped at 30 s, plus jitter. */
 export const SSE_RECONNECT_BASE_MS = 3000;
 export const SSE_RECONNECT_MAX_MS = 30000;

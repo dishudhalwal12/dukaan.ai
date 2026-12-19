@@ -1,5 +1,5 @@
 import { supabase, isSupabaseConfigured } from '../supabase.ts';
-import { resolveApiUrl, buildAuthHeaders } from './apiClient.ts';
+import { resolveApiUrl, resolveAiUrl, buildAuthHeaders } from './apiClient.ts';
 
 /**
  * Authenticated access to the bot's API.
@@ -12,6 +12,17 @@ import { resolveApiUrl, buildAuthHeaders } from './apiClient.ts';
 export const apiUrl = (endpoint: string): string => {
   const base = import.meta.env?.VITE_API_BASE as string | undefined;
   return resolveApiUrl(base, endpoint, typeof window !== 'undefined' ? window.location : null);
+};
+
+/**
+ * URL for `/api/ai/*`: same-origin on the web (Vercel function, Vite dev
+ * proxy, or the bot serving dist/ itself), the bot origin only in the
+ * native app, which has no origin of its own to serve it from.
+ */
+export const aiUrl = (endpoint: string): string => {
+  const base = import.meta.env?.VITE_API_BASE as string | undefined;
+  const isNativeApp = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  return resolveAiUrl(base, endpoint, typeof window !== 'undefined' ? window.location : null, isNativeApp);
 };
 
 /**

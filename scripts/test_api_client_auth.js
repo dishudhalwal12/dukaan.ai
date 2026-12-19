@@ -1,5 +1,5 @@
 import assert from 'assert';
-import { resolveApiUrl, buildAuthHeaders, parseSseBuffer } from '../src/services/apiClient.ts';
+import { resolveApiUrl, resolveAiUrl, buildAuthHeaders, parseSseBuffer } from '../src/services/apiClient.ts';
 
 console.log('--- RUNNING CLIENT API TRANSPORT TESTS ---');
 let n = 0;
@@ -38,6 +38,24 @@ assert.strictEqual(
   'no window (a non-browser runtime) still yields a usable path'
 );
 ok('with no base configured, the call resolves same-origin and local dev still works');
+
+// ── resolveAiUrl: web AI is same-origin (Vercel function), native keeps bot ───
+assert.strictEqual(
+  resolveAiUrl('https://aurelio-chasmy-dorsiventrally.ngrok-free.dev', '/api/ai/chat/completions', { hostname: 'dukaan-ai-hypnexis.vercel.app', port: '' }),
+  '/api/ai/chat/completions',
+  'on the web the AI proxy is same-origin even when VITE_API_BASE points at the bot tunnel'
+);
+assert.strictEqual(
+  resolveAiUrl('https://aurelio-chasmy-dorsiventrally.ngrok-free.dev', '/api/ai/chat/completions', { hostname: 'localhost', port: '3000' }),
+  '/api/ai/chat/completions',
+  'in Vite dev the relative path is proxied to the local bot'
+);
+assert.strictEqual(
+  resolveAiUrl('https://aurelio-chasmy-dorsiventrally.ngrok-free.dev', '/api/ai/chat/completions', null, true),
+  'https://aurelio-chasmy-dorsiventrally.ngrok-free.dev/api/ai/chat/completions',
+  'the native app has no same-origin server, so it keeps the bot origin'
+);
+ok('web model calls ignore the tunnel base; native model calls still use it');
 
 // ── buildAuthHeaders ─────────────────────────────────────────────────────────
 {

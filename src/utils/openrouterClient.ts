@@ -1,7 +1,7 @@
 // OpenRouter / OpenCode Go Client for Dukaan.AI
 
 import { parseSseBuffer } from '../services/apiClient.ts';
-import { apiUrl, authHeaders } from '../services/apiSession.ts';
+import { aiUrl, authHeaders } from '../services/apiSession.ts';
 
 export interface OpenRouterMessage {
   role: 'system' | 'user' | 'assistant';
@@ -31,9 +31,11 @@ export interface StreamChunk {
 }
 
 /**
- * Every model call goes through the bot, which holds the provider key. The key
- * is deliberately NOT shipped to the browser: all the client holds is the
- * shopkeeper's Supabase token.
+ * Every model call goes through the AI proxy, which holds the provider key.
+ * The key is deliberately NOT shipped to the browser: all the client holds is
+ * the shopkeeper's Supabase token. On the web the proxy is same-origin (the
+ * Vercel serverless function, or the bot when it serves the page / Vite
+ * proxies to it); only the native app reaches it via the bot tunnel.
  */
 export const AI_CHAT_ENDPOINT = '/api/ai/chat/completions';
 
@@ -130,7 +132,7 @@ export async function callOpenRouter(options: GenerateContentOptions): Promise<{
     // The timer stays armed until the JSON body below has been consumed:
     // startTimedFetch's cleanup runs in the finally, after response.json().
     const started = await startTimedFetch(
-      apiUrl(AI_CHAT_ENDPOINT),
+      aiUrl(AI_CHAT_ENDPOINT),
       {
         method: 'POST',
         headers: await authHeaders({ 'Content-Type': 'application/json' }),
@@ -217,7 +219,7 @@ export async function* streamOpenRouter(options: GenerateContentOptions): AsyncG
   // Cleanup runs when this generator completes, errors, or is returned
   // early by its consumer.
   const started = await startTimedFetch(
-    apiUrl(AI_CHAT_ENDPOINT),
+    aiUrl(AI_CHAT_ENDPOINT),
     {
       method: 'POST',
       headers: await authHeaders({ 'Content-Type': 'application/json' }),
