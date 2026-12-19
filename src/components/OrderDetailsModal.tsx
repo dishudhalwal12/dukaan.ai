@@ -4,6 +4,7 @@ import { Order, OrderStatus } from '../types.ts';
 import { XIcon, WhatsAppIcon } from './Icons.tsx';
 import { useLanguage } from '../contexts/LanguageContext.tsx';
 import UpiQrCodeModal from './UpiQrCodeModal.tsx';
+import { whatsappService } from '../services/whatsappService.ts';
 
 interface OrderDetailsModalProps {
   isOpen: boolean;
@@ -15,6 +16,7 @@ interface OrderDetailsModalProps {
 const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, order, onUpdateStatus }) => {
   const [timeLeft, setTimeLeft] = useState(600); 
   const [showQrModal, setShowQrModal] = useState(false);
+  const [statusEvents, setStatusEvents] = useState<Array<Record<string, any>>>([]);
   const timerIntervalRef = useRef<number | null>(null);
   const { t } = useLanguage();
 
@@ -28,6 +30,17 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
   useEffect(() => {
     onUpdateStatusRef.current = onUpdateStatus;
   }, [onUpdateStatus]);
+
+  useEffect(() => {
+    if (!isOpen || !order?.id) return;
+    let cancelled = false;
+    whatsappService.fetchOrderEvents(String(order.id)).then((result) => {
+      if (!cancelled) setStatusEvents(result.events);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, order?.id, order?.status]);
 
   useEffect(() => {
     const mainElement = document.querySelector('main');
@@ -326,6 +339,26 @@ const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ isOpen, onClose, 
                             ))}
                         </div>
                     </div>
+
+                    {/* Status history: who changed this order and when */}
+                    {statusEvents.length > 0 && (
+                        <div className="bg-[#2D2D2D] p-3 rounded-lg">
+                            <p className="text-sm font-medium text-neutral-400 mb-2">Status history</p>
+                            <ul className="space-y-1.5">
+                                {statusEvents.map((event) => (
+                                    <li key={event.id || `${event.timestamp}-${event.newStatus}`} className="flex items-start justify-between gap-2 text-xs">
+                                        <span className="text-neutral-300">
+                                            {event.previousStatus ? `${event.previousStatus} → ` : ''}{event.newStatus}
+                                        </span>
+                                        <span className="text-neutral-500 text-right">
+                                            {event.actorId ? String(event.actorId).slice(0, 8) : 'system'}
+                                            {event.timestamp ? ` · ${new Date(event.timestamp).toLocaleString()}` : ''}
+                                        </span>
+                                    </li>
+                                ))}
+                            </ul>
+                        </div>
+                    )}
 
                     {/* Order Total */}
                     <div className="flex justify-between items-center bg-[#2D2D2D] p-3 rounded-lg">

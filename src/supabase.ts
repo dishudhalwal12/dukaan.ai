@@ -29,17 +29,36 @@ export const isSupabaseConfigured = (): boolean => {
  * shopkeeper's session under the same localStorage key, which logged the
  * dashboard out of its own shop and hid that shop's MCP orders.
  */
+const authStorage = (): Storage | undefined => {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) return window.sessionStorage;
+  } catch {
+    // Storage can be disabled (private mode / sandboxed iframe).
+  }
+  try {
+    if (typeof globalThis !== 'undefined' && (globalThis as any).sessionStorage) {
+      return (globalThis as any).sessionStorage as Storage;
+    }
+  } catch {
+    // Ignore.
+  }
+  return undefined;
+};
+
 export const createIsolatedSupabaseClient = (storageKey: string): SupabaseClient =>
   createClient(supabaseUrl, supabaseAnonKey, {
     auth: {
       persistSession: true,
+      // A refresh token is never persisted in localStorage: storage is
+      // tab-scoped sessionStorage, and the CSP only allows same-origin scripts.
       autoRefreshToken: true,
       detectSessionInUrl: true,
-      storage: typeof window !== 'undefined' ? window.localStorage : undefined,
+      storage: authStorage(),
       storageKey,
       flowType: 'pkce',
     },
   });
 
-// Initialize Supabase Client with persistent local storage and PKCE flow for reliable OAuth token retention
+// Initialize Supabase Client with tab-scoped storage and PKCE flow.
 export const supabase: SupabaseClient = createIsolatedSupabaseClient('dukan_supabase_auth_token');
+export const consentSupabase: SupabaseClient = createIsolatedSupabaseClient('dukan_oauth_consent_auth_token');

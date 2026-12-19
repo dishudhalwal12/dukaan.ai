@@ -14,6 +14,7 @@ const addressSource = readFileSync(resolve(root, 'supabase/migrations/2026-10-29
 const orderCustomerMapsUrl = readFileSync(resolve(root, 'supabase/migrations/2026-10-31_order_customer_mapsurl.sql'), 'utf8');
 const quoteRequestHash = readFileSync(resolve(root, 'supabase/migrations/2026-10-30_quote_request_hash.sql'), 'utf8');
 const nearbySearch = readFileSync(resolve(root, 'supabase/migrations/2026-11-01_mcp_nearby_search.sql'), 'utf8');
+const securityHardening = readFileSync(resolve(root, 'supabase/migrations/2026-11-02_security_hardening.sql'), 'utf8');
 
 console.log('--- RUNNING MCP SCHEMA / RPC TESTS (PGlite) ---');
 let n = 0;
@@ -40,7 +41,8 @@ await db.exec(addressSource);
 await db.exec(orderCustomerMapsUrl);
 await db.exec(quoteRequestHash);
 await db.exec(nearbySearch);
-ok('all seven migrations apply to a Supabase-shaped Postgres database');
+await db.exec(securityHardening);
+ok('all eight migrations apply to a Supabase-shaped Postgres database');
 await db.query(
   "INSERT INTO public.business_profiles (user_id, store_name, store_lat, store_lng, mcp_enabled) VALUES ($1, 'Shop One', 26.9124, 75.7873, true), ($2, 'Shop Two', 26.92, 75.79, true)",
   [s1, s2]
@@ -123,17 +125,65 @@ try {
 assert.match(foreignCode, /quote_not_owned/);
 ok('one customer cannot place another customer\'s quote');
 
-// Customer read policy: only the order they placed is visible.
-await db.exec('GRANT SELECT ON public.orders TO authenticated; GRANT USAGE ON SCHEMA public TO authenticated;');
+// Customer read policy #64: customers read their own orders through the
+// explicit-column customer_orders view, never the raw orders table columns.
+await db.exec('GRANT SELECT ON public.orders TO authenticated; GRANT SELECT ON public.customer_orders TO authenticated; GRANT USAGE ON SCHEMA public TO authenticated;');
 await db.exec(`SET ROLE authenticated; SET request.jwt.claim.sub = '${u1}';`);
-const own = await db.query('SELECT external_id FROM public.orders');
+const own = await db.query('SELECT * FROM public.customer_orders');
 assert.strictEqual(own.rows.length, 1);
-assert.strictEqual(own.rows[0].external_id, 'MCP-20261026-abc123');
+assert.strictEqual(own.rows[0].id, order.id);
+const viewColumns = Object.keys(own.rows[0]);
+for (const forbidden of ['user_id', 'quote_id', 'channel', 'external_id']) {
+  assert.ok(!viewColumns.includes(forbidden), `customer_orders view must not expose ${forbidden}`);
+}
+const directTable = await db.query('SELECT * FROM public.orders');
+assert.strictEqual(directTable.rows.length, 0, 'the direct customer table read is closed');
 await db.exec(`SET request.jwt.claim.sub = '${u2}';`);
-const other = await db.query('SELECT external_id FROM public.orders');
+const other = await db.query('SELECT * FROM public.customer_orders');
 assert.strictEqual(other.rows.length, 0);
 await db.exec('RESET ROLE; RESET request.jwt.claim.sub;');
-ok('RLS shows an order only to the customer who placed it');
+ok('customers read only their own orders through the safe explicit-column view (issue #64)');
+
+// #52: a merchant cannot forge customer_user_id / quote_id / channel.
+await db.exec(`
+  GRANT INSERT, UPDATE ON public.orders TO authenticated;
+  SET ROLE authenticated;
+  SET request.jwt.claim.sub = '${s1}';
+`);
+let forgedInsert = '';
+try {
+  await db.query(
+    "INSERT INTO public.orders (user_id, external_id, customer, items, total, payment_method, status, customer_user_id, channel) VALUES ($1, 'FORGED-1', '{}'::jsonb, '[]'::jsonb, 10, 'COD', 'NEW', $2, 'whatsapp')",
+    [s1, u1]
+  );
+} catch (e) { forgedInsert = String(e.message || e); }
+assert.match(forgedInsert, /orders_provenance_readonly/, 'authenticated insert cannot set customer_user_id');
+let forgedUpdate = '';
+try {
+  await db.query(
+    'UPDATE public.orders SET customer_user_id = $1 WHERE id = $2',
+    [u2, order.id]
+  );
+} catch (e) { forgedUpdate = String(e.message || e); }
+assert.ok(forgedUpdate === '' || /orders_provenance_readonly/.test(forgedUpdate));
+await db.exec('RESET ROLE; RESET request.jwt.claim.sub;');
+const stillOwned = await db.query('SELECT customer_user_id FROM public.orders WHERE id = $1', [order.id]);
+assert.strictEqual(stillOwned.rows[0].customer_user_id, u1, 'provenance stays fixed after insert');
+ok('order provenance columns are server-only (issue #52)');
+
+// #65: order_events captures actor/old/new/timestamp and updated_by exists.
+const eventCols = await db.query(
+  "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='order_events'"
+);
+const eventColumnNames = eventCols.rows.map((r) => r.column_name);
+for (const required of ['order_id', 'actor_id', 'previous_status', 'new_status', 'created_at']) {
+  assert.ok(eventColumnNames.includes(required), `order_events.${required} exists`);
+}
+const updatedByCol = await db.query(
+  "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='orders' AND column_name='updated_by'"
+);
+assert.strictEqual(updatedByCol.rows.length, 1, 'orders.updated_by exists');
+ok('status audit table and orders.updated_by exist (issue #65)');
 
 // ── the position captured during MCP sign-in ────────────────────────────────
 const locationColumns = await db.query(

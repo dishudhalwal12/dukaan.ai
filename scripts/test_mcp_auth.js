@@ -72,8 +72,14 @@ const wrongAudience = createVerifier(
   { fetchImpl: async () => new Response(JSON.stringify({ id: 'user-3' }), { status: 200 }) }
 );
 const wrongToken = `h.${Buffer.from(JSON.stringify({ exp, iss: 'https://project.supabase.co/auth/v1', aud: 'https://other.example/mcp' })).toString('base64url')}.s`;
-assert.strictEqual((await wrongAudience.verifyAccessToken(wrongToken)).resource, undefined);
-ok('a token for another resource has no matching audience');
+let wrongAudError = '';
+try {
+  await wrongAudience.verifyAccessToken(wrongToken);
+} catch (error) {
+  wrongAudError = String(error.message || error);
+}
+assert.match(wrongAudError, /different resource/i, 'a token whose aud does not name this resource is refused');
+ok('a token for another resource is refused (issue #53)');
 
 const wrongIssuer = createVerifier(
   {

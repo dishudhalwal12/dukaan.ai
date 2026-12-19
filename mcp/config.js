@@ -124,6 +124,7 @@ export function requireConfig(config) {
   if (!config.anonKey) missing.push('SUPABASE_ANON_KEY');
   if (!config.issuer) missing.push('MCP_AUTH_ISSUER');
   if (!config.publicUrl) missing.push('MCP_PUBLIC_URL');
+  if (!config.expectedResource && !config.allowInsecure) missing.push('MCP_EXPECTED_RESOURCE');
   if (missing.length > 0) {
     throw new Error(`MCP server is not configured. Missing: ${missing.join(', ')}`);
   }

@@ -1,9 +1,10 @@
 import type { User, EmailOtpType } from '@supabase/supabase-js';
-import { supabase, isSupabaseConfigured } from '../supabase.ts';
+import { supabase, consentSupabase, isSupabaseConfigured } from '../supabase.ts';
 import { clearFreshSignIn, markFreshSignIn } from '../utils/authOutcome.ts';
 import { CONFIRM_TYPES, parseConfirmationStatus } from '../utils/confirmLink.ts';
 import { shouldAbandonPendingOAuth, shouldIgnoreFocusSession, urlCarriesOAuthCallback } from '../utils/oauthState.ts';
 import { resolveApiUrl, buildAuthHeaders } from './apiClient.ts';
+import { clearAllAppStorage } from '../utils/localStore.ts';
 
 export type { User };
 
@@ -253,39 +254,86 @@ export const signInWithEmail = async (
  * Sign out the currently authenticated user.
  */
 export const signOutUser = async (): Promise<boolean> => {
+  let succeeded = true;
   try {
-    localStorage.removeItem('dukan-auth-user');
-    localStorage.removeItem('dukan-oauth-in-progress');
-
     if (!isSupabaseConfigured()) {
       return true;
     }
 
-    // Proactively revoke the session token with the bot so cached access is immediately revoked
-    try {
-      const { data } = await supabase.auth.getSession();
-      const token = data?.session?.access_token;
-      if (token) {
-        const base = import.meta.env?.VITE_API_BASE as string | undefined;
-        const revokeUrl = resolveApiUrl(base, '/api/auth/revoke', typeof window !== 'undefined' ? window.location : null);
-        await fetch(revokeUrl, {
-          method: 'POST',
-          headers: buildAuthHeaders(token),
-        }).catch(() => {});
+    const clients = [supabase, consentSupabase];
+    for (const client of clients) {
+      try {
+        const { data } = await client.auth.getSession();
+        const token = data?.session?.access_token;
+        if (!token) continue;
+
+        // Proactively revoke the session token with the bot so cached access is
+        // immediately revoked.
+        try {
+          const base = import.meta.env?.VITE_API_BASE as string | undefined;
+          const revokeUrl = resolveApiUrl(base, '/api/auth/revoke', typeof window !== 'undefined' ? window.location : null);
+          await fetch(revokeUrl, {
+            method: 'POST',
+            headers: buildAuthHeaders(token, {}, revokeUrl, typeof window !== 'undefined' ? window.location : null),
+          }).catch(() => {});
+        } catch {
+          // Network failure must not stop local sign-out.
+        }
+
+        // Tell the authorization server every grant approved by this session
+        // is over. Best effort: a missing OAuth server must not block sign-out.
+        try {
+          const oauth = client.auth?.oauth;
+          if (oauth && typeof oauth.listGrants === 'function') {
+            const grantsResult = await oauth.listGrants();
+            const grants = Array.isArray(grantsResult?.data) ? grantsResult.data : [];
+            for (const grant of grants) {
+              const clientId = grant?.client?.id;
+              if (!clientId) continue;
+              try {
+                await oauth.revokeGrant({ clientId });
+              } catch {
+                // Continue revoking the remaining grants.
+              }
+            }
+          }
+        } catch {
+          // OAuth grant listing is unavailable in some projects; still sign out.
+        }
+      } catch {
+        // One client failing must not leave the other session alive.
       }
-    } catch {
-      // Fire-and-forget notification; signout must complete regardless of network state
     }
 
-    const { error } = await supabase.auth.signOut();
-    if (error) {
-      console.warn('Supabase Auth Error (SignOut):', error.message);
-      return false;
+    try {
+      const { error } = await supabase.auth.signOut();
+      if (error) {
+        console.warn('Supabase Auth Error (SignOut):', error.message);
+        succeeded = false;
+      }
+    } catch (error: any) {
+      console.warn('Supabase Auth Exception (SignOut):', error);
+      succeeded = false;
     }
-    return true;
+
+    try {
+      await consentSupabase.auth.signOut();
+    } catch {
+      // The local consent key is cleared in finally regardless.
+    }
+    return succeeded;
   } catch (error) {
     console.warn('Supabase Auth Exception (SignOut):', error);
     return false;
+  } finally {
+    try {
+      localStorage.removeItem('dukan-auth-user');
+      localStorage.removeItem('dukan-oauth-in-progress');
+      localStorage.removeItem('dukan_oauth_consent_auth_token');
+    } catch {
+      // Storage unavailable.
+    }
+    clearAllAppStorage();
   }
 };
 

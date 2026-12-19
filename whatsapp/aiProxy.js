@@ -49,6 +49,16 @@ export function resolveFallbackModels(raw) {
     .slice(0, MAX_FALLBACK_MODELS);
 }
 
+/** Default output ceiling injected by the server when the caller omits one. */
+export const DEFAULT_MAX_TOKENS = 1024;
+export const MAX_OUTPUT_TOKENS_CEILING = 8192;
+
+function resolveMaxTokens(raw) {
+  const parsed = Number.parseInt(String(raw ?? '').trim(), 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_MAX_TOKENS;
+  return Math.min(MAX_OUTPUT_TOKENS_CEILING, parsed);
+}
+
 /** The model set a shop actually runs, from .env alone. */
 export function resolveModelConfig(env = {}) {
   const model = String(env.OPENROUTER_MODEL || '').trim() || DEFAULT_UPSTREAM_MODEL;
@@ -56,8 +66,29 @@ export function resolveModelConfig(env = {}) {
     model,
     models: resolveFallbackModels(env.AI_MODEL_FALLBACKS),
     dataCollection: resolveDataCollection(env.AI_DATA_COLLECTION),
+    maxTokens: resolveMaxTokens(env.AI_MAX_TOKENS ?? env.AI_MAX_OUTPUT_TOKENS),
   };
 }
+
+// Only these request fields are forwarded upstream. `max_tokens`, `plugins`,
+// `api_key`, `model`, `models` and anything else the caller invents are dropped.
+const ALLOWED_REQUEST_FIELDS = [
+  'messages',
+  'temperature',
+  'top_p',
+  'stream',
+  'stream_options',
+  'stop',
+  'tools',
+  'tool_choice',
+  'response_format',
+  'frequency_penalty',
+  'presence_penalty',
+  'seed',
+  'n',
+  'user',
+  'parallel_tool_calls',
+];
 
 export function buildUpstreamRequest({
   body = {},
@@ -67,16 +98,23 @@ export function buildUpstreamRequest({
   model = DEFAULT_UPSTREAM_MODEL,
   models = [],
   dataCollection = 'deny',
+  maxTokens = DEFAULT_MAX_TOKENS,
 } = {}) {
-  // Never forward a caller-supplied key or model: the first would spend another
-  // account's quota, the second could pick a model the shop cannot afford.
-  const { api_key: _dropApiKey, model: _dropModel, models: _dropModels, ...safe } = body || {};
+  const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const safe = {};
+  for (const field of ALLOWED_REQUEST_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(source, field)) safe[field] = source[field];
+  }
 
   const payload = {
     ...safe,
     model,
+    // The output ceiling is always the server's, never the caller's.
+    max_tokens: resolveMaxTokens(maxTokens),
     provider: {
-      ...(safe.provider && typeof safe.provider === 'object' ? safe.provider : {}),
+      ...(source.provider && typeof source.provider === 'object' && !Array.isArray(source.provider)
+        ? source.provider
+        : {}),
       data_collection: resolveDataCollection(dataCollection),
     },
   };
@@ -96,6 +134,34 @@ export function buildUpstreamRequest({
         'X-Title': title,
       },
       body: JSON.stringify(payload),
+    },
+  };
+}
+
+/** Per-account hourly call budget for the paid AI proxy route. */
+export function createAiQuota({
+  maxCalls = Number.parseInt(String(process.env.AI_MAX_CALLS_PER_HOUR || ''), 10) || 30,
+  windowMs = 60 * 60 * 1000,
+  now = () => Date.now(),
+  maxKeys = 5000,
+} = {}) {
+  const hits = new Map();
+  return {
+    check(userId) {
+      const key = String(userId || '');
+      if (!key) return { ok: false, retryAfterSec: 60 };
+      const current = now();
+      const cutoff = current - windowMs;
+      const recent = (hits.get(key) || []).filter((timestamp) => timestamp > cutoff);
+      if (recent.length >= maxCalls) {
+        hits.set(key, recent);
+        const retryAfterSec = Math.max(1, Math.ceil((recent[0] + windowMs - current) / 1000));
+        return { ok: false, retryAfterSec };
+      }
+      recent.push(current);
+      hits.set(key, recent);
+      while (hits.size > maxKeys) hits.delete(hits.keys().next().value);
+      return { ok: true };
     },
   };
 }

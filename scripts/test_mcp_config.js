@@ -7,12 +7,17 @@ const base = {
   SUPABASE_SERVICE_KEY: 'service',
   SUPABASE_ANON_KEY: 'anon',
   MCP_AUTH_ISSUER: 'https://project.supabase.co/auth/v1',
+  MCP_EXPECTED_RESOURCE: 'https://mcp.dukaan.ai/mcp',
 };
 
 const missing = readConfig(base);
 assert.strictEqual(missing.publicUrl, '', 'MCP_PUBLIC_URL has no production default');
 assert.throws(() => requireConfig(missing), /MCP_PUBLIC_URL/, 'a missing public URL fails fast');
 console.log('✓ 1: a missing MCP_PUBLIC_URL is not silently replaced with localhost');
+
+const missingExpected = readConfig({ ...base, MCP_EXPECTED_RESOURCE: '', MCP_PUBLIC_URL: 'https://mcp.dukaan.ai/mcp' });
+assert.throws(() => requireConfig(missingExpected), /MCP_EXPECTED_RESOURCE/, 'unset expected resource stops the server (issue #53)');
+console.log('✓ 1b: a missing MCP_EXPECTED_RESOURCE fails closed');
 
 const configured = readConfig({ ...base, MCP_PUBLIC_URL: 'https://mcp.dukaan.ai/mcp' });
 assert.strictEqual(configured.publicUrl, 'https://mcp.dukaan.ai/mcp');

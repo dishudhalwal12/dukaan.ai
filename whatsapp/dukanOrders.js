@@ -9,12 +9,14 @@ const DATA_DIR = path.resolve(__dirname, 'store');
 const ORDERS_FILE = process.env.DUKAN_ORDERS_FILE
   ? path.resolve(process.env.DUKAN_ORDERS_FILE)
   : path.join(DATA_DIR, 'orders.json');
+const EVENTS_FILE = `${ORDERS_FILE}.events.json`;
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
 let orders = [];
+let orderEvents = [];
 
 const FINAL_STATUSES = ['DELIVERED', 'REJECTED', 'CANCELLED'];
 
@@ -30,12 +32,46 @@ try {
   orders = [];
 }
 
+try {
+  if (fs.existsSync(EVENTS_FILE)) {
+    const parsed = JSON.parse(fs.readFileSync(EVENTS_FILE, 'utf8'));
+    if (Array.isArray(parsed)) orderEvents = parsed;
+  }
+} catch (e) {
+  orderEvents = [];
+}
+
 function saveOrders() {
   try {
     fs.writeFileSync(ORDERS_FILE, JSON.stringify(orders, null, 2));
   } catch (err) {
     console.error('Failed to save orders:', err.message);
   }
+}
+
+function saveOrderEvents() {
+  try {
+    fs.writeFileSync(EVENTS_FILE, JSON.stringify(orderEvents, null, 2));
+  } catch (err) {
+    console.error('Failed to save order events:', err.message);
+  }
+}
+
+function appendOrderEvent(orderId, actorId, previousStatus, newStatus) {
+  const event = {
+    id: `evt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    orderId,
+    actorId: actorId || null,
+    previousStatus: previousStatus || null,
+    newStatus,
+    timestamp: new Date().toISOString(),
+    createdAt: new Date().toISOString(),
+  };
+  orderEvents.push(event);
+  // Keep the history bounded in memory/disk while retaining a long audit tail.
+  if (orderEvents.length > 5000) orderEvents = orderEvents.slice(-5000);
+  saveOrderEvents();
+  return event;
 }
 
 function getNextOrderId() {
@@ -97,6 +133,7 @@ export const dukanOrders = {
       status: 'PENDING', // PENDING | ACCEPTED | PREPARING | OUT_FOR_DELIVERY | DELIVERED | REJECTED
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
+      updatedBy: null,
       notes: notes || '',
     };
 
@@ -113,20 +150,35 @@ export const dukanOrders = {
     return isFinalStatus(status);
   },
 
-  updateStatus(id, newStatus, extra = {}) {
+  updateStatus(id, newStatus, extra = {}, actorId = null) {
     const order = orders.find(o => o.id === id);
     if (!order) return null;
     // A terminal order is immutable. Without this, a stale browser tab could
     // reject an order the shopkeeper already delivered.
     if (isFinalStatus(order.status)) return null;
 
+    const previousStatus = order.status;
+    const actor = actorId || extra.actorId || extra.actorUserId || null;
     order.status = newStatus;
     order.updatedAt = new Date().toISOString();
+    order.updatedBy = actor || null;
     if (extra.notes) order.notes = extra.notes;
     if (extra.rejectReason) order.rejectReason = extra.rejectReason;
 
+    const event = appendOrderEvent(id, actor, previousStatus, newStatus);
+    order.lastStatusEvent = event;
     saveOrders();
     return order;
+  },
+
+  getEvents(orderId) {
+    return orderEvents
+      .filter((event) => event.orderId === orderId)
+      .map((event) => ({ ...event }));
+  },
+
+  getAllEvents() {
+    return orderEvents.map((event) => ({ ...event }));
   },
 
   getLatestByCustomer(customerPhoneOrJid) {
@@ -137,7 +189,7 @@ export const dukanOrders = {
     );
   },
 
-  cancelOrderByCustomer(customerPhoneOrJid) {
+  cancelOrderByCustomer(customerPhoneOrJid, actorId = null) {
     const clean = (customerPhoneOrJid || '').replace(/@.*$/, '').replace(/:\d+/, '');
     const active = orders.find(o => 
       ((o.customerJid && o.customerJid.includes(clean)) ||
@@ -145,16 +197,21 @@ export const dukanOrders = {
       !['CANCELLED', 'DELIVERED', 'REJECTED'].includes(o.status)
     );
     if (!active) return null;
+    const previousStatus = active.status;
     active.status = 'CANCELLED';
     active.updatedAt = new Date().toISOString();
+    active.updatedBy = actorId || null;
     active.rejectReason = 'Cancelled by customer';
+    active.lastStatusEvent = appendOrderEvent(active.id, actorId, previousStatus, 'CANCELLED');
     saveOrders();
     return active;
   },
 
   clear() {
     orders = [];
+    orderEvents = [];
     saveOrders();
+    saveOrderEvents();
   }
 };
 

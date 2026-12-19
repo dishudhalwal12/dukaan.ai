@@ -42,7 +42,9 @@ export function createVerifier(
 
   const cache = new Map();
   const issuer = String(config.issuer || '').replace(/\/+$/, '');
-  const expectedResource = String(config.expectedResource || '').replace(/\/+$/, '');
+  const expectedResource = String(
+    config.expectedResource || (!config.allowInsecure ? config.publicUrl || '' : '')
+  ).replace(/\/+$/, '');
 
   function revoke(token) {
     const raw = String(token || '').trim();
@@ -105,14 +107,23 @@ export function createVerifier(
     if (!userId) throw new OAuthError('invalid_token', 'The token has no user.');
 
     const audience = Array.isArray(payload?.aud) ? payload.aud.map(String) : payload?.aud ? [String(payload.aud)] : [];
-    const resource = expectedResource && audience.some((value) => value.replace(/\/+$/, '') === expectedResource)
-      ? new URL(expectedResource)
-      : undefined;
+    const normalizedAud = audience.map((value) => value.replace(/\/+$/, ''));
+    if (expectedResource && !normalizedAud.includes(expectedResource)) {
+      throw new OAuthError('invalid_token', 'The token was issued for a different resource.');
+    }
+    const resource = expectedResource ? new URL(expectedResource) : undefined;
+
+    const rawScopes = Array.isArray(payload?.scopes)
+      ? payload.scopes
+      : Array.isArray(payload?.scp)
+        ? payload.scp
+        : String(payload?.scope || payload?.scp || '').split(/\s+/);
+    const scopes = rawScopes.map((scope) => String(scope || '').trim()).filter(Boolean);
 
     const info = {
       token: raw,
       clientId: String(payload?.client_id || 'supabase-oauth'),
-      scopes: String(payload?.scope || '').split(/\s+/).filter(Boolean),
+      scopes,
       expiresAt,
       ...(resource ? { resource } : {}),
       extra: { userId, email: user.email || null },

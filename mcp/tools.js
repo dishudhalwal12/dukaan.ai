@@ -12,6 +12,7 @@ import { mcpOrderId } from './ids.js';
 import { normalisePhone, normalisePincode, normaliseName } from './validation.js';
 import { publicOrder, addressSnapshot } from './data.js';
 import { ok, fail, fromError } from './result.js';
+import { hasRequiredScopes, requiredScopeForTool } from './authConfig.js';
 
 const shopPublic = (shop, km, itemCount = shop.catalogItemCount) => ({
   shop_id: shop.shopId,
@@ -244,6 +245,10 @@ export function registerTools(server, { repo, config, deps }) {
   const originalRegisterTool = server.registerTool.bind(server);
   server.registerTool = (name, toolConfig, callback) =>
     originalRegisterTool(name, toolConfig, async (...args) => {
+      const requiredScope = requiredScopeForTool(name);
+      if (!hasRequiredScopes(deps.scopes, requiredScope === 'dukan:write')) {
+        return fail('insufficient_scope', `This tool requires the ${requiredScope} scope.`);
+      }
       if (!config.enabled && !ALLOWED_WHEN_PAUSED.has(name)) {
         return fail('service_paused', 'AI ordering is paused right now. Existing orders can still be read or cancelled.');
       }

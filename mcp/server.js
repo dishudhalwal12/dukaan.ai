@@ -4,7 +4,7 @@ import { authUserId, createVerifier } from './auth.js';
 import { createAnonKeyResolver } from './keys.js';
 import { takeRetryCount } from './net.js';
 import { toolLogLine } from './logging.js';
-import { protectedResourceMetadata } from './authConfig.js';
+import { protectedResourceMetadata, requiresWriteScope, hasRequiredScopes } from './authConfig.js';
 import { serviceClient, userClient } from './supabase.js';
 import { createRepo } from './repo.js';
 import { registerTools } from './tools.js';
@@ -67,6 +67,7 @@ export function createServerFactory(config, overrides = {}) {
         randomBytes: overrides.randomBytes || ((size) => crypto.randomBytes(size)),
         config,
         diagnostics,
+        scopes: Array.isArray(authInfo?.scopes) ? authInfo.scopes : [],
       },
     });
     return server;
@@ -118,10 +119,15 @@ export function createFetchHandler(config, overrides = {}) {
   const mcp = createMcpHandler(createServerFactory(config, overrides));
   const verifier = overrides.verifier || createVerifier(config);
   const metadataUrl = getOAuthProtectedResourceMetadataUrl(new URL(config.publicUrl));
+  const effectiveExpectedResource =
+    config.expectedResource || (!config.allowInsecure ? config.publicUrl : '');
+  if (!config.allowInsecure && !effectiveExpectedResource) {
+    throw new Error('MCP_EXPECTED_RESOURCE is required in production');
+  }
   const gate = requireBearerAuth({
     verifier,
     resourceMetadataUrl: metadataUrl,
-    ...(config.expectedResource ? { expectedResource: new URL(config.expectedResource) } : {}),
+    ...(effectiveExpectedResource ? { expectedResource: new URL(effectiveExpectedResource) } : {}),
   });
 
   // Only verify the anon key when this handler will really build Supabase
@@ -188,6 +194,16 @@ export function createFetchHandler(config, overrides = {}) {
     if (auth instanceof Response) {
       console.log(toolLogLine({ tool: request.headers.get('mcp-method') || 'auth', userId: null, durationMs: Date.now() - started, ok: false, status: auth.status }));
       return withCors(auth, request, config);
+    }
+
+    const rpcPayload = request.method === 'POST' ? await request.clone().json().catch(() => null) : null;
+    const writeRequired = requiresWriteScope(rpcPayload);
+    if (!hasRequiredScopes(auth.scopes, writeRequired)) {
+      const neededScope = writeRequired ? 'dukan:write' : 'dukan:read';
+      console.log(toolLogLine({ tool: request.headers.get('mcp-method') || 'mcp', userId: authUserId(auth), durationMs: Date.now() - started, ok: false, code: 'insufficient_scope', status: 403 }));
+      return json({ error: 'insufficient_scope', required_scope: neededScope }, 403, request, config, {
+        'WWW-Authenticate': `Bearer error="insufficient_scope", scope="${neededScope}"`,
+      });
     }
 
     // Before any tool runs, make sure the per-request user client will be built

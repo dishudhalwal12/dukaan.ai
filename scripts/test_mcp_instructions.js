@@ -76,7 +76,7 @@ const server = createServerFactory(config, {
     cancelOrder: async () => ({}),
     findRecentQuote: async () => null,
   },
-})({ authInfo: { token: 't', clientId: 'test', scopes: [], expiresAt: 9e9, extra: { userId } } });
+})({ authInfo: { token: 't', clientId: 'test', scopes: ['dukan:read', 'dukan:write'], expiresAt: 9e9, extra: { userId } } });
 const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 const client = new Client({ name: 'instructions-test', version: '1.0.0' }, { capabilities: {} });
 await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);

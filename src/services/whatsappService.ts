@@ -34,7 +34,7 @@ export const whatsappService = {
    */
   async fetchStatus(): Promise<WhatsAppStatus> {
     try {
-      const res = await fetch(apiUrl('/api/status'), { headers: await authHeaders() });
+      const res = await fetch(apiUrl('/api/status'), { headers: await authHeaders({}, apiUrl('/api/status')) });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}: ${res.statusText}`);
       }
@@ -49,7 +49,7 @@ export const whatsappService = {
    * Fetches the current live QR code data URL
    */
   async fetchQR(): Promise<{ status: string; qr: string | null; raw: string | null }> {
-    const res = await fetch(apiUrl('/api/qr'), { headers: await authHeaders() });
+    const res = await fetch(apiUrl('/api/qr'), { headers: await authHeaders({}, apiUrl('/api/qr')) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
   },
@@ -58,7 +58,7 @@ export const whatsappService = {
    * Requests a fresh QR code from Baileys
    */
   async refreshQR(): Promise<{ success: boolean; message?: string }> {
-    const res = await fetch(apiUrl('/api/refresh-qr'), { method: 'POST', headers: await authHeaders() });
+    const res = await fetch(apiUrl('/api/refresh-qr'), { method: 'POST', headers: await authHeaders({}, apiUrl('/api/refresh-qr')) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
   },
@@ -68,9 +68,10 @@ export const whatsappService = {
    */
   async requestPairingCode(phoneNumber: string): Promise<{ success: boolean; code?: string; error?: string }> {
     const cleanNumber = phoneNumber.replace(/\D/g, '');
-    const res = await fetch(apiUrl('/api/pairing-code'), {
+    const url = apiUrl('/api/pairing-code');
+    const res = await fetch(url, {
       method: 'POST',
-      headers: await authHeaders({ 'Content-Type': 'application/json' }),
+      headers: await authHeaders({ 'Content-Type': 'application/json' }, url),
       body: JSON.stringify({ phoneNumber: cleanNumber }),
     });
     const data = await res.json();
@@ -84,7 +85,7 @@ export const whatsappService = {
    * Logs out / unlinks the current WhatsApp session
    */
   async logout(): Promise<{ success: boolean }> {
-    const res = await fetch(apiUrl('/api/logout'), { method: 'POST', headers: await authHeaders() });
+    const res = await fetch(apiUrl('/api/logout'), { method: 'POST', headers: await authHeaders({}, apiUrl('/api/logout')) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
   },
@@ -93,9 +94,10 @@ export const whatsappService = {
    * Accepts a pending customer order and sends a WhatsApp confirmation message
    */
   async acceptOrder(orderId: string): Promise<{ success: boolean; order?: any }> {
-    const res = await fetch(apiUrl(`/api/dukan/orders/${encodeURIComponent(orderId)}/accept`), {
+    const url = apiUrl(`/api/dukan/orders/${encodeURIComponent(orderId)}/accept`);
+    const res = await fetch(url, {
       method: 'POST',
-      headers: await authHeaders({ 'Content-Type': 'application/json' }),
+      headers: await authHeaders({ 'Content-Type': 'application/json' }, url),
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
@@ -108,9 +110,10 @@ export const whatsappService = {
    * Rejects a pending customer order and sends a WhatsApp rejection message
    */
   async rejectOrder(orderId: string, reason?: string): Promise<{ success: boolean; order?: any }> {
-    const res = await fetch(apiUrl(`/api/dukan/orders/${encodeURIComponent(orderId)}/reject`), {
+    const url = apiUrl(`/api/dukan/orders/${encodeURIComponent(orderId)}/reject`);
+    const res = await fetch(url, {
       method: 'POST',
-      headers: await authHeaders({ 'Content-Type': 'application/json' }),
+      headers: await authHeaders({ 'Content-Type': 'application/json' }, url),
       body: JSON.stringify({ reason }),
     });
     if (!res.ok) {
@@ -124,9 +127,10 @@ export const whatsappService = {
    * Notifies customer that delivery partner is at doorstep / order is ready at pickup
    */
   async readyOrder(orderId: string): Promise<{ success: boolean; order?: any }> {
-    const res = await fetch(apiUrl(`/api/dukan/orders/${encodeURIComponent(orderId)}/ready`), {
+    const url = apiUrl(`/api/dukan/orders/${encodeURIComponent(orderId)}/ready`);
+    const res = await fetch(url, {
       method: 'POST',
-      headers: await authHeaders({ 'Content-Type': 'application/json' }),
+      headers: await authHeaders({ 'Content-Type': 'application/json' }, url),
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
@@ -139,9 +143,10 @@ export const whatsappService = {
    * Marks order delivered/completed and notifies customer
    */
   async deliverOrder(orderId: string): Promise<{ success: boolean; order?: any }> {
-    const res = await fetch(apiUrl(`/api/dukan/orders/${encodeURIComponent(orderId)}/delivered`), {
+    const url = apiUrl(`/api/dukan/orders/${encodeURIComponent(orderId)}/delivered`);
+    const res = await fetch(url, {
       method: 'POST',
-      headers: await authHeaders({ 'Content-Type': 'application/json' }),
+      headers: await authHeaders({ 'Content-Type': 'application/json' }, url),
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
@@ -154,9 +159,10 @@ export const whatsappService = {
    * Synchronizes Dukaan POS products into the Baileys catalog
    */
   async syncCatalog(products: Product[]): Promise<{ success: boolean; count?: number }> {
-    const res = await fetch(apiUrl('/api/dukan/catalog/sync'), {
+    const url = apiUrl('/api/dukan/catalog/sync');
+    const res = await fetch(url, {
       method: 'POST',
-      headers: await authHeaders({ 'Content-Type': 'application/json' }),
+      headers: await authHeaders({ 'Content-Type': 'application/json' }, url),
       body: JSON.stringify({ products }),
     });
     if (!res.ok) {
@@ -172,9 +178,25 @@ export const whatsappService = {
    * The account is NOT named here: the server derives it from the access token,
    * so a caller cannot ask for anyone else's orders by editing the request.
    */
+  /**
+   * Reads the append-only status-change history for one order (who changed
+   * what, from which state, and when). Scoped to the caller by the bot API.
+   */
+  async fetchOrderEvents(orderId: string): Promise<{ events: Array<Record<string, any>> }> {
+    try {
+      const url = apiUrl(`/api/dukan/orders/${encodeURIComponent(orderId)}/events`);
+      const res = await fetch(url, { headers: await authHeaders({}, url) });
+      if (!res.ok) return { events: [] };
+      const data = await res.json().catch(() => ({}));
+      return { events: Array.isArray(data?.events) ? data.events : [] };
+    } catch {
+      return { events: [] };
+    }
+  },
+
   async fetchOrders(): Promise<{ orders: any[] }> {
     try {
-      const res = await fetch(apiUrl('/api/dukan/orders'), { headers: await authHeaders() });
+      const res = await fetch(apiUrl('/api/dukan/orders'), { headers: await authHeaders({}, apiUrl('/api/dukan/orders')) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.json();
     } catch (err) {
@@ -206,7 +228,7 @@ export const whatsappService = {
       controller = new AbortController();
       try {
         const res = await fetch(apiUrl('/events'), {
-          headers: await authHeaders(),
+          headers: await authHeaders({}, apiUrl('/events')),
           signal: controller.signal,
         });
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);

@@ -53,7 +53,7 @@ function makeRepo({ shops = [], queryResults = [], widened = [] } = {}) {
 
 async function callFindShops(repo, args = {}) {
   const server = createServerFactory(config, { repo, now: () => now })({
-    authInfo: { token: 't', clientId: 'test', scopes: [], expiresAt: 9e9, extra: { userId } },
+    authInfo: { token: 't', clientId: 'test', scopes: ['dukan:read', 'dukan:write'], expiresAt: 9e9, extra: { userId } },
   });
   const [ct, st] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'scale-test', version: '1.0.0' }, { capabilities: {} });

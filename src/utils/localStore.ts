@@ -13,7 +13,7 @@
 
 export const DATA_OWNER_KEY = 'dukan-data-owner';
 
-const APP_KEY_PREFIXES = ['dukan-', 'dukaan-'];
+const APP_KEY_PREFIXES = ['dukan-', 'dukaan-', 'dukan_', 'dukaan_'];
 
 /**
  * Keys that belong to the DEVICE rather than to a store: the user's own
@@ -92,12 +92,42 @@ export const currentIdentity = (): string => {
   return 'guest';
 };
 
+/** True when a storage key belongs to this app (both dash and underscore forms). */
+export const isAppOwnedKey = (key: string): boolean =>
+  APP_KEY_PREFIXES.some((prefix) => String(key).startsWith(prefix));
+
+const keysOf = (storage: Storage): string[] => {
+  const keys: string[] = [];
+  for (let i = 0; i < storage.length; i += 1) {
+    const key = storage.key(i);
+    if (typeof key === 'string') keys.push(key);
+  }
+  return keys;
+};
+
 /** Removes every piece of local app state written under the app prefixes. */
 export const clearLocalStore = (): void => {
   if (typeof window === 'undefined') return;
-  Object.keys(localStorage)
-    .filter((key) => APP_KEY_PREFIXES.some((prefix) => key.startsWith(prefix)))
-    .forEach((key) => localStorage.removeItem(key));
+  keysOf(localStorage).filter(isAppOwnedKey).forEach((key) => localStorage.removeItem(key));
+};
+
+/**
+ * Clears every key the app owns from both localStorage and sessionStorage.
+ * Used by sign-out, which must also drop the consent page's
+ * `dukan_oauth_consent_auth_token` session.
+ */
+export const clearAllAppStorage = (): void => {
+  if (typeof window === 'undefined') return;
+  try {
+    keysOf(localStorage).filter(isAppOwnedKey).forEach((key) => localStorage.removeItem(key));
+  } catch {
+    // Storage unavailable.
+  }
+  try {
+    keysOf(sessionStorage).filter(isAppOwnedKey).forEach((key) => sessionStorage.removeItem(key));
+  } catch {
+    // Storage unavailable.
+  }
 };
 
 /**
@@ -110,8 +140,8 @@ export const clearLocalStore = (): void => {
  */
 const clearStoreData = (): void => {
   if (typeof window === 'undefined') return;
-  Object.keys(localStorage)
-    .filter((key) => APP_KEY_PREFIXES.some((prefix) => key.startsWith(prefix)))
+  keysOf(localStorage)
+    .filter(isAppOwnedKey)
     .filter((key) => !DEVICE_KEYS.has(key))
     .forEach((key) => localStorage.removeItem(key));
 };

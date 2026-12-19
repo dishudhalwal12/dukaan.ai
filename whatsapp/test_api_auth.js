@@ -61,9 +61,11 @@ ok('GET /api/dukan/orders needs a login');
 assert.strictEqual(P('POST', '/api/dukan/orders/abc123/accept'), 'auth');
 ok('accepting an order needs a login');
 
-assert.strictEqual(P('GET', '/api/qr'), 'auth');
-assert.strictEqual(P('POST', '/api/logout'), 'auth');
-ok('WhatsApp linking routes need a login but stay usable by the shopkeeper POS');
+assert.strictEqual(P('GET', '/api/qr'), 'operator');
+assert.strictEqual(P('POST', '/api/refresh-qr'), 'operator');
+assert.strictEqual(P('POST', '/api/pairing-code'), 'operator');
+assert.strictEqual(P('POST', '/api/logout'), 'operator');
+ok('WhatsApp session routes are operator-only (issues #48)');
 
 assert.strictEqual(P('POST', '/api/send'), 'operator');
 assert.strictEqual(P('GET', '/api/chats'), 'operator');
@@ -75,9 +77,11 @@ assert.strictEqual(P('POST', '/api/dukan/ai-config'), 'operator');
 assert.strictEqual(P('POST', '/api/dukan/ai-test'), 'operator');
 ok('the webhook log and the runtime AI-key setter are operator-only');
 
-assert.strictEqual(P('GET', '/api/anything-nobody-declared'), 'auth');
+assert.strictEqual(P('GET', '/api/anything-nobody-declared'), 'deny');
 assert.strictEqual(P('DELETE', '/api/dukan/catalog/x'), 'auth');
-ok('an undeclared route defaults to auth — the policy fails closed');
+assert.strictEqual(P('GET', 'http://host/api/qr'), 'deny', 'absolute-form request target is denied outright');
+assert.strictEqual(P('GET', '//host/api/qr'), 'deny');
+ok('an undeclared route and an absolute-form target are denied — fail closed (issue #50)');
 
 // ─── 2. the middleware ───────────────────────────────────────────────────────
 {
@@ -173,6 +177,41 @@ ok('an undeclared route defaults to auth — the policy fails closed');
   ok('the public route proceeds with no token at all');
 }
 
+{
+  const a = createApiAuth({ supabaseUrl: 'https://example.supabase.co', supabaseKey: 'k', fetchImpl: supabaseOk('u') });
+  const res = fakeRes();
+  const nx = freshNext();
+  await a.run(fakeReq({ url: '/api/anything-nobody-declared', headers: { authorization: 'Bearer good' } }), res, nx);
+  assert.strictEqual(res.statusCode, 404, 'undeclared route is refused');
+  assert.strictEqual(nx.called, undefined);
+  ok('an undeclared route is denied rather than inheriting auth');
+}
+{
+  const a = createApiAuth({ supabaseUrl: 'https://example.supabase.co', supabaseKey: 'k', fetchImpl: supabaseOk('u') });
+  const res = fakeRes();
+  const nx = freshNext();
+  await a.run(fakeReq({ url: 'http://host/api/send', headers: { authorization: 'Bearer good' } }), res, nx);
+  assert.strictEqual(res.statusCode, 404, 'long-form request target is refused outright');
+  assert.strictEqual(nx.called, undefined);
+  ok('an absolute-form target cannot bypass the operator check (issue #50)');
+}
+{
+  // Routed path is classified even when originalUrl carries a different form.
+  const a = createApiAuth({
+    supabaseUrl: 'https://example.supabase.co',
+    supabaseKey: 'k',
+    fetchImpl: supabaseOk('shopkeeper-1'),
+    operatorIds: new Set(['op']),
+  });
+  const req = { method: 'POST', originalUrl: '/api/send', baseUrl: '/api', path: '/send', headers: { authorization: 'Bearer good' } };
+  const res = fakeRes();
+  const nx = freshNext();
+  await a.run(req, res, nx);
+  assert.strictEqual(res.statusCode, 403, 'routed path /api/send is operator-only');
+  assert.strictEqual(nx.called, undefined);
+  ok('classification uses the routed path Express will execute (issue #50)');
+}
+
 // ─── 3. the cache ────────────────────────────────────────────────────────────
 {
   const f = supabaseOk('user-7');
@@ -201,6 +240,34 @@ ok('an undeclared route defaults to auth — the policy fails closed');
   await a.run(fakeReq({ url: '/api/dukan/orders', headers: { authorization: 'Bearer t' } }), fakeRes(), freshNext());
   assert.strictEqual(f.calls.length, 2, 'an expired token is re-verified');
   ok('a cached token is re-verified once it expires');
+}
+
+// ─── 3b. Issue #58: failed tokens are negatively cached ─────────────────────
+{
+  let now = 100_000;
+  let calls = 0;
+  const f = fakeFetch(() => { calls++; return { status: 401, body: {} }; });
+  const a = createApiAuth({
+    supabaseUrl: 'https://example.supabase.co',
+    supabaseKey: 'k',
+    fetchImpl: f,
+    failureTtlMs: 30_000,
+    now: () => now,
+  });
+  const req = fakeReq({ url: '/api/dukan/orders', headers: { authorization: 'Bearer garbage' } });
+  const res1 = fakeRes();
+  await a.run(req, res1, freshNext());
+  assert.strictEqual(res1.statusCode, 401);
+  assert.strictEqual(calls, 1);
+  const res2 = fakeRes();
+  await a.run(req, res2, freshNext());
+  assert.strictEqual(res2.statusCode, 401);
+  assert.strictEqual(calls, 1, 'a rejected token is not sent to Supabase again inside the failure window');
+  now += 31_000;
+  const res3 = fakeRes();
+  await a.run(req, res3, freshNext());
+  assert.strictEqual(calls, 2, 'after the negative cache window it may be tried again');
+  ok('a rejected token is negatively cached for a short window (issue #58)');
 }
 
 // ─── 4. Issue #67: Token expiry capping & immediate revocation ───────────────

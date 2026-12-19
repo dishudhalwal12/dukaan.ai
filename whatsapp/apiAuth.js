@@ -28,11 +28,33 @@ const PUBLIC_EXACT = new Set(['/api/status']);
 // these, because the WhatsApp link and the chat history are shared across every
 // shop on this bot.
 const OPERATOR_EXACT = new Set([
+  '/api/qr',
+  '/api/refresh-qr',
+  '/api/pairing-code',
+  '/api/logout',
   '/api/send',
   '/api/dukan/ai-config',
   '/api/dukan/ai-test',
 ]);
 const OPERATOR_PREFIXES = ['/api/chats', '/api/webhook'];
+
+// Routes that any signed-in account may use. Everything else is denied rather
+// than silently inheriting the auth tier.
+const AUTH_EXACT = new Set([
+  '/api/ai/chat/completions',
+  '/api/auth/revoke',
+  '/api/dukan/catalog',
+  '/api/dukan/catalog/sync',
+  '/api/dukan/orders',
+  '/api/dukan/stats',
+  '/events',
+]);
+const AUTH_PREFIXES = ['/api/dukan/catalog/', '/api/dukan/orders/'];
+
+function isAbsoluteFormRequestTarget(value) {
+  const raw = String(value == null ? '' : value).trim();
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) || raw.startsWith('//');
+}
 
 function normalizePath(p) {
   let s = String(p == null ? '/' : p);
@@ -40,16 +62,28 @@ function normalizePath(p) {
     const i = s.indexOf(sep);
     if (i !== -1) s = s.slice(0, i);
   }
+  if (isAbsoluteFormRequestTarget(s)) return null;
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    return null;
+  }
+  // A path with control characters or backslashes cannot be one Express will
+  // route predictably; refuse rather than guess.
+  if (/[\r\n\0\\]/.test(s)) return null;
   if (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
   return s.toLowerCase();
 }
 
 export function resolvePolicy(method, path) {
   const p = normalizePath(path);
+  if (!p || p.startsWith('//')) return 'deny';
   if (PUBLIC_EXACT.has(p)) return 'public';
   if (OPERATOR_EXACT.has(p)) return 'operator';
   if (OPERATOR_PREFIXES.some((prefix) => p === prefix || p.startsWith(`${prefix}/`))) return 'operator';
-  return 'auth';
+  if (AUTH_EXACT.has(p)) return 'auth';
+  if (AUTH_PREFIXES.some((prefix) => p.startsWith(prefix))) return 'auth';
+  return 'deny';
 }
 
 function hashToken(token) {
@@ -72,6 +106,7 @@ export function createApiAuth({
   supabaseKey = '',
   fetchImpl = globalThis.fetch,
   ttlMs = 60000,
+  failureTtlMs = 30000,
   maxEntries = 500,
   now = () => Date.now(),
   operatorIds = new Set(),
@@ -85,6 +120,7 @@ export function createApiAuth({
   // every poll would double the project's request volume for no security gain,
   // so a verified token is trusted for `ttlMs` (capped at the token's own expiry).
   const cache = new Map();
+  const failedCache = new Map();
 
   function cached(token) {
     const key = hashToken(token);
@@ -101,9 +137,30 @@ export function createApiAuth({
     return hit.userId;
   }
 
+  function recentlyFailed(token) {
+    const key = hashToken(token);
+    const hit = failedCache.get(key);
+    if (!hit) return false;
+    if (hit.expiresAt <= now()) {
+      failedCache.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  function rememberFailure(token) {
+    const key = hashToken(token);
+    failedCache.delete(key);
+    failedCache.set(key, { expiresAt: now() + Math.max(1, failureTtlMs) });
+    while (failedCache.size > maxEntries) {
+      failedCache.delete(failedCache.keys().next().value);
+    }
+  }
+
   function remember(token, userId) {
     const key = hashToken(token);
     cache.delete(key);
+    failedCache.delete(key);
 
     const payload = parseJwtPayload(token);
     const tokenExpMs = Number.isFinite(payload?.exp) ? payload.exp * 1000 : null;
@@ -144,6 +201,7 @@ export function createApiAuth({
 
     const hit = cached(token);
     if (hit) return hit;
+    if (recentlyFailed(token)) return null;
     if (!base || !projectKey || typeof fetchImpl !== 'function') return null;
     let res;
     try {
@@ -151,9 +209,16 @@ export function createApiAuth({
         headers: { apikey: projectKey, Authorization: `Bearer ${token}` },
       });
     } catch {
+      rememberFailure(token);
       return null; // a verification that cannot complete must not open the API
     }
-    if (!res || res.status !== 200) return null;
+    if (!res || res.status !== 200) {
+      cache.delete(hashToken(token));
+      // Only a definite rejection is negatively cached; a 5xx may be transient
+      // and must not lock out a legitimate session for the failure window.
+      if (res && res.status >= 400 && res.status < 500) rememberFailure(token);
+      return null;
+    }
     let user;
     try {
       user = await res.json();
@@ -177,8 +242,18 @@ export function createApiAuth({
    * route, so no route can be reached without passing the policy.
    */
   function run(req, res, next) {
-    const path = req.originalUrl || `${req.baseUrl || ''}${req.path || ''}`;
-    const policy = resolvePolicy(req.method, path);
+    const original = req.originalUrl || '';
+    if (isAbsoluteFormRequestTarget(original)) {
+      return res.status(404).json({ error: 'not_found' });
+    }
+    // Express routes the path after stripping the mount prefix. Classify exactly
+    // that routed path, not the raw request target the caller controls.
+    const routedPath =
+      req.path !== undefined || req.baseUrl !== undefined
+        ? `${req.baseUrl || ''}${req.path || ''}`
+        : original;
+    const policy = resolvePolicy(req.method, routedPath);
+    if (policy === 'deny') return res.status(404).json({ error: 'not_found' });
     if (policy === 'public') return next();
 
     const token = bearer(req.headers && (req.headers.authorization || req.headers.Authorization));
@@ -187,7 +262,7 @@ export function createApiAuth({
     return verify(token).then(
       (userId) => {
         if (!userId) return res.status(401).json({ error: 'unauthorized' });
-        req.auth = { userId, isOperator: operators.has(userId) };
+        req.auth = { userId, isOperator: operators.has(userId), token };
         if (policy === 'operator' && !req.auth.isOperator) {
           return res.status(403).json({ error: 'forbidden' });
         }

@@ -157,7 +157,7 @@ async function connect(repo, options = {}) {
     now: () => now,
     randomBytes: () => Buffer.from('a1b2c3', 'hex'),
     fetchImpl: options.fetchImpl || (async () => { throw new Error('network should not be called'); }),
-  })({ authInfo: { token: 't', clientId: 'test', scopes: [], expiresAt: 9e9, extra: { userId } } });
+  })({ authInfo: { token: 't', clientId: 'test', scopes: ['dukan:read', 'dukan:write'], expiresAt: 9e9, extra: { userId } } });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'test-client', version: '1.0.0' }, { capabilities: {} });
   await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);

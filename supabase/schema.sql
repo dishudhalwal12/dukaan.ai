@@ -27,6 +27,7 @@
 -- ==============================================================================
 -- 0. RESET (destructive)
 -- ==============================================================================
+DROP VIEW  IF EXISTS public.customer_orders CASCADE;
 DROP VIEW  IF EXISTS public.v_user_360 CASCADE;
 DROP VIEW  IF EXISTS public.merchant_engagement_metrics CASCADE;
 DROP VIEW  IF EXISTS public.merchant_order_metrics CASCADE;
@@ -36,6 +37,7 @@ DROP TABLE IF EXISTS public.user_identities CASCADE;
 DROP TABLE IF EXISTS public.device_sessions CASCADE;
 DROP TABLE IF EXISTS public.merchant_preferences CASCADE;
 DROP TABLE IF EXISTS public.user_roles CASCADE;
+DROP TABLE IF EXISTS public.order_events CASCADE;
 DROP TABLE IF EXISTS public.orders CASCADE;
 DROP TABLE IF EXISTS public.suppliers CASCADE;
 DROP TABLE IF EXISTS public.products CASCADE;
@@ -44,6 +46,7 @@ DROP TRIGGER  IF EXISTS on_auth_user_created_identity ON auth.users;
 DROP FUNCTION IF EXISTS public.seed_user_role() CASCADE;
 DROP FUNCTION IF EXISTS public.seed_user_identity() CASCADE;
 DROP FUNCTION IF EXISTS public.get_user_overview(uuid) CASCADE;
+DROP FUNCTION IF EXISTS public.guard_orders_provenance() CASCADE;
 
 -- ==============================================================================
 -- 1. BUSINESS PROFILES — exactly one row per store owner
@@ -123,11 +126,40 @@ CREATE TABLE public.orders (
     delivery_address TEXT,
     notes            TEXT,
 
+    -- MCP ordering provenance (#52/#64/#65). Server-managed; client roles may
+    -- not set or change these columns (see guard_orders_provenance trigger).
+    customer_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+    channel          TEXT NOT NULL DEFAULT 'whatsapp'
+                     CHECK (channel IN ('whatsapp', 'mcp', 'pos')),
+    quote_id         UUID,
+    updated_by       UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+
     status         TEXT NOT NULL CHECK (status IN ('NEW', 'PREPARING', 'READY_FOR_PICKUP', 'COMPLETED', 'REJECTED', 'CANCELLED')),
     created_at     TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
     CONSTRAINT orders_owner_external_id_key UNIQUE (user_id, external_id)
 );
+
+CREATE UNIQUE INDEX orders_quote_id_key
+    ON public.orders(quote_id)
+    WHERE quote_id IS NOT NULL;
+
+CREATE INDEX orders_customer_user_created_idx
+    ON public.orders(customer_user_id, created_at DESC)
+    WHERE customer_user_id IS NOT NULL;
+
+-- Append-only status-change audit trail (#65).
+CREATE TABLE public.order_events (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    order_id        TEXT NOT NULL,
+    actor_id        UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+    previous_status TEXT,
+    new_status      TEXT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
+);
+
+CREATE INDEX order_events_order_created_idx
+    ON public.order_events(order_id, created_at DESC);
 
 -- ==============================================================================
 -- 3b. SUPPLIERS — owner-scoped
@@ -484,11 +516,70 @@ CREATE POLICY "owner deletes own products" ON public.products
 CREATE POLICY "owner selects own orders" ON public.orders
     FOR SELECT USING (auth.uid() = user_id);
 CREATE POLICY "owner inserts own orders" ON public.orders
-    FOR INSERT WITH CHECK (auth.uid() = user_id);
+    FOR INSERT WITH CHECK (
+        auth.uid() = user_id
+        AND COALESCE(channel, 'whatsapp') = 'whatsapp'
+        AND customer_user_id IS NULL
+        AND quote_id IS NULL
+    );
 CREATE POLICY "owner updates own orders" ON public.orders
     FOR UPDATE USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
 CREATE POLICY "owner deletes own orders" ON public.orders
     FOR DELETE USING (auth.uid() = user_id);
+
+ALTER TABLE public.order_events ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "merchant reads own order events" ON public.order_events
+    FOR SELECT USING (
+        EXISTS (
+            SELECT 1 FROM public.orders o
+            WHERE o.external_id = order_events.order_id
+              AND o.user_id = auth.uid()
+        )
+    );
+
+-- Provenance columns are server-only (#52).
+CREATE OR REPLACE FUNCTION public.guard_orders_provenance()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+BEGIN
+    IF current_user NOT IN ('anon', 'authenticated') THEN
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.customer_user_id IS NOT NULL
+           OR NEW.quote_id IS NOT NULL
+           OR COALESCE(NEW.channel, 'whatsapp') <> 'whatsapp' THEN
+            RAISE EXCEPTION 'orders_provenance_readonly' USING ERRCODE = '42501';
+        END IF;
+    ELSE
+        IF NEW.customer_user_id IS DISTINCT FROM OLD.customer_user_id
+           OR NEW.quote_id IS DISTINCT FROM OLD.quote_id
+           OR NEW.channel IS DISTINCT FROM OLD.channel THEN
+            RAISE EXCEPTION 'orders_provenance_readonly' USING ERRCODE = '42501';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.guard_orders_provenance() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.guard_orders_provenance() TO anon, authenticated, service_role;
+
+CREATE TRIGGER orders_provenance_guard
+    BEFORE INSERT OR UPDATE ON public.orders
+    FOR EACH ROW EXECUTE FUNCTION public.guard_orders_provenance();
+
+-- Customer read surface: explicit columns only (#64).
+CREATE VIEW public.customer_orders AS
+SELECT
+    id, status, total, payment_method, customer, items,
+    customer_phone, customer_name, delivery_address, notes,
+    created_at, updated_at
+FROM public.orders
+WHERE auth.uid() IS NOT NULL
+  AND customer_user_id = auth.uid();
 
 -- Suppliers:
 CREATE POLICY "owner selects own suppliers" ON public.suppliers

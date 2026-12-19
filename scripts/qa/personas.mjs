@@ -120,7 +120,7 @@ function makeRepo(overrides = {}) {
 
 async function connect(repo, options = {}) {
   const server = createServerFactory(config, { repo, now: () => now, randomBytes: () => Buffer.from('a1b2c3', 'hex'), ...options })({
-    authInfo: { token: 't', clientId: 'qa', scopes: [], expiresAt: 9e9, extra: { userId } },
+    authInfo: { token: 't', clientId: 'qa', scopes: ['dukan:read', 'dukan:write'], expiresAt: 9e9, extra: { userId } },
   });
   const [ct, st] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'persona-qa', version: '1.0.0' }, { capabilities: {} });
